@@ -313,16 +313,17 @@ jobs:
         if: ${{ needs.meta.outputs.should_publish == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           TAG="${{ needs.meta.outputs.tag }}"
           IS_PRE="${{ needs.meta.outputs.is_prerelease }}"
 
-          if gh release view "${TAG}" >/dev/null 2>&1; then
+          if gh release view "${TAG}" --repo "${GH_REPO}" >/dev/null 2>&1; then
             echo "Release ${TAG} already exists; uploading/replacing assets..."
-            gh release upload "${TAG}" release-assets/* --clobber
+            gh release upload "${TAG}" --repo "${GH_REPO}" release-assets/* --clobber
           else
-            ARGS=(release create "${TAG}" --title "RustVNC ${TAG}" --generate-notes)
+            ARGS=(release create "${TAG}" --repo "${GH_REPO}" --title "RustVNC ${TAG}" --generate-notes)
             if [[ "${IS_PRE}" == "true" ]]; then
               ARGS+=(--prerelease)
             fi
