@@ -34,7 +34,8 @@ enum UnixCaptureTool {
     WaylandGrim,
     /// X11 `import -window root ppm:-` (`ImageMagick`) or `xwd` fallback.
     X11Import,
-    /// macOS `screencapture -x -t bmp` (works without native ObjC FFI).
+    /// macOS `screencapture -x -t bmp` (works without native `ObjC` FFI).
+    #[allow(dead_code)]
     MacOsScreencapture,
 }
 

@@ -915,7 +915,7 @@ mod tests {
             None,
             ModifiersState::CONTROL | ModifiersState::ALT,
         );
-        assert!(at_up.is_empty());
+        assert_eq!(at_up, []);
 
         // Focus loss releases held Control_L and Alt_R cleanly
         let released = kb.release_all();

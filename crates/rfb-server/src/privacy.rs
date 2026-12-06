@@ -3,8 +3,10 @@
 //! OS emergency `Ctrl+Alt+Del` escape (`P6.6`).
 
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 use rfb_core::Rect;
 use rfb_framebuffer::OutputPixelOrder;
@@ -328,6 +330,7 @@ impl PrivacyController {
     }
 
     #[cfg(not(windows))]
+    #[allow(clippy::unused_self)]
     fn apply_screen_blanking_os(&self, _enable: bool, _cfg: &PrivacyConfig) {}
 }
 

@@ -330,7 +330,7 @@ mod tests {
         let replayed = buf.replay_into(&mut output, "TESTHOST", "rustvnc", 100);
         assert!(replayed.is_ok());
         assert_eq!(replayed.unwrap_or_default(), 2);
-        assert!(buf.snapshot().is_empty());
+        assert_eq!(buf.snapshot(), []);
 
         let text = String::from_utf8(output).unwrap_or_default();
         let lines: Vec<&str> = text.lines().collect();

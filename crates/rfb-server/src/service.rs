@@ -308,8 +308,8 @@ mod tests {
     #[test]
     fn host_session_info_and_sc_commands_are_well_formed() {
         let info = query_host_session_info();
-        assert!(!info.broker_endpoint.is_empty());
-        assert!(!info.input_desktop_name.is_empty());
+        assert_ne!(info.broker_endpoint, "");
+        assert_ne!(info.input_desktop_name, "");
 
         let cmds =
             windows_service_sc_commands(Path::new(r"C:\Program Files\RustVNC\rustvnc-server.exe"));

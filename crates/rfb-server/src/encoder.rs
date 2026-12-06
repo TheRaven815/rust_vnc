@@ -991,7 +991,7 @@ mod tests {
         let mut f1 = vec![0u8; 128 * 128 * 4];
         let initial = differ.diff(128, 128, &f1);
         assert_eq!(initial, vec![Rect::new(0, 0, 128, 128)]);
-        assert!(differ.diff(128, 128, &f1).is_empty());
+        assert_eq!(differ.diff(128, 128, &f1), []);
 
         // Mutate a single pixel in bottom-right 64x64 tile (x=80, y=90).
         let off = (90 * 128 + 80) * 4;

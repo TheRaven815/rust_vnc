@@ -57,9 +57,9 @@ mod tests {
 
     #[test]
     fn branding_constants_are_populated() {
-        assert!(!branding::APP_NAME.is_empty());
-        assert!(!branding::APP_DISPLAY_NAME.is_empty());
-        assert!(!branding::URI_SCHEME.is_empty());
+        assert_ne!(branding::APP_NAME, "");
+        assert_ne!(branding::APP_DISPLAY_NAME, "");
+        assert_ne!(branding::URI_SCHEME, "");
         assert_eq!(branding::DEFAULT_RFB_PORT, 5900);
         assert_eq!(branding::DEFAULT_REVERSE_PORT, 5500);
     }
