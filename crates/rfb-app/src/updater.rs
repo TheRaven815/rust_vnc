@@ -123,6 +123,7 @@ pub struct StagedUpdate {
 
 /// Outcome returned by [`apply_staged_update`].
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub enum ApplyOutcome {
     /// External installer or swapper was launched; the running app should exit cleanly now.
     Restarting,

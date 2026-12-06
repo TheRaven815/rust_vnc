@@ -47,6 +47,7 @@ impl SharedAudioRing {
         self.samples.push_back(sample);
     }
 
+    #[allow(dead_code)]
     fn pop_stereo_frame(&mut self) -> Option<[f32; 2]> {
         let ch = usize::from(self.src_channels.max(1));
         if self.samples.len() < ch {
@@ -66,6 +67,7 @@ impl SharedAudioRing {
     }
 
     /// Reads one resampled stereo frame at `dst_rate` Hz using linear interpolation.
+    #[allow(dead_code)]
     fn next_resampled_stereo(&mut self, dst_rate: u32) -> [f32; 2] {
         let src_rate = self.src_frequency.max(8_000);
         if src_rate == dst_rate {

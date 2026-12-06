@@ -6,6 +6,7 @@
 
 /// High-level action triggered from the OS system tray icon or its context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum TrayAction {
     /// Bring the main application window to the foreground.
     ShowWindow,
@@ -143,6 +144,7 @@ mod native {
         }
 
         /// No-op status update.
+        #[allow(clippy::unused_self)]
         pub fn update_status(
             &self,
             _server_running: bool,
@@ -153,6 +155,7 @@ mod native {
 
         /// Always returns `None`.
         #[must_use]
+        #[allow(clippy::unused_self)]
         pub const fn poll_action(&self) -> Option<TrayAction> {
             None
         }

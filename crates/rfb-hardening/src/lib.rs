@@ -213,7 +213,7 @@ mod tests {
     fn default_hardening_runs_without_panicking_and_produces_audit_report() {
         let report = apply_process_hardening(&HardeningConfig::default());
         assert_eq!(report.platform, std::env::consts::OS);
-        assert!(!report.policies.is_empty());
+        assert_ne!(report.policies, []);
         // Report must serialize cleanly to JSON for diagnostics bundles.
         let json = serde_json::to_string(&report);
         assert!(json.is_ok());
