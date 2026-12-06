@@ -10,9 +10,7 @@ use rfb_decode::QualityMode;
 use rfb_transport::DiscoveredServer;
 
 use crate::dialogs::{paint_hairline, show_compact_modal};
-use crate::i18n::{
-    Locale, TextKey, encryption_label, quality_label, scaling_label, t, tr,
-};
+use crate::i18n::{Locale, TextKey, encryption_label, quality_label, scaling_label, t, tr};
 use crate::inbound_ui::{InboundPanelActions, InboundServerState, render_inbound_panel};
 use crate::session_state::ScalingMode;
 use crate::theme::{
@@ -492,10 +490,7 @@ fn render_direct_connection_bar(
 
         // Single primary CTA on the Address Book screen
         let connect_clicked = ui
-            .add(
-                primary_button(pal, tr(loc, TextKey::Connect))
-                    .min_size(egui::vec2(72.0, 28.0)),
-            )
+            .add(primary_button(pal, tr(loc, TextKey::Connect)).min_size(egui::vec2(72.0, 28.0)))
             .clicked()
             || enter_connect;
         if connect_clicked && !ab.direct_target.trim().is_empty() {
@@ -557,10 +552,9 @@ fn render_direct_connection_bar(
                 actions.open_settings = true;
             }
             let (theme_icon, theme_tip) = match view.theme_pref {
-                ThemePreference::System => (
-                    ToolbarIcon::ThemeAuto,
-                    tr(loc, TextKey::ThemeTooltipAuto),
-                ),
+                ThemePreference::System => {
+                    (ToolbarIcon::ThemeAuto, tr(loc, TextKey::ThemeTooltipAuto))
+                }
                 ThemePreference::Dark => (ToolbarIcon::Moon, tr(loc, TextKey::ThemeTooltipDark)),
                 ThemePreference::Light => (ToolbarIcon::Sun, tr(loc, TextKey::ThemeTooltipLight)),
             };
@@ -1899,11 +1893,7 @@ fn render_bookmark_editor_modal(
                                 ScalingMode::Actual100,
                                 ScalingMode::AspectFill,
                             ] {
-                                ui.selectable_value(
-                                    &mut ed.scaling,
-                                    sc,
-                                    scaling_label(loc, sc),
-                                );
+                                ui.selectable_value(&mut ed.scaling, sc, scaling_label(loc, sc));
                             }
                         });
                     ui.end_row();
@@ -1970,8 +1960,7 @@ fn favorite_star_button(
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered();
         if hovered {
-            ui.painter()
-                .rect_filled(rect, 4.0, pal.control_hover_bg);
+            ui.painter().rect_filled(rect, 4.0, pal.control_hover_bg);
         }
         let star = if favorite { "★" } else { "☆" };
         let color = if favorite {

@@ -271,7 +271,9 @@ fn render_general_tab(ui: &mut egui::Ui, view: &SettingsView<'_>, actions: &mut 
                             for &candidate in Locale::ALL {
                                 let label =
                                     format!("{} ({})", candidate.native_name(), candidate.code());
-                                if ui.selectable_value(&mut selected, candidate, label).clicked()
+                                if ui
+                                    .selectable_value(&mut selected, candidate, label)
+                                    .clicked()
                                     && selected != loc
                                 {
                                     actions.set_locale = Some(selected);
@@ -714,7 +716,13 @@ pub fn render_about_modal(
                 } else {
                     let (rect, _) =
                         ui.allocate_exact_size(egui::vec2(42.0, 42.0), egui::Sense::hover());
-                    paint_monitor_glyph(ui.painter(), rect.center(), 0.72, pal.text_muted, pal.accent);
+                    paint_monitor_glyph(
+                        ui.painter(),
+                        rect.center(),
+                        0.72,
+                        pal.text_muted,
+                        pal.accent,
+                    );
                 }
                 ui.add_space(6.0);
                 ui.vertical(|ui| {
@@ -911,5 +919,10 @@ fn paint_settings_badge(ui: &mut egui::Ui, pal: &AppPalette) {
         egui::Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.45)),
         egui::StrokeKind::Inside,
     );
-    paint_toolbar_icon(ui.painter(), rect.center(), ToolbarIcon::Settings, pal.accent);
+    paint_toolbar_icon(
+        ui.painter(),
+        rect.center(),
+        ToolbarIcon::Settings,
+        pal.accent,
+    );
 }

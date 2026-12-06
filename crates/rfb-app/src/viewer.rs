@@ -2368,7 +2368,8 @@ impl ViewerApp {
 
     fn apply_about_actions(&mut self, actions: AboutActions) {
         if actions.open_github
-            && let Err(err) = open_release_url(&format!("https://github.com/{}", branding::GITHUB_REPO))
+            && let Err(err) =
+                open_release_url(&format!("https://github.com/{}", branding::GITHUB_REPO))
         {
             self.last_error = Some(err);
         }

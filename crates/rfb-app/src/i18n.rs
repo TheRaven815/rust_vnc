@@ -323,8 +323,12 @@ const fn lookup_tr(key: TextKey) -> Option<&'static str> {
         TextKey::SettingsLanguageLabel => "Uygulama Dili",
         TextKey::SettingsLanguageHint => "Arayüz dili anında güncellenir ve kaydedilir.",
         TextKey::SettingsThemeLabel => "Görünüm Teması",
-        TextKey::SettingsThemeHint => "Uygulama yüzeyi ve pencere başlık çubuğu eşzamanlı güncellenir.",
-        TextKey::SettingsDefaultsHint => "Doğrudan bağlantı çubuğu ve yeni oturumlar için varsayılan değerler.",
+        TextKey::SettingsThemeHint => {
+            "Uygulama yüzeyi ve pencere başlık çubuğu eşzamanlı güncellenir."
+        }
+        TextKey::SettingsDefaultsHint => {
+            "Doğrudan bağlantı çubuğu ve yeni oturumlar için varsayılan değerler."
+        }
         TextKey::SettingsEncryptionLabel => "Varsayılan Güvenlik:",
         TextKey::SettingsEncodingLabel => "Kodlama (Encoding):",
         TextKey::SettingsQualityLabel => "Görüntü Kalitesi:",
@@ -338,16 +342,24 @@ const fn lookup_tr(key: TextKey) -> Option<&'static str> {
         TextKey::SettingsCheckingUpdates => "Kontrol ediliyor...",
         TextKey::SettingsUtilitiesSection => "Sistem ve Bakım Araçları",
         TextKey::SettingsUriRegistration => "Protokol Kaydı (.reg)",
-        TextKey::SettingsUriRegistrationHint => "rustvnc:// bağlantıları ve .vnc dosyaları için Windows kayıt dosyası oluştur",
+        TextKey::SettingsUriRegistrationHint => {
+            "rustvnc:// bağlantıları ve .vnc dosyaları için Windows kayıt dosyası oluştur"
+        }
         TextKey::SettingsDiagnosticsBundle => "Tanılama Paketi (.zip)",
-        TextKey::SettingsDiagnosticsBundleHint => "Parolalardan arındırılmış log, yapılandırma ve sistem raporu dışa aktar",
+        TextKey::SettingsDiagnosticsBundleHint => {
+            "Parolalardan arındırılmış log, yapılandırma ve sistem raporu dışa aktar"
+        }
         TextKey::SettingsClearThumbnails => "Önizleme Önbelleğini Temizle",
-        TextKey::SettingsClearThumbnailsHint => "Kayıtlı bilgisayar kartlarının masaüstü küçük resimlerini temizle",
+        TextKey::SettingsClearThumbnailsHint => {
+            "Kayıtlı bilgisayar kartlarının masaüstü küçük resimlerini temizle"
+        }
         TextKey::SettingsThumbnailsCleared => "Önizleme önbelleği temizlendi.",
         TextKey::SettingsStorageSection => "Veri Klasörü",
         TextKey::SettingsOpenAbout => "Hakkında...",
 
-        TextKey::AboutDescription => "Tamamen Rust ile geliştirilmiş, GPU hızlandırmalı, güvenli ve çoklu oturum destekli çapraz platform VNC istemcisi ve yerleşik sunucusu.",
+        TextKey::AboutDescription => {
+            "Tamamen Rust ile geliştirilmiş, GPU hızlandırmalı, güvenli ve çoklu oturum destekli çapraz platform VNC istemcisi ve yerleşik sunucusu."
+        }
         TextKey::AboutDeveloperLabel => "Geliştirici",
         TextKey::AboutVersionLabel => "Sürüm",
         TextKey::AboutLicenseLabel => "Lisans",
@@ -426,15 +438,21 @@ const fn lookup_en(key: TextKey) -> &'static str {
         TextKey::StartListening => "Start Listening",
         TextKey::StopListening => "Stop Listening",
 
-        TextKey::SettingsSubtitle => "Language, appearance, default connection, and system preferences",
+        TextKey::SettingsSubtitle => {
+            "Language, appearance, default connection, and system preferences"
+        }
         TextKey::SettingsTabGeneral => "General",
         TextKey::SettingsTabConnection => "Connection",
         TextKey::SettingsTabSystem => "System & Tools",
         TextKey::SettingsLanguageLabel => "Application Language",
-        TextKey::SettingsLanguageHint => "UI language updates immediately and is saved automatically.",
+        TextKey::SettingsLanguageHint => {
+            "UI language updates immediately and is saved automatically."
+        }
         TextKey::SettingsThemeLabel => "Appearance Theme",
         TextKey::SettingsThemeHint => "Application surfaces and OS window title bar stay in sync.",
-        TextKey::SettingsDefaultsHint => "Default parameters applied to the direct connection bar and new sessions.",
+        TextKey::SettingsDefaultsHint => {
+            "Default parameters applied to the direct connection bar and new sessions."
+        }
         TextKey::SettingsEncryptionLabel => "Default Security:",
         TextKey::SettingsEncodingLabel => "Encoding:",
         TextKey::SettingsQualityLabel => "Image Quality:",
@@ -448,16 +466,24 @@ const fn lookup_en(key: TextKey) -> &'static str {
         TextKey::SettingsCheckingUpdates => "Checking...",
         TextKey::SettingsUtilitiesSection => "System & Maintenance Tools",
         TextKey::SettingsUriRegistration => "URI Registration (.reg)",
-        TextKey::SettingsUriRegistrationHint => "Export Windows registry file for rustvnc:// links and .vnc files",
+        TextKey::SettingsUriRegistrationHint => {
+            "Export Windows registry file for rustvnc:// links and .vnc files"
+        }
         TextKey::SettingsDiagnosticsBundle => "Diagnostics Bundle (.zip)",
-        TextKey::SettingsDiagnosticsBundleHint => "Export a secret-redacted archive of logs, config, and system info",
+        TextKey::SettingsDiagnosticsBundleHint => {
+            "Export a secret-redacted archive of logs, config, and system info"
+        }
         TextKey::SettingsClearThumbnails => "Clear Thumbnail Cache",
-        TextKey::SettingsClearThumbnailsHint => "Remove cached desktop preview thumbnails from saved cards",
+        TextKey::SettingsClearThumbnailsHint => {
+            "Remove cached desktop preview thumbnails from saved cards"
+        }
         TextKey::SettingsThumbnailsCleared => "Thumbnail cache cleared.",
         TextKey::SettingsStorageSection => "Data Directory",
         TextKey::SettingsOpenAbout => "About...",
 
-        TextKey::AboutDescription => "Pure-Rust, GPU-accelerated, secure multi-session cross-platform VNC Viewer with an integrated inbound VNC server.",
+        TextKey::AboutDescription => {
+            "Pure-Rust, GPU-accelerated, secure multi-session cross-platform VNC Viewer with an integrated inbound VNC server."
+        }
         TextKey::AboutDeveloperLabel => "Developer",
         TextKey::AboutVersionLabel => "Version",
         TextKey::AboutLicenseLabel => "License",
@@ -531,11 +557,11 @@ mod tests {
         assert!(Locale::ALL.contains(&Locale::Tr));
         assert!(Locale::ALL.contains(&Locale::En));
         for &loc in Locale::ALL {
-            assert!(!loc.code().is_empty());
-            assert!(!loc.native_name().is_empty());
+            assert_ne!(loc.code(), "");
+            assert_ne!(loc.native_name(), "");
             assert_eq!(Locale::from_code(loc.code()), Some(loc));
-            assert!(!tr(loc, TextKey::AboutTitle).is_empty());
-            assert!(!tr(loc, TextKey::SettingsTitle).is_empty());
+            assert_ne!(tr(loc, TextKey::AboutTitle), "");
+            assert_ne!(tr(loc, TextKey::SettingsTitle), "");
         }
     }
 }
