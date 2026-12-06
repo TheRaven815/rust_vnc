@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=RustVNC Viewer
+GenericName=Remote Desktop Viewer
+Comment=Pure-Rust cross-platform VNC Viewer (RFB 3.3-3.8, RA2/RA256, VeNCrypt TLS)
+Exec=rustvnc open %u
+Icon=rustvnc
+Terminal=false
+Categories=Network;RemoteAccess;
+MimeType=application/x-vnc;x-scheme-handler/rustvnc;
+StartupNotify=true
+Keywords=VNC;RFB;Remote;Desktop;Screen;

@@ -1,0 +1,43 @@
+# Protocol & Server Compatibility Matrix
+
+## Server Interoperability
+
+| Server | Protocol Version | Tested Auth / Encryption | Encodings | Notes |
+|---|---|---|---|---|
+| **RealVNC Server** | RFB 3.8 (downgrades cleanly from 5.x/6.x) | `RA256 (129)`, `RA2 (5)`, `VeNCrypt (19)` | `Tight`, `ZRLE`, `TRLE`, `Hextile`, `CopyRect`, `Raw` | Wire-verified against live server (`docs/RA2_RA256_PROTOCOL.md`) |
+| **WayVNC** (wlroots / Raspberry Pi) | RFB 3.8 | `VeNCrypt (19)` TLS, `RA256`, `VncAuth`, `None` | `Tight` + JPEG, `ZRLE`, `Hextile`, `Raw` | Live-verified on LAN |
+| **TigerVNC (`Xvnc` / `x0vncserver`)** | RFB 3.8 | `VeNCrypt (19)` (`TLS*`, `X509*`), `RA2/RA256`, `VncAuth` | `Tight`, `ZRLE`, `TRLE`, `Hextile`, `CopyRect`, `Raw` | Full `ExtendedDesktopSize`, `Fence`, `ContinuousUpdates`, `ExtendedClipboard` |
+| **TightVNC** | RFB 3.8 | `VncAuth (2)`, `None (1)` | `Tight` + JPEG, `Hextile`, `CopyRect`, `RRE`, `Raw` | Pure-Rust `zune-jpeg` + 4-stream `zlib-rs` |
+| **x11vnc** | RFB 3.8 | `VeNCrypt`, `VncAuth`, `None` | `Tight`, `ZRLE`, `Zlib`, `Hextile`, `CopyRect`, `Raw` | Supports legacy `ClientCutText` / `ServerCutText` |
+| **QEMU VNC** | RFB 3.8 | `VeNCrypt` TLS/X.509, `VncAuth`, `None` | `Tight`, `ZRLE`, `Hextile`, `Raw` | Supports `QEMU Extended Key (-258)`, `LED State (-261)`, `QEMU Audio (-259)` |
+| **Apple Screen Sharing** | RFB 3.8 | `ARD / DH (30)`, `VncAuth` | `ZRLE`, `Zlib`, `Hextile`, `Raw` | Pure-Rust DH + AES-128-ECB credential encryption |
+
+## RFB Protocol Feature Coverage
+
+### Security Types
+- [x] `None (1)` — requires one-time confirmation unless allowed
+- [x] `VncAuth (2)` — DES-ECB bit-reversed key challenge/response (`zeroize`)
+- [x] `RA2 (5)`, `RA2ne (6)`, `RA256 (129)`, `RAne256 (130)` — RSA-2048/3072 + AES-128/256-EAX encrypted stream (`RA2UserPass` & `RA2Pass`)
+- [x] `VeNCrypt (19)` v0.2 — `Plain (256)`, `TLSNone (257)`, `TLSVnc (258)`, `TLSPlain (259)`, `X509None (260)`, `X509Vnc (261)`, `X509Plain (262)` over `rustls` (`ring`)
+- [x] `DH / Apple ARD (30)` — Diffie-Hellman + MD5 + AES-128-ECB
+
+### Pixel Encodings (100% Pure Rust Defaults)
+- [x] `Raw (0)`
+- [x] `CopyRect (1)` (overlap-safe `memmove` semantics)
+- [x] `RRE (2)`
+- [x] `Hextile (5)` (all subencoding flags)
+- [x] `Zlib (6)` (persistent session zlib stream + decompression-bomb cap)
+- [x] `TRLE (15)` and `ZRLE (16)` (64×64 tiles, 3-byte `CPIXEL`, Solid/Raw/Packed Palette/Plain RLE/Palette RLE)
+- [x] `Tight (7)` (4 zlib streams, Fill/Basic/JPEG, Copy/Palette/Gradient filters, `zune-jpeg`)
+- [x] `JPEG (21)` standalone JPEG + `VideoDecoder` trait ready for optional `--features h264`
+
+### Pseudo-Encodings & Extension Channels
+- [x] `DesktopSize (-223)`, `LastRect (-224)`, `DesktopName (-307)`
+- [x] `ExtendedDesktopSize (-308)` + `SetDesktopSize (251)` (dynamic resolution & multi-monitor)
+- [x] `Cursor (-239)`, `XCursor (-240)`, `CursorWithAlpha (-314)`
+- [x] `Fence (-312)` + `ClientFence`/`ServerFence (248)` (RTT measurement & backpressure)
+- [x] `ContinuousUpdates (-313)` + `EnableContinuousUpdates (150)`
+- [x] `QEMU Extended Key (-258)`, `QEMU Audio (-259)`, `QEMU LED State (-261)`
+- [x] `ExtendedMouseButtons (-316)`
+- [x] `Extended Clipboard (0xC0A1E5CE)` + legacy `ClientCutText`/`ServerCutText` (UTF-8 / ISO-8859-1)
+- [x] `FileTransfer (7)`, `TextChat (11)`, `XVP (250)`

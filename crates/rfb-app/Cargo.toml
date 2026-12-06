@@ -1,0 +1,73 @@
+[package]
+name = "rfb-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "rustvnc"
+path = "src/main.rs"
+
+[features]
+default = []
+turbojpeg = ["rfb-decode/turbojpeg"]
+h264 = ["rfb-decode/h264"]
+
+[dependencies]
+arboard.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+hex.workspace = true
+jpeg-encoder.workspace = true
+rfb-client.workspace = true
+rfb-config.workspace = true
+rfb-core.workspace = true
+rfb-crypto.workspace = true
+rfb-decode.workspace = true
+rfb-framebuffer.workspace = true
+rfb-hardening.workspace = true
+rfb-ipc.workspace = true
+rfb-server.workspace = true
+rfb-transport.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+cpal.workspace = true
+tray-icon.workspace = true
+
+[package.metadata.deb]
+name = "rustvnc"
+maintainer = "RustVNC Contributors <maintainers@example.com>"
+copyright = "2026, RustVNC Contributors"
+license-file = ["../../LICENSE-MIT", "0"]
+extended-description = "Pure-Rust cross-platform VNC Viewer supporting RFB 3.3-3.8, VeNCrypt TLS, RA2/RA256, Apple ARD, Tight/JPEG, ZRLE, multi-session tabs, file transfer, chat, QEMU audio, and screen recording."
+section = "net"
+priority = "optional"
+assets = [
+    ["target/release/rustvnc", "usr/bin/rustvnc", "755"],
+    ["../../packaging/linux/rustvnc.desktop", "usr/share/applications/rustvnc.desktop", "644"],
+    ["../../packaging/linux/rustvnc-mime.xml", "usr/share/mime/packages/rustvnc.xml", "644"],
+    ["../../packaging/linux/io.github.rustvnc.Viewer.metainfo.xml", "usr/share/metainfo/io.github.rustvnc.Viewer.metainfo.xml", "644"],
+]
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/rustvnc", dest = "/usr/bin/rustvnc", mode = "0755" },
+    { source = "../../packaging/linux/rustvnc.desktop", dest = "/usr/share/applications/rustvnc.desktop", mode = "0644" },
+    { source = "../../packaging/linux/rustvnc-mime.xml", dest = "/usr/share/mime/packages/rustvnc.xml", mode = "0644" },
+    { source = "../../packaging/linux/io.github.rustvnc.Viewer.metainfo.xml", dest = "/usr/share/metainfo/io.github.rustvnc.Viewer.metainfo.xml", mode = "0644" },
+]

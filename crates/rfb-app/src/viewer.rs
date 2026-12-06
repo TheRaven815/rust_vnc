@@ -1,0 +1,3284 @@
+//! Hybrid multi-session, multi-window GPU VNC Viewer (`winit` + `wgpu` + `egui` — P4).
+//!
+//! - Shared `wgpu::Device` / `wgpu::Queue` across Main Window + Detached Session OS Windows +
+//!   `MultiSurface` per-monitor windows (`P4.2.2` / `P4.2.3`)
+//! - `RealVNC` Connect-style Address Book with cached SQLite PNG thumbnails (`P4.1.2`)
+//! - `rfb-ipc::EventBus` UI <-> Core event separation & single-instance wakeup (`P4.1.1` / `P4.1.5`)
+//! - Auto-hide/pinnable floating toolbar, F8 menu, Keyboard Grab, Auto-Reconnect, File Manager,
+//!   Chat, Audio, Screen Recorder, Annotation overlay, and XVP Power controls (`P4.2` / `P4.3`)
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, mpsc as std_mpsc};
+use std::time::{Duration, Instant};
+
+use rfb_client::{
+    ClipboardConfig, SessionConfig, SessionEvent, SessionHandle, SessionInput, SharedFramebuffer,
+    SqliteTrustStore, default_pseudo_encodings, emit_session_event_on_bus,
+};
+use rfb_config::{
+    AppPaths, AppStore, BookmarkEntry, ConfigPriority, ConfigRegistry, DiagnosticsBundleInput,
+    OsKeyringStore, RecentEntry, SecretStore, VncConnectionFile, WindowPlacement, decode_rgba_png,
+    encode_rgba_thumbnail_png, format_vnc_file, parse_vnc_file, write_redacted_diagnostics_zip,
+};
+use rfb_core::{CloseReason, Encoding, EncodingId, PseudoEncoding, TextChatPayload, branding};
+use rfb_crypto::{
+    EncryptionLevel, SecVerifier, SecurityPolicy, TrustDecision, VerificationCallback,
+    VerificationPrompt,
+};
+use rfb_decode::{QualityMode, QualityProfile, QualityTier};
+use rfb_framebuffer::OutputPixelOrder;
+use rfb_hardening::HardeningReport;
+use rfb_ipc::logging::{MemoryLogBuffer, current_hostname};
+use rfb_ipc::{
+    ConnectStage, CoreEvent, EventBus, SingleInstanceGuard, generate_windows_registration_reg,
+    parse_vnc_uri, start_primary_instance,
+};
+use rfb_transport::{
+    DiscoveredServer, ProxyConfig, ReverseListener, ReverseListenerConfig, parse_target,
+};
+use tokio::runtime::Handle as RuntimeHandle;
+use tokio_util::sync::CancellationToken;
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::event::{ElementState, Modifiers, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, NamedKey as WinitNamedKey};
+use winit::window::{
+    CursorGrabMode, Fullscreen, Icon as WinitIcon, Theme as WinitTheme, Window, WindowId,
+};
+use zeroize::Zeroizing;
+
+use crate::address_book::{
+    AddressBookActions, AddressBookState, AddressBookView, render_address_book,
+};
+use crate::annotation::AnnotationState;
+use crate::audio::AudioEngine;
+use crate::clipboard::LocalClipboard;
+use crate::dialogs::{
+    AuthDialogAction, AuthDialogState, render_auth_dialog, render_connecting_modal,
+    render_security_prompt_modal,
+};
+use crate::file_manager::FileManagerState;
+use crate::i18n::{Locale, t};
+use crate::inbound_ui::{InboundServerState, render_inbound_approval_modal};
+use crate::input::{KeyboardState, extended_mouse_button_bit, mouse_button_bit, scroll_delta_bits};
+use crate::printing::RemotePrintManager;
+use crate::recorder::RecorderConfig;
+use crate::session_state::{
+    ChatMessage, MonitorSelection, PendingRedirect, ReconnectState, ScalingMode, SessionTab,
+    ViewportLayout, apply_bump_scroll, current_hms_string, layout_viewport_to_framebuffer,
+};
+use crate::session_ui::{SessionUiActions, render_session_view};
+use crate::theme::{
+    AppPalette, ThemePreference, ToolbarIcon, apply_theme, paint_status_dot, pill_toggle,
+    tiny_icon_button,
+};
+use crate::tray::{AppTray, TrayAction};
+
+/// Embedded 64×64 RGBA PNG application icon (filter-0) decoded at startup for OS windows.
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../packaging/assets/rustvnc-icon-64.png");
+
+/// Decodes the embedded `RustVNC` application icon into a `winit` window icon.
+fn load_app_window_icon() -> Option<WinitIcon> {
+    let (w, h, rgba) = decode_rgba_png(APP_ICON_PNG).ok()?;
+    WinitIcon::from_rgba(rgba, w, h).ok()
+}
+
+/// Selectable RFB encoding preference presets (P1–P3 pure-Rust codecs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncodingPreset {
+    /// Automatic modern order (`Tight/JPEG`, `ZRLE`, `CopyRect`, `Hextile`, `Zlib`, `TRLE`, `Raw`).
+    Auto,
+    /// Prefer `Tight (7)` + pure-Rust `JPEG`.
+    Tight,
+    /// Prefer `ZRLE (16)` tiled zlib compression.
+    Zrle,
+    /// Prefer `Zlib (6)` persistent stream compression.
+    Zlib,
+    /// Prefer `TRLE (15)` tiled RLE.
+    Trle,
+    /// Prefer `Hextile (5)` with `CopyRect` + `Raw` fallback.
+    Hextile,
+    /// Prefer `RRE (2)` with `CopyRect` + `Raw` fallback.
+    Rre,
+    /// Prefer `CopyRect (1)` + `Raw (0)`.
+    CopyRect,
+    /// Uncompressed `Raw (0)` only.
+    Raw,
+}
+
+impl EncodingPreset {
+    /// Human-readable label shown in the dropdown.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Tight / ZRLE / CopyRect / Hextile / Zlib / Raw)",
+            Self::Tight => "Tight + JPEG (Pure Rust)",
+            Self::Zrle => "ZRLE (64x64 Tiled Zlib)",
+            Self::Zlib => "Zlib (Persistent Stream)",
+            Self::Trle => "TRLE (Tiled RLE)",
+            Self::Hextile => "Hextile",
+            Self::Rre => "RRE",
+            Self::CopyRect => "CopyRect + Raw",
+            Self::Raw => "Raw (Uncompressed)",
+        }
+    }
+
+    /// Converts this preset into the RFB `SetEncodings` list (including P3/P4 pseudo-encodings).
+    #[must_use]
+    pub fn to_encoding_list(self) -> Vec<EncodingId> {
+        if self == Self::Auto {
+            return QualityProfile::for_tier(QualityTier::High)
+                .to_set_encodings(&default_pseudo_encodings());
+        }
+        let mut list = match self {
+            Self::Auto => unreachable!(),
+            Self::Tight => vec![
+                EncodingId::Encoding(Encoding::Tight),
+                EncodingId::Encoding(Encoding::CopyRect),
+                EncodingId::Encoding(Encoding::Zrle),
+                EncodingId::Encoding(Encoding::Raw),
+                EncodingId::Pseudo(PseudoEncoding::jpeg_quality(7)),
+                EncodingId::Pseudo(PseudoEncoding::compress_level(5)),
+            ],
+            Self::Zrle => vec![
+                EncodingId::Encoding(Encoding::Zrle),
+                EncodingId::Encoding(Encoding::CopyRect),
+                EncodingId::Encoding(Encoding::Raw),
+            ],
+            Self::Zlib => vec![
+                EncodingId::Encoding(Encoding::Zlib),
+                EncodingId::Encoding(Encoding::CopyRect),
+                EncodingId::Encoding(Encoding::Raw),
+            ],
+            Self::Trle => vec![
+                EncodingId::Encoding(Encoding::Trle),
+                EncodingId::Encoding(Encoding::CopyRect),
+                EncodingId::Encoding(Encoding::Raw),
+            ],
+            Self::Hextile => vec![
+                EncodingId::Encoding(Encoding::Hextile),
+                EncodingId::Encoding(Encoding::CopyRect),
+                EncodingId::Encoding(Encoding::Raw),
+            ],
+            Self::Rre => vec![
+                EncodingId::Encoding(Encoding::Rre),
+                EncodingId::Encoding(Encoding::CopyRect),
+                EncodingId::Encoding(Encoding::Raw),
+            ],
+            Self::CopyRect => vec![
+                EncodingId::Encoding(Encoding::CopyRect),
+                EncodingId::Encoding(Encoding::Raw),
+            ],
+            Self::Raw => vec![EncodingId::Encoding(Encoding::Raw)],
+        };
+        list.extend(default_pseudo_encodings());
+        list
+    }
+}
+
+/// Remote cursor rendering preference in the active session viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorMode {
+    /// Draw the remote cursor (hide duplicate OS arrow inside canvas).
+    Remote,
+    /// Draw a RealVNC-style local dot cursor plus the server-confirmed remote cursor.
+    Dot,
+    /// Keep the standard local OS arrow visible and also render remote cursor overlays.
+    Local,
+}
+
+impl CursorMode {
+    /// Short label shown in the cursor menu.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Remote => "Remote Cursor",
+            Self::Dot => "Dot + Remote",
+            Self::Local => "Local OS Arrow",
+        }
+    }
+}
+
+/// Initial parameters used to populate the Quick Connect launcher or connect immediately.
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct LaunchOptions {
+    /// Target host string (e.g. `192.0.2.10` or `127.0.0.1:5900`).
+    pub target: String,
+    /// Optional username (`RA2`/`RA256`, `VeNCrypt` `Plain`, Apple `ARD`).
+    pub username: String,
+    /// Optional password.
+    pub password: String,
+    /// Encryption policy (`PreferOn`, `AlwaysMaximum`, etc.).
+    pub encryption: EncryptionLevel,
+    /// Outbound proxy URL (`direct`, `system`, `http://...`, `socks5://...`).
+    pub proxy_setting: String,
+    /// Whether to save password in OS Keyring upon successful connection.
+    pub remember_password: bool,
+    /// Request a shared session in `ClientInit`.
+    pub shared: bool,
+    /// Open session in view-only mode.
+    pub view_only: bool,
+    /// Encoding preference preset.
+    pub encoding: EncodingPreset,
+    /// Initial quality mode.
+    pub quality_mode: QualityMode,
+    /// Initial scaling mode.
+    pub scaling: ScalingMode,
+    /// If `true`, initiate outbound connection immediately when the window opens.
+    pub auto_connect: bool,
+    /// If `true`, start Reverse VNC listener immediately when the window opens.
+    pub auto_listen: bool,
+    /// Local bind address for Reverse VNC listening mode.
+    pub listen_bind: String,
+}
+
+impl Default for LaunchOptions {
+    fn default() -> Self {
+        Self {
+            target: String::new(),
+            username: String::new(),
+            password: String::new(),
+            encryption: EncryptionLevel::PreferOn,
+            proxy_setting: "direct".to_owned(),
+            remember_password: false,
+            shared: true,
+            view_only: false,
+            encoding: EncodingPreset::Auto,
+            quality_mode: QualityMode::Auto,
+            scaling: ScalingMode::Fit,
+            auto_connect: false,
+            auto_listen: false,
+            listen_bind: format!("0.0.0.0:{}", branding::DEFAULT_REVERSE_PORT),
+        }
+    }
+}
+
+/// Active tab inside the Main Window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum MainTab {
+    #[default]
+    AddressBook,
+    Session(u64),
+}
+
+/// Role of each live OS window managed by `ViewerApp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowRole {
+    /// Primary tabbed window hosting the Address Book + docked sessions.
+    Main,
+    /// Independent detached session OS window (`P4.2.2`).
+    DetachedSession { session_id: u64 },
+    /// Per-monitor window spawned via `MultiSurface` (`P4.2.3`).
+    MultiSurfaceMonitor {
+        session_id: u64,
+        monitor_index: usize,
+    },
+}
+
+/// Shared GPU adapter & device reused across all main and detached OS windows.
+struct GpuShared {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+struct FbTexture {
+    texture: wgpu::Texture,
+    id: egui::TextureId,
+    size: (u16, u16),
+}
+
+struct WindowSurface {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    surface_config: wgpu::SurfaceConfiguration,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+    fb_textures: HashMap<u64, FbTexture>,
+    thumbnails: HashMap<String, egui::TextureHandle>,
+    role: WindowRole,
+    modifiers: Modifiers,
+    last_cursor: Option<egui::Pos2>,
+    multi_pan: egui::Vec2,
+}
+
+impl WindowSurface {
+    fn new(
+        rt_handle: &RuntimeHandle,
+        shared: &mut Option<GpuShared>,
+        window: Arc<Window>,
+        role: WindowRole,
+        dark_mode: bool,
+    ) -> Result<Self, String> {
+        let (surface, adapter_ref, device_ref, queue_ref) = if let Some(gpu) = shared.as_ref() {
+            let surface = gpu
+                .instance
+                .create_surface(Arc::clone(&window))
+                .map_err(|e| format!("failed to create wgpu surface: {e}"))?;
+            (surface, &gpu.adapter, &gpu.device, &gpu.queue)
+        } else {
+            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+            let surface = instance
+                .create_surface(Arc::clone(&window))
+                .map_err(|e| format!("failed to create wgpu surface: {e}"))?;
+            let adapter = rt_handle
+                .block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: false,
+                }))
+                .ok_or_else(|| "no compatible GPU adapter found".to_owned())?;
+            let (device, queue) = rt_handle
+                .block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
+                .map_err(|e| format!("failed to request GPU device: {e}"))?;
+            *shared = Some(GpuShared {
+                instance,
+                adapter,
+                device,
+                queue,
+            });
+            let gpu = shared
+                .as_ref()
+                .ok_or_else(|| "GPU shared state missing".to_owned())?;
+            (surface, &gpu.adapter, &gpu.device, &gpu.queue)
+        };
+
+        let phys = window.inner_size();
+        let caps = surface.get_capabilities(adapter_ref);
+        let surface_format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(wgpu::TextureFormat::is_srgb)
+            .or_else(|| caps.formats.first().copied())
+            .ok_or_else(|| "surface reports no supported texture formats".to_owned())?;
+
+        let surface_config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: surface_format,
+            width: phys.width.max(1),
+            height: phys.height.max(1),
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: caps
+                .alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Auto),
+            view_formats: Vec::new(),
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(device_ref, &surface_config);
+        let _ = queue_ref;
+
+        let egui_ctx = egui::Context::default();
+        let _ = apply_theme(&egui_ctx, dark_mode);
+        #[allow(clippy::cast_possible_truncation)]
+        let pixels_per_point = window.scale_factor() as f32;
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(pixels_per_point),
+            None,
+            None,
+        );
+        let egui_renderer = egui_wgpu::Renderer::new(device_ref, surface_format, None, 1, false);
+
+        Ok(Self {
+            window,
+            surface,
+            surface_config,
+            egui_ctx,
+            egui_state,
+            egui_renderer,
+            fb_textures: HashMap::new(),
+            thumbnails: HashMap::new(),
+            role,
+            modifiers: Modifiers::default(),
+            last_cursor: None,
+            multi_pan: egui::Vec2::ZERO,
+        })
+    }
+
+    fn resize_surface(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.surface_config.width = width;
+        self.surface_config.height = height;
+        self.surface.configure(device, &self.surface_config);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn sync_framebuffer_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        session_id: u64,
+        fb: &SharedFramebuffer,
+    ) -> Option<(egui::TextureId, u16, u16)> {
+        let mut recreate = None;
+        let mut uploads: Vec<(rfb_core::Rect, Vec<u8>)> = Vec::new();
+        let mut fb_size = (0u16, 0u16);
+
+        let cur_size = self.fb_textures.get(&session_id).map(|t| t.size);
+
+        // If detached/multi-surface window needs initial texture upload even when dirty was
+        // consumed by another window, snapshot full frame when texture is missing.
+        if cur_size.is_none() {
+            if let Some((w, h, rgba)) = fb.snapshot_rgba() {
+                if w > 0 && h > 0 {
+                    recreate = Some((w, h, rgba));
+                    fb_size = (w, h);
+                }
+            }
+        } else {
+            let _ = fb.consume_dirty(|w, h, _order, pixels, dirty| {
+                fb_size = (w, h);
+                if cur_size != Some((w, h)) {
+                    recreate = Some((w, h, pixels.to_vec()));
+                    return;
+                }
+                if dirty.is_empty() {
+                    return;
+                }
+                let stride = usize::from(w) * 4;
+                for &r in dirty.rects() {
+                    if r.is_empty() {
+                        continue;
+                    }
+                    let rw = usize::from(r.width) * 4;
+                    let rh = usize::from(r.height);
+                    let mut patch = Vec::with_capacity(rw * rh);
+                    for row in 0..rh {
+                        let start = (usize::from(r.y) + row) * stride + usize::from(r.x) * 4;
+                        let end = start + rw;
+                        if end <= pixels.len() {
+                            patch.extend_from_slice(&pixels[start..end]);
+                        }
+                    }
+                    uploads.push((r, patch));
+                }
+            });
+        }
+
+        if let Some((w, h, full_pixels)) = recreate {
+            if w > 0 && h > 0 {
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("rfb_framebuffer"),
+                    size: wgpu::Extent3d {
+                        width: u32::from(w),
+                        height: u32::from(h),
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &full_pixels,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(u32::from(w) * 4),
+                        rows_per_image: Some(u32::from(h)),
+                    },
+                    wgpu::Extent3d {
+                        width: u32::from(w),
+                        height: u32::from(h),
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let id = self.egui_renderer.register_native_texture(
+                    device,
+                    &view,
+                    wgpu::FilterMode::Linear,
+                );
+                if let Some(old) = self.fb_textures.insert(
+                    session_id,
+                    FbTexture {
+                        texture,
+                        id,
+                        size: (w, h),
+                    },
+                ) {
+                    self.egui_renderer.free_texture(&old.id);
+                }
+            }
+        } else if let Some(fb_tex) = self.fb_textures.get(&session_id) {
+            for (r, patch) in uploads {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &fb_tex.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: u32::from(r.x),
+                            y: u32::from(r.y),
+                            z: 0,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &patch,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(u32::from(r.width) * 4),
+                        rows_per_image: Some(u32::from(r.height)),
+                    },
+                    wgpu::Extent3d {
+                        width: u32::from(r.width),
+                        height: u32::from(r.height),
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+
+        let _ = fb_size;
+        self.fb_textures
+            .get(&session_id)
+            .map(|t| (t.id, t.size.0, t.size.1))
+    }
+
+    fn reload_thumbnails(&mut self, store: &AppStore) {
+        self.thumbnails.clear();
+        if let Ok(items) = store.list_thumbnails() {
+            for (id, png_bytes) in items {
+                if let Ok((w, h, rgba)) = decode_rgba_png(&png_bytes) {
+                    let img =
+                        egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                    let tex = self.egui_ctx.load_texture(
+                        format!("thumb_{id}"),
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.thumbnails.insert(id, tex);
+                }
+            }
+        }
+    }
+}
+
+/// Pending interactive TOFU / MITM / Unencrypted security dialog awaiting user choice.
+struct PendingSecurityPrompt {
+    prompt: VerificationPrompt,
+    reply: std_mpsc::SyncSender<TrustDecision>,
+}
+
+/// In-flight connection task metadata.
+struct ConnectingTask {
+    session_id: u64,
+    target: String,
+    stage: ConnectStage,
+    cancel: CancellationToken,
+}
+
+/// Custom events pushed from background async tasks to the `winit` event loop.
+enum UserEvent {
+    ConnectStageChanged {
+        session_id: u64,
+        stage: ConnectStage,
+    },
+    ConnectSucceeded {
+        session_id: u64,
+        opts: LaunchOptions,
+        handle: SessionHandle,
+        replace_session_id: Option<u64>,
+    },
+    ConnectFailed {
+        session_id: u64,
+        opts: LaunchOptions,
+        reason: CloseReason,
+        detail: String,
+        replace_session_id: Option<u64>,
+    },
+    SecurityPrompt {
+        prompt: VerificationPrompt,
+        reply: std_mpsc::SyncSender<TrustDecision>,
+    },
+    ReverseListening(String),
+    ReverseStopped(Option<String>),
+    MdnsFinished(Result<Vec<DiscoveredServer>, String>),
+    Session {
+        session_id: u64,
+        event: SessionEvent,
+    },
+    ExternalTarget(String),
+}
+
+/// Bridges `rfb-crypto`'s synchronous [`VerificationCallback`] to the `egui` modal dialog.
+#[derive(Debug)]
+struct GuiVerificationCallback {
+    proxy: EventLoopProxy<UserEvent>,
+}
+
+impl VerificationCallback for GuiVerificationCallback {
+    fn verify(&self, prompt: &VerificationPrompt) -> TrustDecision {
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        if self
+            .proxy
+            .send_event(UserEvent::SecurityPrompt {
+                prompt: prompt.clone(),
+                reply: tx,
+            })
+            .is_err()
+        {
+            return TrustDecision::Reject;
+        }
+        tokio::task::block_in_place(|| rx.recv().unwrap_or(TrustDecision::Reject))
+    }
+}
+
+/// Opens the desktop application window (Address Book + Hybrid Multi-Session GPU Viewer).
+pub fn run_app_window(
+    rt_handle: &RuntimeHandle,
+    options: LaunchOptions,
+    log_buf: MemoryLogBuffer,
+    hardening_report: HardeningReport,
+) -> Result<(), String> {
+    let event_loop = EventLoop::<UserEvent>::with_user_event()
+        .build()
+        .map_err(|e| format!("failed to create winit event loop: {e}"))?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+
+    let proxy = event_loop.create_proxy();
+    let auto_connect = options.auto_connect;
+    let auto_listen = options.auto_listen;
+
+    let store = open_persistent_store();
+    let bookmarks = store.list_bookmarks().unwrap_or_default();
+    let recents = store.list_recents(25).unwrap_or_default();
+
+    let (bus, _cmd_rx) = EventBus::new(64, 256);
+    let bus = Arc::new(bus);
+
+    // Start single-instance local IPC listener (P4.1.5)
+    let instance_guard = start_single_instance_listener(rt_handle, &proxy);
+
+    let mut ab = AddressBookState::default();
+    if !options.target.is_empty() {
+        ab.direct_target.clone_from(&options.target);
+    }
+
+    let mut app = ViewerApp {
+        rt_handle: rt_handle.clone(),
+        proxy,
+        bus,
+        _instance_guard: instance_guard,
+        store,
+        keyring: OsKeyringStore::default(),
+        local_clipboard: LocalClipboard::new(),
+        last_clipboard_poll: Instant::now(),
+        locale: Locale::detect(),
+        theme_pref: ThemePreference::System,
+        system_theme: None,
+        bookmarks,
+        recents,
+        discovered: Vec::new(),
+        mdns_scanning: false,
+        address_book: ab,
+        inbound_server: InboundServerState::default(),
+        tray: None,
+        quick_form: options,
+        show_password: false,
+        last_error: None,
+        info_note: None,
+        connecting: None,
+        auth_dialog: None,
+        auth_dialog_opts: None,
+        listening_cancel: None,
+        listening_addr: None,
+        pending_prompt: None,
+        next_session_id: 1,
+        sessions: Vec::new(),
+        active_tab: MainTab::AddressBook,
+        gpu_shared: None,
+        windows: HashMap::new(),
+        main_window_id: None,
+        auto_connect_pending: auto_connect,
+        auto_listen_pending: auto_listen,
+        pending_detach_requests: Vec::new(),
+        pending_reattach_requests: Vec::new(),
+        pending_multi_surface_requests: Vec::new(),
+        log_buf,
+        hardening_report,
+    };
+
+    let run_res = event_loop
+        .run_app(&mut app)
+        .map_err(|e| format!("winit event loop failed: {e}"));
+
+    app.shutdown_all();
+    run_res
+}
+
+fn start_single_instance_listener(
+    rt_handle: &RuntimeHandle,
+    proxy: &EventLoopProxy<UserEvent>,
+) -> Option<SingleInstanceGuard> {
+    let paths = AppPaths::resolve_default().ok()?;
+    let desc = paths.data_dir.join("instance.json");
+    let (guard, mut rx) = rt_handle.block_on(start_primary_instance(desc)).ok()?;
+    let proxy_clone = proxy.clone();
+    rt_handle.spawn(async move {
+        while let Some(target) = rx.recv().await {
+            let _ = proxy_clone.send_event(UserEvent::ExternalTarget(target));
+        }
+    });
+    Some(guard)
+}
+
+fn open_persistent_store() -> Arc<AppStore> {
+    if let Ok(paths) = AppPaths::resolve_default() {
+        if paths.ensure_dirs().is_ok() {
+            if let Ok(store) = AppStore::open(&paths.sqlite_db_path()) {
+                return Arc::new(store);
+            }
+        }
+    }
+    tracing::warn!(target: "Viewer", "Falling back to in-memory SQLite store");
+    Arc::new(
+        AppStore::open_in_memory()
+            .unwrap_or_else(|err| panic!("in-memory SQLite initialization failed: {err}")),
+    )
+}
+
+#[allow(clippy::struct_excessive_bools)]
+struct ViewerApp {
+    rt_handle: RuntimeHandle,
+    proxy: EventLoopProxy<UserEvent>,
+    bus: Arc<EventBus>,
+    _instance_guard: Option<SingleInstanceGuard>,
+    store: Arc<AppStore>,
+    keyring: OsKeyringStore,
+    local_clipboard: LocalClipboard,
+    last_clipboard_poll: Instant,
+    locale: Locale,
+    theme_pref: ThemePreference,
+    system_theme: Option<WinitTheme>,
+    bookmarks: Vec<BookmarkEntry>,
+    recents: Vec<RecentEntry>,
+    discovered: Vec<DiscoveredServer>,
+    mdns_scanning: bool,
+    address_book: AddressBookState,
+    inbound_server: InboundServerState,
+    tray: Option<AppTray>,
+    quick_form: LaunchOptions,
+    show_password: bool,
+    last_error: Option<String>,
+    info_note: Option<String>,
+    connecting: Option<ConnectingTask>,
+    auth_dialog: Option<AuthDialogState>,
+    auth_dialog_opts: Option<LaunchOptions>,
+    listening_cancel: Option<CancellationToken>,
+    listening_addr: Option<String>,
+    pending_prompt: Option<PendingSecurityPrompt>,
+    next_session_id: u64,
+    sessions: Vec<SessionTab>,
+    active_tab: MainTab,
+    gpu_shared: Option<GpuShared>,
+    windows: HashMap<WindowId, WindowSurface>,
+    main_window_id: Option<WindowId>,
+    auto_connect_pending: bool,
+    auto_listen_pending: bool,
+    pending_detach_requests: Vec<u64>,
+    pending_reattach_requests: Vec<(u64, WindowId)>,
+    pending_multi_surface_requests: Vec<u64>,
+    log_buf: MemoryLogBuffer,
+    hardening_report: HardeningReport,
+}
+
+impl ViewerApp {
+    fn export_diagnostics_bundle(&mut self) {
+        let Ok(paths) = AppPaths::resolve_default() else {
+            self.last_error = Some("Could not resolve application data directory".to_owned());
+            return;
+        };
+        let _ = paths.ensure_dirs();
+
+        let mut reg = ConfigRegistry::with_standard_defaults();
+        if let Ok(raw_toml) = std::fs::read_to_string(paths.config_toml_path()) {
+            let _ = reg.load_toml_str(&raw_toml, ConfigPriority::UserSetting, "config.toml");
+        }
+        let config_summary = reg.export_user_toml().unwrap_or_default();
+
+        let mut log_bytes = Vec::new();
+        let _ = self.log_buf.replay_into(
+            &mut log_bytes,
+            &current_hostname(),
+            branding::APP_NAME,
+            std::process::id(),
+        );
+        let logs_text = String::from_utf8_lossy(&log_bytes).into_owned();
+        let bookmarks_json =
+            serde_json::to_string_pretty(&self.bookmarks).unwrap_or_else(|_| "[]".to_owned());
+        let hardening_report_json = serde_json::to_string(&self.hardening_report).ok();
+
+        let stamp = time::OffsetDateTime::now_utc().unix_timestamp();
+        let out_path = paths
+            .data_dir
+            .join(format!("rustvnc-diagnostics-{stamp}.zip"));
+
+        let input = DiagnosticsBundleInput {
+            app_version: branding::APP_VERSION.to_owned(),
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            hardening_report_json,
+            config_summary,
+            logs_text,
+            bookmarks_json,
+            build_features: vec![
+                format!("turbojpeg={}", cfg!(feature = "turbojpeg")),
+                format!("h264={}", cfg!(feature = "h264")),
+            ],
+        };
+
+        match write_redacted_diagnostics_zip(&out_path, &input) {
+            Ok(bytes) => {
+                self.info_note = Some(format!(
+                    "{}: {} ({bytes} B)",
+                    t(
+                        self.locale,
+                        "Tanılama paketi oluşturuldu",
+                        "Diagnostics bundle written"
+                    ),
+                    out_path.display()
+                ));
+            }
+            Err(err) => {
+                self.last_error = Some(format!(
+                    "{}: {err}",
+                    t(
+                        self.locale,
+                        "Tanılama paketi oluşturulamadı",
+                        "Failed to export diagnostics"
+                    )
+                ));
+            }
+        }
+    }
+
+    fn is_dark(&self) -> bool {
+        self.theme_pref.is_dark(self.system_theme)
+    }
+
+    fn palette(&self) -> AppPalette {
+        AppPalette::for_mode(self.is_dark())
+    }
+
+    fn apply_theme_to_all_windows(&mut self) {
+        let dark = self.is_dark();
+        for surf in self.windows.values_mut() {
+            let _ = apply_theme(&surf.egui_ctx, dark);
+            surf.window.request_redraw();
+        }
+    }
+
+    fn request_redraw_all(&self) {
+        for surf in self.windows.values() {
+            surf.window.request_redraw();
+        }
+    }
+
+    fn save_main_window_placement(&self) {
+        let Some(main_id) = self.main_window_id else {
+            return;
+        };
+        let Some(surf) = self.windows.get(&main_id) else {
+            return;
+        };
+        let maximized = surf.window.is_maximized();
+        let scale = surf.window.scale_factor().max(0.5);
+        let phys = surf.window.inner_size();
+        let pos = surf
+            .window
+            .outer_position()
+            .unwrap_or(PhysicalPosition::new(100, 100));
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let placement = WindowPlacement {
+            x: pos.x,
+            y: pos.y,
+            width: ((f64::from(phys.width) / scale).round() as u32).clamp(640, 4096),
+            height: ((f64::from(phys.height) / scale).round() as u32).clamp(420, 2160),
+            maximized,
+        };
+        let _ = self.store.save_window_placement("main", placement);
+    }
+
+    fn shutdown_all(&mut self) {
+        self.save_main_window_placement();
+        self.inbound_server.stop(&self.rt_handle);
+        self.tray = None;
+        if let Some(conn) = self.connecting.take() {
+            conn.cancel.cancel();
+        }
+        if let Some(cancel) = self.listening_cancel.take() {
+            cancel.cancel();
+        }
+        for mut s in self.sessions.drain(..) {
+            if let Some(rec) = s.recorder.take() {
+                let _ = rec.stop();
+            }
+            let _ = s.input_tx.try_send(SessionInput::Disconnect);
+            s.cancel.cancel();
+        }
+    }
+
+    fn reload_store_lists(&mut self) {
+        self.bookmarks = self.store.list_bookmarks().unwrap_or_default();
+        self.recents = self.store.list_recents(25).unwrap_or_default();
+        if let Some(main_id) = self.main_window_id {
+            if let Some(surf) = self.windows.get_mut(&main_id) {
+                surf.reload_thumbnails(&self.store);
+            }
+        }
+    }
+
+    fn prefill_keyring_password(&mut self, opts: &mut LaunchOptions) {
+        if !opts.password.is_empty() {
+            return;
+        }
+        if let Ok((host, port)) = parse_target(&opts.target, branding::DEFAULT_RFB_PORT) {
+            let key = format!("{host}:{port}");
+            if let Ok(Some(secret)) = self.keyring.get_secret(&key) {
+                secret.as_str().clone_into(&mut opts.password);
+                opts.remember_password = true;
+            }
+        }
+    }
+
+    fn connect_from_bookmark(&mut self, bm: &BookmarkEntry) {
+        let quality = match bm.quality.to_ascii_lowercase().as_str() {
+            "high" => QualityMode::High,
+            "medium" => QualityMode::Medium,
+            "low" => QualityMode::Low,
+            _ => QualityMode::Auto,
+        };
+        let mut opts = LaunchOptions {
+            target: bm.target_string(),
+            username: bm.username.clone().unwrap_or_default(),
+            password: String::new(),
+            encryption: EncryptionLevel::parse(&bm.encryption).unwrap_or(EncryptionLevel::PreferOn),
+            proxy_setting: self.quick_form.proxy_setting.clone(),
+            remember_password: false,
+            shared: bm.shared,
+            view_only: bm.view_only,
+            encoding: EncodingPreset::Auto,
+            quality_mode: quality,
+            scaling: ScalingMode::from_bookmark_str(&bm.scaling),
+            auto_connect: false,
+            auto_listen: false,
+            listen_bind: self.quick_form.listen_bind.clone(),
+        };
+        self.prefill_keyring_password(&mut opts);
+        self.start_connect(opts, None);
+    }
+
+    fn handle_external_target(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        // 1. Check `rustvnc://` or `vnc://` URI
+        if let Some(uri) = parse_vnc_uri(trimmed) {
+            let mut opts = LaunchOptions {
+                target: uri.target_string(),
+                username: uri.username.unwrap_or_default(),
+                encryption: uri
+                    .encryption
+                    .as_deref()
+                    .and_then(EncryptionLevel::parse)
+                    .unwrap_or(EncryptionLevel::PreferOn),
+                view_only: uri.view_only.unwrap_or(false),
+                shared: uri.shared.unwrap_or(true),
+                ..LaunchOptions::default()
+            };
+            self.prefill_keyring_password(&mut opts);
+            self.start_connect(opts, None);
+            return;
+        }
+        // 2. Check `.vnc` profile file path
+        let path = PathBuf::from(trimmed);
+        if path.exists() {
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                if let Ok(vnc) = parse_vnc_file(&content) {
+                    let mut opts = LaunchOptions {
+                        target: vnc.effective_target(),
+                        username: vnc.username.unwrap_or_default(),
+                        password: vnc
+                            .password
+                            .map_or_else(String::new, |p| p.as_str().to_owned()),
+                        encryption: vnc
+                            .encryption
+                            .as_deref()
+                            .and_then(EncryptionLevel::parse)
+                            .unwrap_or(EncryptionLevel::PreferOn),
+                        view_only: vnc.view_only.unwrap_or(false),
+                        shared: vnc.shared.unwrap_or(true),
+                        ..LaunchOptions::default()
+                    };
+                    self.prefill_keyring_password(&mut opts);
+                    self.start_connect(opts, None);
+                    return;
+                }
+            }
+        }
+        // 3. Fallback: treat as host:port
+        let mut opts = LaunchOptions {
+            target: trimmed.to_owned(),
+            ..LaunchOptions::default()
+        };
+        self.prefill_keyring_password(&mut opts);
+        self.start_connect(opts, None);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn start_connect(&mut self, mut opts: LaunchOptions, replace_session_id: Option<u64>) {
+        if self.connecting.is_some() {
+            return;
+        }
+        // If user entered a `rustvnc://` URI directly into the Direct Connection bar, parse it.
+        if let Some(uri) = parse_vnc_uri(&opts.target) {
+            opts.target = uri.target_string();
+            if opts.username.is_empty() {
+                if let Some(u) = uri.username {
+                    opts.username = u;
+                }
+            }
+            if let Some(enc) = uri.encryption.as_deref().and_then(EncryptionLevel::parse) {
+                opts.encryption = enc;
+            }
+            if let Some(vo) = uri.view_only {
+                opts.view_only = vo;
+            }
+            if let Some(sh) = uri.shared {
+                opts.shared = sh;
+            }
+        }
+
+        let target = opts.target.trim().to_owned();
+        if target.is_empty() {
+            self.last_error = Some(
+                t(
+                    self.locale,
+                    "Lütfen bir VNC sunucu adresi girin.",
+                    "Please enter a VNC server address.",
+                )
+                .to_owned(),
+            );
+            return;
+        }
+        opts.target.clone_from(&target);
+        self.prefill_keyring_password(&mut opts);
+
+        let proxy_cfg = match ProxyConfig::parse_setting(&opts.proxy_setting) {
+            Ok(p) => p,
+            Err(err) => {
+                self.last_error = Some(format!("Proxy error: {err}"));
+                return;
+            }
+        };
+
+        let session_id = replace_session_id.unwrap_or_else(|| {
+            let id = self.next_session_id;
+            self.next_session_id += 1;
+            id
+        });
+
+        self.last_error = None;
+        self.info_note = None;
+
+        let mut cfg = SessionConfig::new(target.clone());
+        cfg.username = (!opts.username.trim().is_empty()).then(|| opts.username.trim().to_owned());
+        cfg.password = (!opts.password.is_empty()).then(|| Zeroizing::new(opts.password.clone()));
+        cfg.security_policy = SecurityPolicy::new(opts.encryption);
+        cfg.verifier = SecVerifier::new(
+            Arc::new(SqliteTrustStore::new(Arc::clone(&self.store))),
+            Arc::new(GuiVerificationCallback {
+                proxy: self.proxy.clone(),
+            }),
+        );
+        cfg.proxy = proxy_cfg;
+        cfg.shared = opts.shared;
+        cfg.view_only = opts.view_only;
+        cfg.encodings = opts.encoding.to_encoding_list();
+        cfg.quality_mode = opts.quality_mode;
+        cfg.output_order = OutputPixelOrder::Rgba8;
+
+        let cancel = CancellationToken::new();
+        let cancel_bg = cancel.clone();
+        self.connecting = Some(ConnectingTask {
+            session_id,
+            target: target.clone(),
+            stage: ConnectStage::ConnectingTcp,
+            cancel,
+        });
+
+        let _ = self.bus.emit(CoreEvent::SessionConnecting {
+            session_id,
+            endpoint: target.clone(),
+            stage: ConnectStage::ConnectingTcp,
+        });
+
+        let proxy = self.proxy.clone();
+        let bus = Arc::clone(&self.bus);
+        self.rt_handle.spawn(async move {
+            let _ = proxy.send_event(UserEvent::ConnectStageChanged {
+                session_id,
+                stage: ConnectStage::Authenticating,
+            });
+            let _ = bus.emit(CoreEvent::SessionConnecting {
+                session_id,
+                endpoint: target.clone(),
+                stage: ConnectStage::Authenticating,
+            });
+
+            let result = tokio::select! {
+                () = cancel_bg.cancelled() => {
+                    let _ = proxy.send_event(UserEvent::ConnectFailed {
+                        session_id,
+                        opts,
+                        reason: CloseReason::Cancelled,
+                        detail: "Connection cancelled by user".to_owned(),
+                        replace_session_id,
+                    });
+                    return;
+                }
+                res = rfb_client::connect(cfg) => res,
+            };
+
+            match result {
+                Ok(handle) => {
+                    let _ = proxy.send_event(UserEvent::ConnectSucceeded {
+                        session_id,
+                        opts,
+                        handle,
+                        replace_session_id,
+                    });
+                }
+                Err(err) => {
+                    let reason = err.close_reason();
+                    let _ = proxy.send_event(UserEvent::ConnectFailed {
+                        session_id,
+                        opts,
+                        reason,
+                        detail: err.to_string(),
+                        replace_session_id,
+                    });
+                }
+            }
+        });
+
+        self.request_redraw_all();
+    }
+
+    fn toggle_reverse_listen(&mut self) {
+        if let Some(cancel) = self.listening_cancel.take() {
+            cancel.cancel();
+            self.listening_addr = None;
+            return;
+        }
+        let bind_addr = self.quick_form.listen_bind.trim().to_owned();
+        if bind_addr.is_empty() {
+            self.last_error = Some("Reverse VNC bind address cannot be empty".to_owned());
+            return;
+        }
+
+        let opts = self.quick_form.clone();
+        let mut cfg = SessionConfig::new("reverse-vnc");
+        cfg.username = (!opts.username.trim().is_empty()).then(|| opts.username.trim().to_owned());
+        cfg.password = (!opts.password.is_empty()).then(|| Zeroizing::new(opts.password.clone()));
+        cfg.security_policy = SecurityPolicy::new(opts.encryption);
+        cfg.verifier = SecVerifier::new(
+            Arc::new(SqliteTrustStore::new(Arc::clone(&self.store))),
+            Arc::new(GuiVerificationCallback {
+                proxy: self.proxy.clone(),
+            }),
+        );
+        cfg.shared = opts.shared;
+        cfg.view_only = opts.view_only;
+        cfg.encodings = opts.encoding.to_encoding_list();
+        cfg.output_order = OutputPixelOrder::Rgba8;
+
+        let cancel = CancellationToken::new();
+        let cancel_bg = cancel.clone();
+        self.listening_cancel = Some(cancel);
+        let proxy = self.proxy.clone();
+        let session_id = self.next_session_id;
+        self.next_session_id += 1;
+
+        self.rt_handle.spawn(async move {
+            let listener = match ReverseListener::bind(ReverseListenerConfig {
+                bind_addr: bind_addr.clone(),
+                ..ReverseListenerConfig::default()
+            })
+            .await
+            {
+                Ok(l) => l,
+                Err(err) => {
+                    let _ = proxy.send_event(UserEvent::ReverseStopped(Some(format!(
+                        "Reverse VNC bind failed ({bind_addr}): {err}"
+                    ))));
+                    return;
+                }
+            };
+            let local_str = listener.local_addr().to_string();
+            let _ = proxy.send_event(UserEvent::ReverseListening(local_str));
+
+            let accepted = listener.accept(&cancel_bg).await;
+
+            let inbound = match accepted {
+                Ok(conn) => conn,
+                Err(err) => {
+                    if cancel_bg.is_cancelled() {
+                        let _ = proxy.send_event(UserEvent::ReverseStopped(None));
+                    } else {
+                        let _ = proxy.send_event(UserEvent::ReverseStopped(Some(format!(
+                            "Reverse VNC accept failed: {err}"
+                        ))));
+                    }
+                    return;
+                }
+            };
+            let _ = proxy.send_event(UserEvent::ReverseStopped(None));
+            let mut opts_peer = opts;
+            opts_peer.target = inbound.peer_addr.to_string();
+            cfg.target = inbound.peer_addr.to_string();
+            match rfb_client::connect_with_stream(inbound.stream, cfg).await {
+                Ok(handle) => {
+                    let _ = proxy.send_event(UserEvent::ConnectSucceeded {
+                        session_id,
+                        opts: opts_peer,
+                        handle,
+                        replace_session_id: None,
+                    });
+                }
+                Err(err) => {
+                    let _ = proxy.send_event(UserEvent::ConnectFailed {
+                        session_id,
+                        opts: opts_peer,
+                        reason: err.close_reason(),
+                        detail: err.to_string(),
+                        replace_session_id: None,
+                    });
+                }
+            }
+        });
+    }
+
+    fn start_mdns_scan(&mut self) {
+        if self.mdns_scanning {
+            return;
+        }
+        self.mdns_scanning = true;
+        let proxy = self.proxy.clone();
+        self.rt_handle.spawn(async move {
+            let res = rfb_transport::discover_vnc_servers(Duration::from_secs(3))
+                .await
+                .map_err(|e| e.to_string());
+            let _ = proxy.send_event(UserEvent::MdnsFinished(res));
+        });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn attach_session(
+        &mut self,
+        session_id: u64,
+        opts: LaunchOptions,
+        handle: SessionHandle,
+        replace_session_id: Option<u64>,
+    ) {
+        let SessionHandle {
+            info,
+            framebuffer,
+            input_tx,
+            mut event_rx,
+            cancel,
+            task,
+        } = handle;
+
+        // Record recent connection & touch bookmark + optional Keyring save.
+        let canonical = parse_target(&opts.target, branding::DEFAULT_RFB_PORT)
+            .map_or_else(|_| opts.target.clone(), |(h, p)| format!("{h}:{p}"));
+        let user_opt = (!opts.username.trim().is_empty()).then(|| opts.username.trim().to_owned());
+        let _ = self.store.record_recent(&canonical, user_opt.as_deref());
+        if let Ok((host, port)) = parse_target(&opts.target, branding::DEFAULT_RFB_PORT) {
+            let _ = self.store.touch_bookmark_connected(&host, port);
+        }
+        if opts.remember_password && !opts.password.is_empty() {
+            let _ = self.keyring.set_secret(&canonical, &opts.password);
+        }
+        self.reload_store_lists();
+
+        // Spawn event forwarder projecting into both `winit` event loop and `rfb-ipc::EventBus`.
+        let proxy = self.proxy.clone();
+        let bus = Arc::clone(&self.bus);
+        let _ = bus.emit(CoreEvent::SessionConnected {
+            session_id,
+            desktop_name: info.desktop_name.clone(),
+            width: info.width,
+            height: info.height,
+            security_detail: info.security_detail.clone(),
+            encrypted: info.encrypted,
+        });
+        self.rt_handle.spawn(async move {
+            while let Some(event) = event_rx.recv().await {
+                emit_session_event_on_bus(&bus, session_id, &event);
+                if proxy
+                    .send_event(UserEvent::Session { session_id, event })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let session_pw = (!opts.password.is_empty()).then(|| Zeroizing::new(opts.password.clone()));
+
+        if let Some(existing_id) = replace_session_id {
+            if let Some(tab) = self.sessions.iter_mut().find(|s| s.id == existing_id) {
+                tab.info = info;
+                tab.framebuffer = framebuffer;
+                tab.input_tx = input_tx;
+                tab.cancel = cancel;
+                tab.task = Some(task);
+                tab.closed_reason = None;
+                tab.reconnect = None;
+                tab.session_password = session_pw;
+                tab.connected_at = Instant::now();
+                tab.thumbnail_saved = false;
+                tab.cursor_texture = None;
+                return;
+            }
+        }
+
+        let tab = SessionTab {
+            id: session_id,
+            target: opts.target,
+            username: opts.username,
+            encryption: opts.encryption,
+            proxy_setting: opts.proxy_setting,
+            shared: opts.shared,
+            encoding: opts.encoding,
+            info,
+            framebuffer,
+            input_tx,
+            cancel,
+            task: Some(task),
+            screens: Vec::new(),
+            monitor_selection: MonitorSelection::All,
+            scaling: opts.scaling,
+            pan: egui::Vec2::ZERO,
+            bump_scroll_speed: 14.0,
+            last_layout: None,
+            viewport_layer_id: None,
+            toolbar_pinned: true,
+            toolbar_revealed_until: Some(Instant::now() + Duration::from_secs(3)),
+            f8_menu_open: false,
+            keyboard_grab: false,
+            fullscreen: false,
+            info_panel_open: false,
+            view_only: opts.view_only,
+            button_mask: 0,
+            extended_button_mask: 0,
+            last_cursor_logical: None,
+            cursor_mode: CursorMode::Remote,
+            remote_cursor_pos: None,
+            server_cursor_pos: None,
+            remote_cursor_shape: None,
+            cursor_texture: None,
+            quality_mode: opts.quality_mode,
+            clipboard_config: ClipboardConfig::default(),
+            session_password: session_pw,
+            extended_desktop_supported: false,
+            auto_resize: false,
+            pending_resize: None,
+            led_state: 0,
+            stats: None,
+            bell_until: None,
+            keyboard: KeyboardState::new(),
+            status_note: None,
+            closed_reason: None,
+            reconnect: None,
+            chat_open: false,
+            auto_launch_chat: true,
+            chat_messages: Vec::new(),
+            chat_draft: String::new(),
+            chat_unread: 0,
+            audio: AudioEngine::default(),
+            file_manager: FileManagerState::default(),
+            annotation: AnnotationState::default(),
+            recorder: None,
+            recorder_config: RecorderConfig::default(),
+            pending_xvp_confirm: None,
+            printing: RemotePrintManager::default(),
+            print_panel_open: false,
+            pending_redirect: None,
+            thumbnail_saved: false,
+            connected_at: Instant::now(),
+            detached_window: None,
+        };
+
+        self.sessions.push(tab);
+        self.active_tab = MainTab::Session(session_id);
+        self.request_redraw_all();
+    }
+
+    fn close_session(&mut self, session_id: u64) {
+        if let Some(idx) = self.sessions.iter().position(|s| s.id == session_id) {
+            let mut s = self.sessions.remove(idx);
+            if let Some(rec) = s.recorder.take() {
+                let _ = rec.stop();
+            }
+            let _ = s.input_tx.try_send(SessionInput::Disconnect);
+            s.cancel.cancel();
+
+            // Close any detached or MultiSurface OS windows owned by this session
+            let to_remove: Vec<WindowId> = self
+                .windows
+                .iter()
+                .filter_map(|(&wid, surf)| match surf.role {
+                    WindowRole::DetachedSession { session_id: sid }
+                    | WindowRole::MultiSurfaceMonitor {
+                        session_id: sid, ..
+                    } if sid == session_id => Some(wid),
+                    _ => None,
+                })
+                .collect();
+            for wid in to_remove {
+                self.windows.remove(&wid);
+            }
+            // Free framebuffer texture in main window
+            if let Some(main_id) = self.main_window_id {
+                if let Some(main) = self.windows.get_mut(&main_id) {
+                    if let Some(old) = main.fb_textures.remove(&session_id) {
+                        main.egui_renderer.free_texture(&old.id);
+                    }
+                }
+            }
+        }
+        if self.active_tab == MainTab::Session(session_id) {
+            self.active_tab = self
+                .sessions
+                .iter()
+                .find(|s| s.detached_window.is_none())
+                .map_or(MainTab::AddressBook, |s| MainTab::Session(s.id));
+        }
+        self.request_redraw_all();
+    }
+
+    fn poll_periodic_tasks(&mut self) {
+        let now = Instant::now();
+
+        // 1. OS Clipboard sync for focused session
+        if now.saturating_duration_since(self.last_clipboard_poll) >= Duration::from_millis(400) {
+            self.last_clipboard_poll = now;
+            if let Some(text) = self.local_clipboard.poll_changed() {
+                for s in &self.sessions {
+                    if s.closed_reason.is_none()
+                        && !s.view_only
+                        && s.clipboard_config.send_clipboard
+                    {
+                        let _ = s
+                            .input_tx
+                            .try_send(SessionInput::SetClipboardText(text.clone()));
+                    }
+                }
+            }
+        }
+
+        // 2. Debounced auto-resize + auto-thumbnail capture + auto-reconnect countdown
+        let mut trigger_reconnects: Vec<(u64, LaunchOptions)> = Vec::new();
+        let mut thumbnails_updated = false;
+
+        for s in &mut self.sessions {
+            // Debounced SetDesktopSize
+            if let Some((w, h, due)) = s.pending_resize {
+                if now >= due {
+                    s.pending_resize = None;
+                    if s.extended_desktop_supported && s.auto_resize {
+                        let _ = s.input_tx.try_send(SessionInput::RequestDesktopSize {
+                            width: w,
+                            height: h,
+                        });
+                    }
+                }
+            }
+
+            // Capture desktop thumbnail into SQLite ~1.5s after connecting
+            if !s.thumbnail_saved
+                && s.closed_reason.is_none()
+                && s.connected_at.elapsed() >= Duration::from_millis(1500)
+            {
+                if let Some((w, h, rgba)) = s.framebuffer.snapshot_rgba() {
+                    if w > 0 && h > 0 {
+                        if let Ok(png) =
+                            encode_rgba_thumbnail_png(u32::from(w), u32::from(h), &rgba, 320, 180)
+                        {
+                            if let Ok((host, port)) =
+                                parse_target(&s.target, branding::DEFAULT_RFB_PORT)
+                            {
+                                let _ = self.store.save_thumbnail_for_target(&host, port, &png);
+                                thumbnails_updated = true;
+                            }
+                        }
+                        s.thumbnail_saved = true;
+                    }
+                }
+            }
+
+            // Pump any active File Manager upload chunks
+            let active_uploads: Vec<u32> = s
+                .file_manager
+                .transfers
+                .iter()
+                .filter(|t| {
+                    t.direction == crate::file_manager::TransferDirection::Upload
+                        && t.status == crate::file_manager::TransferStatus::Active
+                })
+                .map(|t| t.id)
+                .collect();
+            for tid in active_uploads {
+                if let Ok(Some(pkt)) = s.file_manager.pump_upload_chunk(tid) {
+                    let _ = s.input_tx.try_send(pkt);
+                }
+            }
+
+            // Check auto-reconnect backoff deadline
+            if let Some(ref mut recon) = s.reconnect {
+                if now >= recon.next_attempt_at && self.connecting.is_none() {
+                    let opts = LaunchOptions {
+                        target: recon.target.clone(),
+                        username: recon.username.clone(),
+                        password: recon.password.as_str().to_owned(),
+                        encryption: recon.encryption,
+                        proxy_setting: recon.proxy_setting.clone(),
+                        remember_password: false,
+                        shared: recon.shared,
+                        view_only: recon.view_only,
+                        encoding: recon.encoding,
+                        quality_mode: recon.quality_mode,
+                        scaling: s.scaling,
+                        auto_connect: false,
+                        auto_listen: false,
+                        listen_bind: self.quick_form.listen_bind.clone(),
+                    };
+                    recon.attempt = recon.attempt.saturating_add(1);
+                    recon.delay_secs = ReconnectState::backoff_secs(recon.attempt);
+                    recon.next_attempt_at = now + Duration::from_secs(recon.delay_secs);
+                    trigger_reconnects.push((s.id, opts));
+                }
+            }
+        }
+
+        if thumbnails_updated {
+            if let Some(main_id) = self.main_window_id {
+                if let Some(main) = self.windows.get_mut(&main_id) {
+                    main.reload_thumbnails(&self.store);
+                }
+            }
+        }
+
+        for (sid, opts) in trigger_reconnects {
+            self.start_connect(opts, Some(sid));
+        }
+    }
+
+    fn process_pending_window_ops(&mut self, event_loop: &ActiveEventLoop) {
+        // 1. Detach tabs into independent OS windows (P4.2.2)
+        let detaches = std::mem::take(&mut self.pending_detach_requests);
+        for sid in detaches {
+            let Some(title) = self
+                .sessions
+                .iter()
+                .find(|s| s.id == sid && s.detached_window.is_none())
+                .map(|s| format!("{} — {}", s.display_title(), branding::APP_DISPLAY_NAME))
+            else {
+                continue;
+            };
+            let mut attrs = Window::default_attributes()
+                .with_title(title)
+                .with_inner_size(LogicalSize::new(1120.0, 720.0));
+            if let Some(icon) = load_app_window_icon() {
+                attrs = attrs.with_window_icon(Some(icon));
+            }
+            if let Ok(win) = event_loop.create_window(attrs) {
+                let win = Arc::new(win);
+                let wid = win.id();
+                let dark = self.is_dark();
+                if let Ok(surf) = WindowSurface::new(
+                    &self.rt_handle,
+                    &mut self.gpu_shared,
+                    win,
+                    WindowRole::DetachedSession { session_id: sid },
+                    dark,
+                ) {
+                    self.windows.insert(wid, surf);
+                    if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                        s.detached_window = Some(wid);
+                        s.cursor_texture = None;
+                    }
+                    if self.active_tab == MainTab::Session(sid) {
+                        self.active_tab = self
+                            .sessions
+                            .iter()
+                            .find(|s| s.detached_window.is_none())
+                            .map_or(MainTab::AddressBook, |s| MainTab::Session(s.id));
+                    }
+                }
+            }
+        }
+
+        // 2. Re-attach detached windows back into main window tabs (P4.2.2)
+        let reattaches = std::mem::take(&mut self.pending_reattach_requests);
+        for (sid, wid) in reattaches {
+            self.windows.remove(&wid);
+            if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                s.detached_window = None;
+                s.fullscreen = false;
+                s.keyboard_grab = false;
+                s.cursor_texture = None;
+            }
+            self.active_tab = MainTab::Session(sid);
+        }
+
+        // 3. MultiSurface: spawn one OS window per remote monitor (P4.2.3)
+        let multis = std::mem::take(&mut self.pending_multi_surface_requests);
+        for sid in multis {
+            let (title, count) = match self.sessions.iter().find(|s| s.id == sid) {
+                Some(s) if s.screens.len() > 1 => (s.display_title().to_owned(), s.screens.len()),
+                _ => continue,
+            };
+            for mon_idx in 0..count {
+                let mut attrs = Window::default_attributes()
+                    .with_title(format!(
+                        "{title} — Monitor {} — {}",
+                        mon_idx + 1,
+                        branding::APP_DISPLAY_NAME
+                    ))
+                    .with_inner_size(LogicalSize::new(960.0, 600.0));
+                if let Some(icon) = load_app_window_icon() {
+                    attrs = attrs.with_window_icon(Some(icon));
+                }
+                if let Ok(win) = event_loop.create_window(attrs) {
+                    let win = Arc::new(win);
+                    let wid = win.id();
+                    let dark = self.is_dark();
+                    if let Ok(surf) = WindowSurface::new(
+                        &self.rt_handle,
+                        &mut self.gpu_shared,
+                        win,
+                        WindowRole::MultiSurfaceMonitor {
+                            session_id: sid,
+                            monitor_index: mon_idx,
+                        },
+                        dark,
+                    ) {
+                        self.windows.insert(wid, surf);
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn apply_session_ui_actions(
+        &mut self,
+        session_id: u64,
+        window_id: WindowId,
+        actions: SessionUiActions,
+    ) {
+        if actions.disconnect {
+            self.close_session(session_id);
+            return;
+        }
+        if actions.toggle_detach {
+            let is_detached = self
+                .sessions
+                .iter()
+                .find(|s| s.id == session_id)
+                .is_some_and(|s| s.detached_window.is_some());
+            if is_detached {
+                self.pending_reattach_requests.push((session_id, window_id));
+            } else {
+                self.pending_detach_requests.push(session_id);
+            }
+        }
+        if actions.open_multi_surface {
+            self.pending_multi_surface_requests.push(session_id);
+        }
+
+        let mut reconnect_opts = None;
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+            if actions.reconnect_now {
+                if let Some(ref recon) = s.reconnect {
+                    reconnect_opts = Some(LaunchOptions {
+                        target: recon.target.clone(),
+                        username: recon.username.clone(),
+                        password: recon.password.as_str().to_owned(),
+                        encryption: recon.encryption,
+                        proxy_setting: recon.proxy_setting.clone(),
+                        remember_password: false,
+                        shared: recon.shared,
+                        view_only: recon.view_only,
+                        encoding: recon.encoding,
+                        quality_mode: recon.quality_mode,
+                        scaling: s.scaling,
+                        auto_connect: false,
+                        auto_listen: false,
+                        listen_bind: self.quick_form.listen_bind.clone(),
+                    });
+                }
+            }
+            if actions.cancel_reconnect {
+                s.reconnect = None;
+            }
+            if actions.toggle_fullscreen {
+                s.fullscreen = !s.fullscreen;
+                // Auto-grab keyboard shortcuts in fullscreen, release in windowed mode (P4.2.1)
+                s.keyboard_grab = s.fullscreen;
+                if let Some(surf) = self.windows.get(&window_id) {
+                    let fs = s.fullscreen.then_some(Fullscreen::Borderless(None));
+                    surf.window.set_fullscreen(fs);
+                    let grab = if s.keyboard_grab {
+                        CursorGrabMode::Confined
+                    } else {
+                        CursorGrabMode::None
+                    };
+                    let _ = surf.window.set_cursor_grab(grab);
+                }
+            }
+            if actions.toggle_keyboard_grab {
+                s.keyboard_grab = !s.keyboard_grab;
+                if let Some(surf) = self.windows.get(&window_id) {
+                    let grab = if s.keyboard_grab {
+                        CursorGrabMode::Confined
+                    } else {
+                        CursorGrabMode::None
+                    };
+                    let _ = surf.window.set_cursor_grab(grab);
+                }
+            }
+            if actions.refresh {
+                let _ = s.input_tx.try_send(SessionInput::RequestFullRefresh);
+            }
+            if let Some(q) = actions.quality_mode_changed {
+                let _ = s.input_tx.try_send(SessionInput::SetQualityMode(q));
+            }
+            if let Some(vo) = actions.view_only_changed {
+                let _ = s.input_tx.try_send(SessionInput::SetViewOnly(vo));
+            }
+            if let Some(cfg) = actions.clipboard_config_changed {
+                let _ = s.input_tx.try_send(SessionInput::SetClipboardConfig(cfg));
+            }
+            if actions.type_clipboard {
+                if let Some(text) = self.local_clipboard.read_text() {
+                    if !text.is_empty() {
+                        let _ = s
+                            .input_tx
+                            .try_send(SessionInput::TypeText(Zeroizing::new(text)));
+                    }
+                }
+            }
+            if actions.type_password {
+                if let Some(pw) = s.session_password.clone() {
+                    let _ = s.input_tx.try_send(SessionInput::TypeText(pw));
+                }
+            }
+            if actions.fit_remote_resolution {
+                if let Some(surf) = self.windows.get(&window_id) {
+                    let sz = surf.window.inner_size();
+                    let w = u16::try_from(sz.width.clamp(320, 7680)).unwrap_or(1280);
+                    let h = u16::try_from(sz.height.clamp(240, 4320)).unwrap_or(720);
+                    let _ = s.input_tx.try_send(SessionInput::RequestDesktopSize {
+                        width: w,
+                        height: h,
+                    });
+                }
+            }
+            if let Some(combo) = actions.send_special_keys {
+                for (down, keysym) in combo.key_sequence() {
+                    let _ = s.input_tx.try_send(SessionInput::KeyEvent { down, keysym });
+                }
+            }
+            if let Some((host, port)) = actions.accept_redirect {
+                reconnect_opts = Some(LaunchOptions {
+                    target: format!("{host}:{port}"),
+                    username: s.username.clone(),
+                    password: s
+                        .session_password
+                        .as_ref()
+                        .map(|p| p.as_str().to_owned())
+                        .unwrap_or_default(),
+                    encryption: s.encryption,
+                    proxy_setting: s.proxy_setting.clone(),
+                    remember_password: false,
+                    shared: s.shared,
+                    view_only: s.view_only,
+                    encoding: s.encoding,
+                    quality_mode: s.quality_mode,
+                    scaling: s.scaling,
+                    auto_connect: false,
+                    auto_listen: false,
+                    listen_bind: self.quick_form.listen_bind.clone(),
+                });
+            }
+            if let Some(code) = actions.send_xvp {
+                let _ = s.input_tx.try_send(SessionInput::SendXvp(code));
+            }
+            if let Some(enabled) = actions.set_audio_enabled {
+                let _ = s.input_tx.try_send(SessionInput::SetAudio {
+                    enabled,
+                    channels: s.audio.channels,
+                    frequency: s.audio.frequency,
+                });
+            }
+            for extra in actions.extra_inputs {
+                let _ = s.input_tx.try_send(extra);
+            }
+        }
+
+        if let Some(opts) = reconnect_opts {
+            self.start_connect(opts, Some(session_id));
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn apply_address_book_actions(&mut self, actions: AddressBookActions) {
+        if actions.cycle_theme {
+            self.theme_pref = self.theme_pref.next();
+            self.apply_theme_to_all_windows();
+        }
+        if actions.toggle_locale {
+            self.locale = match self.locale {
+                Locale::Tr => Locale::En,
+                Locale::En => Locale::Tr,
+            };
+        }
+        if actions.scan_mdns {
+            self.start_mdns_scan();
+        }
+        if actions.toggle_listen {
+            self.toggle_reverse_listen();
+        }
+        if actions.export_uri_registration {
+            if let Ok(exe) = std::env::current_exe() {
+                let reg = generate_windows_registration_reg(&exe.display().to_string());
+                if let Ok(paths) = AppPaths::resolve_default() {
+                    let _ = paths.ensure_dirs();
+                    let reg_path = paths.config_dir.join("register_rustvnc.reg");
+                    if std::fs::write(&reg_path, reg).is_ok() {
+                        self.info_note = Some(format!(
+                            "{}: {}",
+                            t(
+                                self.locale,
+                                "Kayıt dosyası oluşturuldu",
+                                "Registration file written"
+                            ),
+                            reg_path.display()
+                        ));
+                    }
+                }
+            }
+        }
+        if actions.export_diagnostics_zip {
+            self.export_diagnostics_bundle();
+        }
+        if actions.inbound.start_server {
+            self.inbound_server.start(&self.rt_handle);
+        }
+        if actions.inbound.stop_server {
+            self.inbound_server.stop(&self.rt_handle);
+        }
+        if actions.inbound.generate_code {
+            self.inbound_server.generate_code_connect();
+        }
+        if actions.inbound.apply_privacy {
+            self.inbound_server.apply_live_privacy();
+        }
+        if let Some((bm, maybe_pw)) = actions.save_bookmark {
+            if let Some(pw) = maybe_pw {
+                let _ = self.keyring.set_secret(&bm.target_string(), &pw);
+            }
+            if let Err(err) = self.store.upsert_bookmark(&bm) {
+                self.last_error = Some(err.to_string());
+            } else {
+                self.reload_store_lists();
+            }
+        }
+        if let Some(id) = actions.toggle_favorite {
+            if let Some(mut bm) = self.bookmarks.iter().find(|b| b.id == id).cloned() {
+                bm.favorite = !bm.favorite;
+                let _ = self.store.upsert_bookmark(&bm);
+                self.reload_store_lists();
+            }
+        }
+        if let Some((id, forget_pw)) = actions.delete_bookmark {
+            if forget_pw {
+                if let Some(bm) = self.bookmarks.iter().find(|b| b.id == id) {
+                    let _ = self.keyring.delete_secret(&bm.target_string());
+                }
+            }
+            let _ = self.store.delete_bookmark(&id);
+            self.reload_store_lists();
+        }
+        if let Some(bm) = actions.export_vnc_file {
+            if let Ok(paths) = AppPaths::resolve_default() {
+                let _ = paths.ensure_dirs();
+                let safe: String = bm
+                    .friendly_name
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect();
+                let file_path = paths.config_dir.join(format!("{safe}.vnc"));
+                let vnc = VncConnectionFile {
+                    host: bm.host.clone(),
+                    port: Some(bm.port),
+                    friendly_name: Some(bm.friendly_name.clone()),
+                    username: bm.username.clone(),
+                    encryption: Some(bm.encryption.clone()),
+                    view_only: Some(bm.view_only),
+                    shared: Some(bm.shared),
+                    ..VncConnectionFile::default()
+                };
+                if std::fs::write(&file_path, format_vnc_file(&vnc, false)).is_ok() {
+                    self.info_note = Some(format!(
+                        "{}: {}",
+                        t(
+                            self.locale,
+                            ".vnc profili kaydedildi",
+                            ".vnc profile exported"
+                        ),
+                        file_path.display()
+                    ));
+                }
+            }
+        }
+        if let Some(bm) = actions.connect_bookmark {
+            self.connect_from_bookmark(&bm);
+        } else if let Some((target, user)) = actions.connect_target {
+            let mut opts = self.quick_form.clone();
+            opts.target = target;
+            if let Some(u) = user {
+                opts.username = u;
+            }
+            opts.password.clear();
+            self.prefill_keyring_password(&mut opts);
+            self.start_connect(opts, None);
+        } else if actions.connect_direct {
+            let opts = self.quick_form.clone();
+            self.start_connect(opts, None);
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_window(&mut self, window_id: WindowId) {
+        let Some(gpu) = self.gpu_shared.as_ref() else {
+            return;
+        };
+        let role = match self.windows.get(&window_id) {
+            Some(s) => s.role,
+            None => return,
+        };
+        let palette = self.palette();
+        let locale = self.locale;
+
+        // Sync framebuffer texture(s) before starting the egui frame
+        let active_fb_tex: Option<(egui::TextureId, u16, u16)> = match role {
+            WindowRole::Main => match self.active_tab {
+                MainTab::Session(sid) => {
+                    let fb = self
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == sid)
+                        .map(|s| Arc::clone(&s.framebuffer));
+                    fb.and_then(|f| {
+                        self.windows.get_mut(&window_id)?.sync_framebuffer_texture(
+                            &gpu.device,
+                            &gpu.queue,
+                            sid,
+                            &f,
+                        )
+                    })
+                }
+                MainTab::AddressBook => None,
+            },
+            WindowRole::DetachedSession { session_id }
+            | WindowRole::MultiSurfaceMonitor { session_id, .. } => {
+                let fb = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == session_id)
+                    .map(|s| Arc::clone(&s.framebuffer));
+                fb.and_then(|f| {
+                    self.windows.get_mut(&window_id)?.sync_framebuffer_texture(
+                        &gpu.device,
+                        &gpu.queue,
+                        session_id,
+                        &f,
+                    )
+                })
+            }
+        };
+
+        let Some(surf) = self.windows.get_mut(&window_id) else {
+            return;
+        };
+        let raw_input = surf.egui_state.take_egui_input(&surf.window);
+        let egui_ctx = surf.egui_ctx.clone();
+
+        let mut ab_actions = AddressBookActions::default();
+        let mut session_actions: Option<(u64, SessionUiActions)> = None;
+        let mut cancel_connect = false;
+        let mut security_decision = None;
+        let mut auth_action = AuthDialogAction::None;
+        let mut close_tab_id = None;
+        let mut detach_tab_id = None;
+
+        let full_output = egui_ctx.run(raw_input, |ctx| match role {
+            WindowRole::Main => {
+                // Top Hybrid Tab Bar — only shown when at least 1 docked session tab exists
+                // so the Address Book home screen has a clean single-row architectural header.
+                let has_docked_sessions = self.sessions.iter().any(|s| s.detached_window.is_none());
+                if has_docked_sessions {
+                    egui::TopBottomPanel::top("main_tab_strip")
+                        .frame(
+                            egui::Frame::NONE
+                                .fill(palette.topbar_bg)
+                                .stroke(egui::Stroke::new(1.0_f32, palette.border_subtle))
+                                .inner_margin(egui::Margin::symmetric(12, 5)),
+                        )
+                        .show(ctx, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                let home_selected = self.active_tab == MainTab::AddressBook;
+                                if ui
+                                    .add(
+                                        pill_toggle(
+                                            &palette,
+                                            home_selected,
+                                            t(locale, "Adres Defteri", "Address Book"),
+                                        )
+                                        .min_size(egui::vec2(0.0, 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.active_tab = MainTab::AddressBook;
+                                }
+                                for s in &self.sessions {
+                                    if s.detached_window.is_some() {
+                                        continue;
+                                    }
+                                    let is_active = self.active_tab == MainTab::Session(s.id);
+                                    let dot_col = if s.closed_reason.is_some() {
+                                        palette.danger
+                                    } else if s.info.encrypted {
+                                        palette.success
+                                    } else {
+                                        palette.warning
+                                    };
+                                    let (tab_bg, tab_stroke, title_col) = if is_active {
+                                        (
+                                            palette.control_hover_bg,
+                                            egui::Stroke::new(1.0_f32, palette.card_stroke),
+                                            palette.text_primary,
+                                        )
+                                    } else {
+                                        (
+                                            egui::Color32::TRANSPARENT,
+                                            egui::Stroke::new(1.0_f32, palette.border_subtle),
+                                            palette.text_secondary,
+                                        )
+                                    };
+                                    egui::Frame::NONE
+                                        .fill(tab_bg)
+                                        .stroke(tab_stroke)
+                                        .corner_radius(egui::CornerRadius::same(4))
+                                        .inner_margin(egui::Margin::symmetric(8, 2))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 5.0;
+                                                paint_status_dot(
+                                                    ui,
+                                                    dot_col,
+                                                    &s.info.security_detail,
+                                                );
+                                                let lbl = if s.chat_unread > 0 {
+                                                    format!(
+                                                        "{} ({})",
+                                                        s.display_title(),
+                                                        s.chat_unread
+                                                    )
+                                                } else {
+                                                    s.display_title().to_owned()
+                                                };
+                                                let mut rt = egui::RichText::new(lbl)
+                                                    .size(13.0)
+                                                    .color(title_col);
+                                                if is_active {
+                                                    rt = rt.strong();
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(rt)
+                                                            .fill(egui::Color32::TRANSPARENT)
+                                                            .stroke(egui::Stroke::NONE)
+                                                            .min_size(egui::vec2(0.0, 22.0)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.active_tab = MainTab::Session(s.id);
+                                                }
+                                                if tiny_icon_button(
+                                                    ui,
+                                                    &palette,
+                                                    ToolbarIcon::Detach,
+                                                    false,
+                                                    t(
+                                                        locale,
+                                                        "Bağımsız pencereye ayır",
+                                                        "Detach tab into window",
+                                                    ),
+                                                )
+                                                .clicked()
+                                                {
+                                                    detach_tab_id = Some(s.id);
+                                                }
+                                                if tiny_icon_button(
+                                                    ui,
+                                                    &palette,
+                                                    ToolbarIcon::Disconnect,
+                                                    true,
+                                                    t(locale, "Oturumu kapat", "Close session"),
+                                                )
+                                                .clicked()
+                                                {
+                                                    close_tab_id = Some(s.id);
+                                                }
+                                            });
+                                        });
+                                }
+                            });
+                        });
+                }
+
+                match self.active_tab {
+                    MainTab::AddressBook => {
+                        let view = AddressBookView {
+                            bookmarks: &self.bookmarks,
+                            recents: &self.recents,
+                            discovered: &self.discovered,
+                            thumbnails: &surf.thumbnails,
+                            mdns_scanning: self.mdns_scanning,
+                            listening_addr: self.listening_addr.as_deref(),
+                            last_error: self.last_error.as_deref(),
+                            info_note: self.info_note.as_deref(),
+                            locale,
+                            theme_pref: self.theme_pref,
+                            palette: &palette,
+                        };
+                        ab_actions = render_address_book(
+                            ctx,
+                            &mut self.address_book,
+                            &mut self.inbound_server,
+                            &mut self.quick_form,
+                            &mut self.show_password,
+                            &view,
+                        );
+                    }
+                    MainTab::Session(sid) => {
+                        if let Some(tab) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                            let act = render_session_view(
+                                ctx,
+                                tab,
+                                active_fb_tex,
+                                false,
+                                locale,
+                                &palette,
+                            );
+                            session_actions = Some((sid, act));
+                        }
+                    }
+                }
+
+                // Modals rendered on top of Main Window
+                if let Some(ref conn) = self.connecting {
+                    if self.pending_prompt.is_none() {
+                        cancel_connect = render_connecting_modal(
+                            ctx,
+                            &conn.target,
+                            &conn.stage,
+                            locale,
+                            &palette,
+                        );
+                    }
+                }
+                if let Some(ref mut auth) = self.auth_dialog {
+                    auth_action = render_auth_dialog(ctx, auth, locale, &palette);
+                }
+                if let Some(ref pending) = self.pending_prompt {
+                    security_decision =
+                        render_security_prompt_modal(ctx, &pending.prompt, locale, &palette);
+                }
+                if self.inbound_server.pending_approval_count() > 0 {
+                    render_inbound_approval_modal(ctx, &mut self.inbound_server, locale, &palette);
+                }
+            }
+            WindowRole::DetachedSession { session_id } => {
+                if let Some(tab) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+                    let act = render_session_view(ctx, tab, active_fb_tex, true, locale, &palette);
+                    session_actions = Some((session_id, act));
+                }
+            }
+            WindowRole::MultiSurfaceMonitor {
+                session_id,
+                monitor_index,
+            } => {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
+                    .show(ctx, |ui| {
+                        if let Some((tex_id, fb_w, fb_h)) = active_fb_tex {
+                            if let Some(tab) = self.sessions.iter().find(|s| s.id == session_id) {
+                                let avail = ui.available_rect_before_wrap();
+                                let layout = crate::session_state::compute_viewport_layout(
+                                    avail,
+                                    fb_w,
+                                    fb_h,
+                                    &tab.screens,
+                                    MonitorSelection::Single(monitor_index),
+                                    ScalingMode::Fit,
+                                    &mut surf.multi_pan,
+                                );
+                                ui.painter().image(
+                                    tex_id,
+                                    layout.image_rect,
+                                    layout.uv_rect,
+                                    egui::Color32::WHITE,
+                                );
+                            }
+                        }
+                    });
+            }
+        });
+
+        surf.egui_state
+            .handle_platform_output(&surf.window, full_output.platform_output);
+
+        // Hide duplicate OS cursor arrow ONLY when pointer is directly over the remote desktop
+        // (never hide over tab bar, docked toolbar, popups, or floating drawers!).
+        let hide_os_cursor = match role {
+            WindowRole::Main => match self.active_tab {
+                MainTab::Session(sid) => {
+                    self.sessions.iter().find(|s| s.id == sid).is_some_and(|s| {
+                        !s.annotation.is_active()
+                            && matches!(s.cursor_mode, CursorMode::Remote | CursorMode::Dot)
+                            && surf.last_cursor.is_some_and(|p| {
+                                s.last_layout.is_some_and(|l| {
+                                    is_pointer_on_remote_viewport(
+                                        &surf.egui_ctx,
+                                        s.viewport_layer_id,
+                                        &l,
+                                        p,
+                                    )
+                                })
+                            })
+                    })
+                }
+                MainTab::AddressBook => false,
+            },
+            WindowRole::DetachedSession { session_id } => self
+                .sessions
+                .iter()
+                .find(|s| s.id == session_id)
+                .is_some_and(|s| {
+                    !s.annotation.is_active()
+                        && matches!(s.cursor_mode, CursorMode::Remote | CursorMode::Dot)
+                        && surf.last_cursor.is_some_and(|p| {
+                            s.last_layout.is_some_and(|l| {
+                                is_pointer_on_remote_viewport(
+                                    &surf.egui_ctx,
+                                    s.viewport_layer_id,
+                                    &l,
+                                    p,
+                                )
+                            })
+                        })
+                }),
+            WindowRole::MultiSurfaceMonitor { .. } => false,
+        };
+        surf.window.set_cursor_visible(!hide_os_cursor);
+
+        // Render egui pass to wgpu surface
+        let tris = surf
+            .egui_ctx
+            .tessellate(full_output.shapes, full_output.pixels_per_point);
+        for (id, delta) in &full_output.textures_delta.set {
+            surf.egui_renderer
+                .update_texture(&gpu.device, &gpu.queue, *id, delta);
+        }
+
+        let screen_desc = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [surf.surface_config.width, surf.surface_config.height],
+            pixels_per_point: full_output.pixels_per_point,
+        };
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rfb_egui_encoder"),
+            });
+        surf.egui_renderer.update_buffers(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &tris,
+            &screen_desc,
+        );
+
+        let frame = match surf.surface.get_current_texture() {
+            Ok(f) => f,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                surf.surface.configure(&gpu.device, &surf.surface_config);
+                return;
+            }
+            Err(_) => return,
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        {
+            let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("rfb_egui_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            let mut rpass = rpass.forget_lifetime();
+            surf.egui_renderer.render(&mut rpass, &tris, &screen_desc);
+        }
+        gpu.queue.submit(Some(encoder.finish()));
+        frame.present();
+
+        for id in &full_output.textures_delta.free {
+            surf.egui_renderer.free_texture(id);
+        }
+
+        // Dispatch post-frame UI actions cleanly
+        if cancel_connect {
+            if let Some(conn) = self.connecting.take() {
+                conn.cancel.cancel();
+            }
+        }
+        if let Some(decision) = security_decision {
+            if let Some(pending) = self.pending_prompt.take() {
+                let _ = pending.reply.send(decision);
+            }
+        }
+        match auth_action {
+            AuthDialogAction::Submit => {
+                if let (Some(auth), Some(mut opts)) =
+                    (self.auth_dialog.take(), self.auth_dialog_opts.take())
+                {
+                    opts.username = auth.username;
+                    opts.password = auth.password;
+                    opts.remember_password = auth.remember_password;
+                    self.start_connect(opts, None);
+                }
+            }
+            AuthDialogAction::Cancel => {
+                self.auth_dialog = None;
+                self.auth_dialog_opts = None;
+            }
+            AuthDialogAction::None => {}
+        }
+        if let Some(sid) = detach_tab_id {
+            self.pending_detach_requests.push(sid);
+        }
+        if let Some(sid) = close_tab_id {
+            self.close_session(sid);
+        }
+        self.apply_address_book_actions(ab_actions);
+        if let Some((sid, act)) = session_actions {
+            self.apply_session_ui_actions(sid, window_id, act);
+        }
+    }
+
+    fn session_id_for_window(&self, window_id: WindowId) -> Option<(u64, Option<usize>)> {
+        let surf = self.windows.get(&window_id)?;
+        match surf.role {
+            WindowRole::Main => match self.active_tab {
+                MainTab::Session(sid) => Some((sid, None)),
+                MainTab::AddressBook => None,
+            },
+            WindowRole::DetachedSession { session_id } => Some((session_id, None)),
+            WindowRole::MultiSurfaceMonitor {
+                session_id,
+                monitor_index,
+            } => Some((session_id, Some(monitor_index))),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn forward_pointer_event(&mut self, window_id: WindowId, event: &WindowEvent) {
+        let Some((sid, multi_mon)) = self.session_id_for_window(window_id) else {
+            return;
+        };
+        let (scale, egui_ctx) = match self.windows.get(&window_id) {
+            Some(surf) => (surf.window.scale_factor(), surf.egui_ctx.clone()),
+            None => return,
+        };
+
+        let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) else {
+            return;
+        };
+        if s.closed_reason.is_some() {
+            return;
+        }
+        let fb_w = s.info.width;
+        let fb_h = s.info.height;
+
+        // Compute effective layout (MultiSurface uses its own single-monitor Fit layout)
+        let layout = if let Some(mon_idx) = multi_mon {
+            let Some(surf) = self.windows.get_mut(&window_id) else {
+                return;
+            };
+            let sz = surf.window.inner_size();
+            #[allow(clippy::cast_possible_truncation)]
+            let avail = egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(
+                    (f64::from(sz.width) / scale) as f32,
+                    (f64::from(sz.height) / scale) as f32,
+                ),
+            );
+            crate::session_state::compute_viewport_layout(
+                avail,
+                fb_w,
+                fb_h,
+                &s.screens,
+                MonitorSelection::Single(mon_idx),
+                ScalingMode::Fit,
+                &mut surf.multi_pan,
+            )
+        } else {
+            let Some(l) = s.last_layout else {
+                return;
+            };
+            l
+        };
+
+        let is_on_viewport = |pos: egui::Pos2| -> bool {
+            if multi_mon.is_some() {
+                layout.image_rect.contains(pos)
+            } else {
+                is_pointer_on_remote_viewport(&egui_ctx, s.viewport_layer_id, &layout, pos)
+            }
+        };
+
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                #[allow(clippy::cast_possible_truncation)]
+                let pos = egui::pos2((position.x / scale) as f32, (position.y / scale) as f32);
+                if let Some(surf) = self.windows.get_mut(&window_id) {
+                    surf.last_cursor = Some(pos);
+                }
+                s.last_cursor_logical = Some(pos);
+
+                // Edge bump-scrolling when zoomed in
+                if multi_mon.is_none() && s.bump_scroll_speed > 0.0 {
+                    if let Some(surf) = self.windows.get(&window_id) {
+                        let sz = surf.window.inner_size();
+                        #[allow(clippy::cast_possible_truncation)]
+                        let avail = egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(
+                                (f64::from(sz.width) / scale) as f32,
+                                (f64::from(sz.height) / scale) as f32,
+                            ),
+                        );
+                        let _ =
+                            apply_bump_scroll(pos, avail, &layout, &mut s.pan, s.bump_scroll_speed);
+                    }
+                }
+
+                let dragging = s.button_mask != 0 || s.extended_button_mask != 0;
+                if let Some((fx, fy)) = layout_viewport_to_framebuffer(pos, &layout, fb_w, fb_h) {
+                    s.remote_cursor_pos = Some((fx, fy));
+                    if s.annotation.is_active() {
+                        s.annotation.extend_stroke(f32::from(fx), f32::from(fy));
+                        return;
+                    }
+                    if !s.view_only && (is_on_viewport(pos) || dragging) {
+                        let _ = s.input_tx.try_send(SessionInput::ExtendedPointerEvent {
+                            button_mask: s.button_mask,
+                            extended_buttons: s.extended_button_mask,
+                            x: fx,
+                            y: fy,
+                        });
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let Some(pos) = s.last_cursor_logical else {
+                    return;
+                };
+                if *state == ElementState::Pressed && !is_on_viewport(pos) {
+                    return;
+                }
+                if s.annotation.is_active() && *button == winit::event::MouseButton::Left {
+                    if *state == ElementState::Pressed {
+                        if let Some((fx, fy)) =
+                            layout_viewport_to_framebuffer(pos, &layout, fb_w, fb_h)
+                        {
+                            s.annotation.begin_stroke(f32::from(fx), f32::from(fy));
+                        }
+                    } else {
+                        s.annotation.end_stroke();
+                    }
+                    return;
+                }
+                if s.view_only {
+                    return;
+                }
+                let had_buttons = s.button_mask != 0 || s.extended_button_mask != 0;
+                if let Some(bit) = mouse_button_bit(*button) {
+                    if *state == ElementState::Pressed {
+                        s.button_mask |= bit;
+                    } else {
+                        s.button_mask &= !bit;
+                    }
+                } else if let Some(ext_bit) = extended_mouse_button_bit(*button) {
+                    if *state == ElementState::Pressed {
+                        s.extended_button_mask |= ext_bit;
+                    } else {
+                        s.extended_button_mask &= !ext_bit;
+                    }
+                } else {
+                    return;
+                }
+                // On release, even if the cursor drifted outside the viewport during a drag,
+                // send the release at the last valid framebuffer position so buttons never stick.
+                let coords = layout_viewport_to_framebuffer(pos, &layout, fb_w, fb_h)
+                    .or_else(|| had_buttons.then_some(s.remote_cursor_pos).flatten());
+                if let Some((fx, fy)) = coords {
+                    s.remote_cursor_pos = Some((fx, fy));
+                    let _ = s.input_tx.try_send(SessionInput::ExtendedPointerEvent {
+                        button_mask: s.button_mask,
+                        extended_buttons: s.extended_button_mask,
+                        x: fx,
+                        y: fy,
+                    });
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let Some(pos) = s.last_cursor_logical else {
+                    return;
+                };
+                if s.view_only || !is_on_viewport(pos) || s.annotation.is_active() {
+                    return;
+                }
+                if let Some((fx, fy)) = layout_viewport_to_framebuffer(pos, &layout, fb_w, fb_h) {
+                    let (v_bit, h_bit) = scroll_delta_bits(*delta);
+                    for bit in [v_bit, h_bit].into_iter().flatten() {
+                        let _ = s.input_tx.try_send(SessionInput::PointerEvent {
+                            button_mask: s.button_mask | bit,
+                            x: fx,
+                            y: fy,
+                        });
+                        let _ = s.input_tx.try_send(SessionInput::PointerEvent {
+                            button_mask: s.button_mask,
+                            x: fx,
+                            y: fy,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_keyboard_event(&mut self, window_id: WindowId, key_event: &winit::event::KeyEvent) {
+        let (modifiers, egui_wants_kb, role) = match self.windows.get(&window_id) {
+            Some(surf) => (
+                surf.modifiers.state(),
+                surf.egui_ctx.wants_keyboard_input(),
+                surf.role,
+            ),
+            None => return,
+        };
+
+        let pressed = key_event.state == ElementState::Pressed;
+
+        // Global shortcuts when not typing in an egui text field
+        if pressed && !egui_wants_kb {
+            // Ctrl+K -> Focus Direct Connection bar in Address Book
+            if modifiers.control_key()
+                && matches!(&key_event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("k"))
+            {
+                self.active_tab = MainTab::AddressBook;
+                self.address_book.focus_direct_bar = true;
+                self.request_redraw_all();
+                return;
+            }
+            // Ctrl+W -> Close active docked session tab (unless keyboard grab is active)
+            if modifiers.control_key()
+                && matches!(&key_event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("w"))
+            {
+                if let MainTab::Session(sid) = self.active_tab {
+                    let grabbed = self
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == sid)
+                        .is_some_and(|s| s.keyboard_grab);
+                    if !grabbed && role == WindowRole::Main {
+                        self.close_session(sid);
+                        return;
+                    }
+                }
+            }
+            // Ctrl+Tab -> Cycle docked tabs
+            if modifiers.control_key()
+                && key_event.logical_key == Key::Named(WinitNamedKey::Tab)
+                && role == WindowRole::Main
+            {
+                let mut tabs = vec![MainTab::AddressBook];
+                for s in &self.sessions {
+                    if s.detached_window.is_none() {
+                        tabs.push(MainTab::Session(s.id));
+                    }
+                }
+                if let Some(pos) = tabs.iter().position(|t| *t == self.active_tab) {
+                    self.active_tab = tabs[(pos + 1) % tabs.len()];
+                    self.request_redraw_all();
+                    return;
+                }
+            }
+        }
+
+        let Some((sid, _)) = self.session_id_for_window(window_id) else {
+            return;
+        };
+
+        // Session-level shortcuts: F8 (Session Menu), F11 (Fullscreen), Ctrl+Shift+G (Keyboard Grab)
+        if pressed && !egui_wants_kb {
+            if key_event.logical_key == Key::Named(WinitNamedKey::F8) {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                    s.f8_menu_open = !s.f8_menu_open;
+                    self.request_redraw_all();
+                    return;
+                }
+            }
+            if key_event.logical_key == Key::Named(WinitNamedKey::F11) {
+                let act = SessionUiActions {
+                    toggle_fullscreen: true,
+                    ..SessionUiActions::default()
+                };
+                self.apply_session_ui_actions(sid, window_id, act);
+                self.request_redraw_all();
+                return;
+            }
+            if modifiers.control_key()
+                && modifiers.shift_key()
+                && matches!(&key_event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("g"))
+            {
+                let act = SessionUiActions {
+                    toggle_keyboard_grab: true,
+                    ..SessionUiActions::default()
+                };
+                self.apply_session_ui_actions(sid, window_id, act);
+                self.request_redraw_all();
+                return;
+            }
+        }
+
+        if egui_wants_kb {
+            return;
+        }
+
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
+            if s.view_only || s.closed_reason.is_some() {
+                return;
+            }
+            for tk in s.keyboard.translate(key_event, modifiers) {
+                let _ = s.input_tx.try_send(SessionInput::ExtendedKeyEvent {
+                    down: tk.down,
+                    keysym: tk.keysym,
+                    keycode: tk.keycode,
+                });
+            }
+        }
+    }
+}
+
+impl ApplicationHandler<UserEvent> for ViewerApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.main_window_id.is_some() {
+            return;
+        }
+
+        let mut attrs = Window::default_attributes()
+            .with_title(format!(
+                "{} v{}",
+                branding::APP_DISPLAY_NAME,
+                branding::APP_VERSION
+            ))
+            .with_inner_size(LogicalSize::new(1180.0, 740.0));
+        if let Some(icon) = load_app_window_icon() {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
+
+        // Restore saved window placement from SQLite (`P4.2.2`)
+        if let Ok(Some(pl)) = self.store.load_window_placement("main") {
+            attrs = attrs
+                .with_inner_size(LogicalSize::new(f64::from(pl.width), f64::from(pl.height)))
+                .with_position(PhysicalPosition::new(pl.x, pl.y))
+                .with_maximized(pl.maximized);
+        }
+
+        match event_loop.create_window(attrs) {
+            Ok(win) => {
+                let win = Arc::new(win);
+                self.system_theme = win.theme();
+                let wid = win.id();
+                let dark = self.is_dark();
+                match WindowSurface::new(
+                    &self.rt_handle,
+                    &mut self.gpu_shared,
+                    win,
+                    WindowRole::Main,
+                    dark,
+                ) {
+                    Ok(mut surf) => {
+                        surf.reload_thumbnails(&self.store);
+                        surf.window.request_redraw();
+                        self.windows.insert(wid, surf);
+                        self.main_window_id = Some(wid);
+                    }
+                    Err(err) => {
+                        tracing::error!(target: "Viewer", %err, "Failed to initialize GPU surface");
+                        event_loop.exit();
+                        return;
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::error!(target: "Viewer", %err, "Failed to create main window");
+                event_loop.exit();
+                return;
+            }
+        }
+
+        if self.tray.is_none() {
+            if let Ok((w, h, rgba)) = decode_rgba_png(APP_ICON_PNG) {
+                self.tray = AppTray::try_new(rgba, w, h);
+            }
+        }
+
+        if self.auto_connect_pending {
+            self.auto_connect_pending = false;
+            let opts = self.quick_form.clone();
+            self.start_connect(opts, None);
+        } else if self.auto_listen_pending {
+            self.auto_listen_pending = false;
+            self.toggle_reverse_listen();
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::ConnectStageChanged { session_id, stage } => {
+                if let Some(ref mut conn) = self.connecting {
+                    if conn.session_id == session_id {
+                        conn.stage = stage;
+                    }
+                }
+            }
+            UserEvent::ConnectSucceeded {
+                session_id,
+                opts,
+                handle,
+                replace_session_id,
+            } => {
+                self.connecting = None;
+                self.pending_prompt = None;
+                self.attach_session(session_id, opts, handle, replace_session_id);
+            }
+            UserEvent::ConnectFailed {
+                session_id,
+                opts,
+                reason,
+                detail,
+                replace_session_id,
+            } => {
+                self.connecting = None;
+                self.pending_prompt = None;
+                let _ = self.bus.emit(CoreEvent::SessionClosed {
+                    session_id,
+                    reason,
+                    detail: detail.clone(),
+                });
+                if reason == CloseReason::AuthFailed {
+                    // Open interactive Credentials modal so user can enter/correct credentials (`P4.1.3`)
+                    self.auth_dialog = Some(AuthDialogState {
+                        target: opts.target.clone(),
+                        username: opts.username.clone(),
+                        password: String::new(),
+                        show_password: false,
+                        remember_password: opts.remember_password,
+                        hint: Some(detail),
+                    });
+                    self.auth_dialog_opts = Some(opts);
+                } else if replace_session_id.is_none() && reason != CloseReason::Cancelled {
+                    self.last_error = Some(format!("{reason}: {detail}"));
+                }
+            }
+            UserEvent::SecurityPrompt { prompt, reply } => {
+                self.pending_prompt = Some(PendingSecurityPrompt { prompt, reply });
+            }
+            UserEvent::ReverseListening(addr) => {
+                self.listening_addr = Some(addr);
+            }
+            UserEvent::ReverseStopped(err) => {
+                self.listening_addr = None;
+                self.listening_cancel = None;
+                if let Some(e) = err {
+                    self.last_error = Some(e);
+                }
+            }
+            UserEvent::MdnsFinished(res) => {
+                self.mdns_scanning = false;
+                match res {
+                    Ok(servers) => {
+                        self.discovered = servers;
+                    }
+                    Err(e) => {
+                        self.last_error = Some(e);
+                    }
+                }
+            }
+            UserEvent::ExternalTarget(target) => {
+                let _ = self.bus.emit(CoreEvent::ExternalLaunchRequested {
+                    target: target.clone(),
+                });
+                if let Some(main_id) = self.main_window_id {
+                    if let Some(main) = self.windows.get(&main_id) {
+                        main.window.focus_window();
+                    }
+                }
+                self.handle_external_target(&target);
+            }
+            UserEvent::Session { session_id, event } => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+                    match event {
+                        SessionEvent::CursorShapeUpdated(shape) => {
+                            s.remote_cursor_shape = Some(shape);
+                            s.cursor_texture = None;
+                        }
+                        SessionEvent::CursorPositionUpdated { x, y } => {
+                            s.server_cursor_pos = Some((x, y));
+                            s.remote_cursor_pos = Some((x, y));
+                        }
+                        SessionEvent::DesktopNameChanged(new_name) => {
+                            s.info.desktop_name = new_name;
+                            if let Some(wid) = s.detached_window {
+                                if let Some(surf) = self.windows.get(&wid) {
+                                    surf.window.set_title(&format!(
+                                        "{} — {}",
+                                        s.display_title(),
+                                        branding::APP_DISPLAY_NAME
+                                    ));
+                                }
+                            }
+                        }
+                        SessionEvent::DesktopResized { width, height } => {
+                            s.info.width = width;
+                            s.info.height = height;
+                        }
+                        SessionEvent::ExtendedDesktopResized {
+                            width,
+                            height,
+                            screens,
+                            ..
+                        } => {
+                            s.extended_desktop_supported = true;
+                            if width > 0 && height > 0 {
+                                s.info.width = width;
+                                s.info.height = height;
+                            }
+                            if !screens.is_empty() {
+                                s.screens = screens;
+                            }
+                        }
+                        SessionEvent::LedStateChanged(bits) => {
+                            s.led_state = bits;
+                        }
+                        SessionEvent::StatsUpdated(stats) => {
+                            s.extended_desktop_supported |= stats.extended_desktop_size;
+                            s.led_state = stats.led_state;
+                            s.stats = Some(stats);
+                        }
+                        SessionEvent::Bell => {
+                            s.bell_until = Some(Instant::now() + Duration::from_secs(3));
+                        }
+                        SessionEvent::ClipboardText(text) => {
+                            self.local_clipboard.apply_remote_text(&text);
+                        }
+                        SessionEvent::XvpStatus(code) => {
+                            s.status_note = Some(format!("XVP status: {code:?}"));
+                        }
+                        SessionEvent::AudioState { active } => {
+                            s.audio.enabled = active;
+                        }
+                        SessionEvent::AudioData {
+                            sample_format,
+                            channels,
+                            frequency,
+                            pcm,
+                        } => {
+                            s.audio.push_pcm(sample_format, channels, frequency, &pcm);
+                        }
+                        SessionEvent::ChatReceived(payload) => {
+                            if let TextChatPayload::Text(text) = payload {
+                                s.chat_messages.push(ChatMessage {
+                                    from_local: false,
+                                    text,
+                                    timestamp: current_hms_string(),
+                                });
+                                if !s.chat_open {
+                                    if s.auto_launch_chat {
+                                        s.chat_open = true;
+                                    } else {
+                                        s.chat_unread += 1;
+                                    }
+                                }
+                            }
+                        }
+                        SessionEvent::FileTransferReceived { op, payload, .. } => {
+                            s.file_manager.on_server_packet(op, &payload);
+                        }
+                        SessionEvent::Closed { reason, detail } => {
+                            s.closed_reason = Some(reason);
+                            s.status_note = detail;
+                            if matches!(
+                                reason,
+                                CloseReason::NetworkError | CloseReason::RemoteDisconnect
+                            ) {
+                                let delay = ReconnectState::backoff_secs(1);
+                                s.reconnect = Some(ReconnectState {
+                                    attempt: 1,
+                                    next_attempt_at: Instant::now() + Duration::from_secs(delay),
+                                    delay_secs: delay,
+                                    target: s.target.clone(),
+                                    username: s.username.clone(),
+                                    password: s
+                                        .session_password
+                                        .clone()
+                                        .unwrap_or_else(|| Zeroizing::new(String::new())),
+                                    encryption: s.encryption,
+                                    proxy_setting: s.proxy_setting.clone(),
+                                    shared: s.shared,
+                                    view_only: s.view_only,
+                                    encoding: s.encoding,
+                                    quality_mode: s.quality_mode,
+                                });
+                            }
+                        }
+                        SessionEvent::ServerRedirect {
+                            host,
+                            port,
+                            x509_subject,
+                        } => {
+                            s.pending_redirect = Some(PendingRedirect {
+                                host,
+                                port,
+                                x509_subject,
+                            });
+                        }
+                        SessionEvent::FrameUpdated { .. }
+                        | SessionEvent::Connected(_)
+                        | SessionEvent::ServerCutText(_) => {}
+                    }
+                }
+            }
+        }
+        self.request_redraw_all();
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.poll_periodic_tasks();
+        if self.inbound_server.poll() {
+            self.request_redraw_all();
+        }
+        if let Some(ref tray) = self.tray {
+            tray.update_status(
+                self.inbound_server.is_running(),
+                self.inbound_server.active_viewer_count(),
+                self.sessions.len(),
+            );
+            if let Some(action) = tray.poll_action() {
+                match action {
+                    TrayAction::ShowWindow => {
+                        if let Some(main_id) = self.main_window_id {
+                            if let Some(surf) = self.windows.get(&main_id) {
+                                surf.window.set_minimized(false);
+                                surf.window.focus_window();
+                                surf.window.request_redraw();
+                            }
+                        }
+                    }
+                    TrayAction::ToggleInboundServer => {
+                        if self.inbound_server.is_running() {
+                            self.inbound_server.stop(&self.rt_handle);
+                        } else {
+                            self.inbound_server.start(&self.rt_handle);
+                        }
+                        self.request_redraw_all();
+                    }
+                    TrayAction::Quit => {
+                        self.shutdown_all();
+                        event_loop.exit();
+                        return;
+                    }
+                }
+            }
+        }
+        self.process_pending_window_ops(event_loop);
+
+        let animating = self.connecting.is_some()
+            || self.mdns_scanning
+            || self.inbound_server.pending_approval_count() > 0
+            || self.sessions.iter().any(|s| {
+                s.reconnect.is_some()
+                    || s.recorder.is_some()
+                    || s.bell_flash_active()
+                    || s.annotation.is_active()
+                    || (s.fullscreen && s.toolbar_revealed_until.is_some())
+            });
+        if animating {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(16),
+            ));
+            self.request_redraw_all();
+        } else if !self.sessions.is_empty()
+            || self.inbound_server.is_running()
+            || self.tray.is_some()
+        {
+            // FrameUpdated user_events trigger immediate redraws at full native FPS;
+            // periodic 200ms wakeup services clipboard, thumbnails, inbound server events & tray.
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(200),
+            ));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        // Track OS theme changes dynamically (`P4.1.4`)
+        if let WindowEvent::ThemeChanged(theme) = event {
+            self.system_theme = Some(theme);
+            self.apply_theme_to_all_windows();
+            return;
+        }
+
+        // Handle OS Drag-and-Drop files directly into File Manager (`P4.3.2`)
+        if let WindowEvent::DroppedFile(path) = &event {
+            if let Some((sid, _)) = self.session_id_for_window(window_id) {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                    s.file_manager.open = true;
+                    match s.file_manager.enqueue_upload(path) {
+                        Ok(pkts) => {
+                            for pkt in pkts {
+                                let _ = s.input_tx.try_send(pkt);
+                            }
+                        }
+                        Err(err) => {
+                            s.file_manager.status_message = Some(err);
+                        }
+                    }
+                }
+            } else if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("vnc"))
+            {
+                self.handle_external_target(&path.display().to_string());
+            }
+            self.request_redraw_all();
+            return;
+        }
+
+        // Feed event to window's `egui_winit::State`
+        let egui_consumed = if let Some(surf) = self.windows.get_mut(&window_id) {
+            if let WindowEvent::ModifiersChanged(m) = event {
+                surf.modifiers = m;
+            }
+            let resp = surf.egui_state.on_window_event(&surf.window, &event);
+            if resp.repaint {
+                surf.window.request_redraw();
+            }
+            resp.consumed
+        } else {
+            return;
+        };
+
+        match event {
+            WindowEvent::CloseRequested => {
+                let role = self.windows.get(&window_id).map(|s| s.role);
+                match role {
+                    Some(WindowRole::Main) => {
+                        self.shutdown_all();
+                        event_loop.exit();
+                    }
+                    Some(WindowRole::DetachedSession { session_id }) => {
+                        // Closing a detached window cleanly re-attaches it or closes if already disconnected
+                        let disconnected = self
+                            .sessions
+                            .iter()
+                            .find(|s| s.id == session_id)
+                            .is_some_and(|s| s.closed_reason.is_some());
+                        if disconnected {
+                            self.close_session(session_id);
+                        } else {
+                            self.pending_reattach_requests.push((session_id, window_id));
+                        }
+                    }
+                    Some(WindowRole::MultiSurfaceMonitor { .. }) => {
+                        self.windows.remove(&window_id);
+                    }
+                    None => {}
+                }
+            }
+            WindowEvent::Resized(phys) => {
+                if let (Some(gpu), Some(surf)) =
+                    (self.gpu_shared.as_ref(), self.windows.get_mut(&window_id))
+                {
+                    surf.resize_surface(&gpu.device, phys.width, phys.height);
+                    surf.window.request_redraw();
+                }
+                if Some(window_id) == self.main_window_id {
+                    self.save_main_window_placement();
+                }
+                if let Some((sid, None)) = self.session_id_for_window(window_id) {
+                    if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                        if s.auto_resize && s.extended_desktop_supported {
+                            let w = u16::try_from(phys.width.clamp(320, 7680)).unwrap_or(1280);
+                            let h = u16::try_from(phys.height.clamp(240, 4320)).unwrap_or(720);
+                            s.pending_resize =
+                                Some((w, h, Instant::now() + Duration::from_millis(250)));
+                        }
+                    }
+                }
+            }
+            WindowEvent::Moved(_) => {
+                if Some(window_id) == self.main_window_id {
+                    self.save_main_window_placement();
+                }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                // Per-Monitor HiDPI handling (`P4.2.2`)
+                if let Some(surf) = self.windows.get_mut(&window_id) {
+                    #[allow(clippy::cast_possible_truncation)]
+                    surf.egui_ctx.set_pixels_per_point(scale_factor as f32);
+                    surf.window.request_redraw();
+                }
+            }
+            WindowEvent::Focused(false) => {
+                if let Some((sid, _)) = self.session_id_for_window(window_id) {
+                    if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                        for tk in s.keyboard.release_all() {
+                            let _ = s.input_tx.try_send(SessionInput::ExtendedKeyEvent {
+                                down: tk.down,
+                                keysym: tk.keysym,
+                                keycode: tk.keycode,
+                            });
+                        }
+                    }
+                }
+            }
+            WindowEvent::Focused(true) => {
+                if let Some(text) = self.local_clipboard.poll_changed() {
+                    if let Some((sid, _)) = self.session_id_for_window(window_id) {
+                        if let Some(s) = self.sessions.iter().find(|s| s.id == sid) {
+                            if !s.view_only && s.clipboard_config.send_clipboard {
+                                let _ = s.input_tx.try_send(SessionInput::SetClipboardText(text));
+                            }
+                        }
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                self.render_window(window_id);
+            }
+            WindowEvent::CursorMoved { .. }
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::MouseWheel { .. } => {
+                self.forward_pointer_event(window_id, &event);
+                if let Some(surf) = self.windows.get(&window_id) {
+                    surf.window.request_redraw();
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event: key_event, ..
+            } if !egui_consumed => {
+                self.handle_keyboard_event(window_id, &key_event);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Returns `true` iff `pos` lies directly over the remote desktop `CentralPanel` image area
+/// without being covered by any top tab strip, docked/floating toolbar, popup menu, or modal.
+fn is_pointer_on_remote_viewport(
+    egui_ctx: &egui::Context,
+    viewport_layer: Option<egui::LayerId>,
+    layout: &ViewportLayout,
+    pos: egui::Pos2,
+) -> bool {
+    if !layout.image_rect.contains(pos) || egui_ctx.is_using_pointer() {
+        return false;
+    }
+    match (viewport_layer, egui_ctx.layer_id_at(pos)) {
+        (Some(vp), Some(top)) => top == vp,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_app_window_icon_decodes_cleanly() {
+        let icon = load_app_window_icon();
+        assert!(icon.is_some(), "embedded 64x64 RGBA PNG icon must decode");
+    }
+}

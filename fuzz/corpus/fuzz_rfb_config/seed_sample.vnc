@@ -1,0 +1,7 @@
+Host=192.0.2.10
+Port=5900
+FriendlyName=Lab Raspberry Pi
+Encryption=AlwaysMaximum
+ViewOnly=0
+Shared=1
+Password=1234567890abcdef

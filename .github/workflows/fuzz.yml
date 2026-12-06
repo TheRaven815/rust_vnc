@@ -1,0 +1,38 @@
+name: Continuous Fuzzing
+
+on:
+  schedule:
+    # Weekly Sunday 03:00 UTC fuzzing run
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      duration_secs:
+        description: "Max fuzz duration per target (seconds)"
+        required: false
+        default: "60"
+
+jobs:
+  fuzz:
+    name: libFuzzer (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_rfb_core
+          - fuzz_rfb_decode
+          - fuzz_rfb_config
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install nightly Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@cargo-fuzz
+
+      - name: Run ${{ matrix.target }}
+        run: |
+          DURATION="${{ inputs.duration_secs || '60' }}"
+          cargo +nightly fuzz run "${{ matrix.target }}" -- -max_total_time="${DURATION}" -rss_limit_mb=2048

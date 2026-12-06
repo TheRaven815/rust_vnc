@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  WiX v4 MSI installer definition for RustVNC Viewer (P7.4).
+  Build with:
+    wix build packaging/windows/main.wxs -d Version=0.1.0 -d BinaryPath=target/release/rustvnc.exe -o dist/rustvnc-0.1.0-x64.msi
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="RustVNC Viewer"
+      Manufacturer="RustVNC Contributors"
+      Version="$(var.Version)"
+      UpgradeCode="7A5F9D2C-3B41-4C8E-9E2A-61D4C52E89B1"
+      Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="RustVNC Viewer" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="RustVNC Viewer" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="B8C14E2A-9D73-4F2B-A14E-318F7D6C2094">
+        <File Id="RustVncExe" Source="$(var.BinaryPath)" KeyPath="yes" />
+
+        <!-- Register .vnc file association -->
+        <ProgId Id="RustVNC.Connection" Description="VNC Connection Profile (.vnc)">
+          <Extension Id="vnc" ContentType="application/x-vnc">
+            <Verb Id="open" Command="Open with RustVNC Viewer" TargetFile="RustVncExe" Argument='open "%1"' />
+          </Extension>
+        </ProgId>
+
+        <!-- Register rustvnc:// custom URI scheme -->
+        <RegistryKey Root="HKLM" Key="Software\Classes\rustvnc">
+          <RegistryValue Type="string" Value="URL:RustVNC Protocol" />
+          <RegistryValue Name="URL Protocol" Type="string" Value="" />
+          <RegistryKey Key="shell\open\command">
+            <RegistryValue Type="string" Value='"[#RustVncExe]" open "%1"' />
+          </RegistryKey>
+        </RegistryKey>
+      </Component>
+
+      <Component Id="StartMenuShortcut" Directory="ApplicationProgramsFolder" Guid="E49A2F7B-6C15-4D83-8B92-540F3A7E1C6D">
+        <Shortcut
+            Id="ApplicationStartMenuShortcut"
+            Name="RustVNC Viewer"
+            Description="Pure-Rust Cross-Platform VNC Viewer"
+            Target="[#RustVncExe]"
+            WorkingDirectory="INSTALLFOLDER" />
+        <RemoveFolder Id="CleanUpShortCut" Directory="ApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\RustVNC\Viewer" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainApplication" Title="RustVNC Viewer" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+    </Feature>
+  </Package>
+</Wix>

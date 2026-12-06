@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.rustvnc.Viewer</id>
+  <name>RustVNC Viewer</name>
+  <summary>Pure-Rust cross-platform VNC Viewer</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <description>
+    <p>
+      RustVNC Viewer is a modern, memory-safe, pure-Rust VNC client supporting RFB 3.3–3.8,
+      VeNCrypt TLS/X.509, RealVNC/TigerVNC RSA-AES (RA2/RA256), Apple ARD, Tight/JPEG, ZRLE,
+      multi-session tabs, detach-to-window, file transfer, chat, QEMU audio, and screen recording.
+    </p>
+  </description>
+  <launchable type="desktop-id">rustvnc.desktop</launchable>
+  <provides>
+    <binary>rustvnc</binary>
+    <mediatype>application/x-vnc</mediatype>
+    <mediatype>x-scheme-handler/rustvnc</mediatype>
+  </provides>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-12-05" />
+  </releases>
+</component>

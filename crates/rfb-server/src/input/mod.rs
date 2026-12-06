@@ -1,0 +1,219 @@
+//! Cross-platform OS input injection (`P6.3`):
+//! - **Windows:** Win32 `SendInput` (absolute virtual desktop pointer, wheel, XT Set 1 scancodes,
+//!   reverse `KeySym -> VK` mapping, `KEYEVENTF_UNICODE` for full Turkish/Unicode text) + `SendSAS`
+//! - **Linux:** `uinput` / xdg-desktop-portal `RemoteDesktop` / `XTest` descriptor
+//! - **macOS:** `CGEventPost` descriptor
+//! - **Recording:** In-memory deterministic injector for CI & unit tests
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod unix;
+#[cfg(windows)]
+pub mod windows;
+
+use std::sync::{Arc, Mutex};
+
+use crate::error::ServerError;
+
+/// Platform-independent OS input injector trait consumed by [`crate::RfbServer`].
+pub trait InputInjector: Send {
+    /// Injects a pointer move, button transition, or scroll wheel event in framebuffer coordinates.
+    fn inject_pointer(
+        &mut self,
+        button_mask: u8,
+        ext_buttons: u8,
+        x: u16,
+        y: u16,
+        fb_width: u16,
+        fb_height: u16,
+    ) -> Result<(), ServerError>;
+
+    /// Injects a keyboard press/release from an X11 `KeySym` and optional XT Set 1 scancode.
+    fn inject_key(
+        &mut self,
+        down: bool,
+        keysym: u32,
+        xt_scancode: Option<u32>,
+    ) -> Result<(), ServerError>;
+
+    /// Injects the OS Secure Attention Sequence (`Ctrl+Alt+Del` / `SendSAS` on Windows).
+    fn inject_sas(&mut self) -> Result<(), ServerError>;
+}
+
+/// Creates the default OS [`InputInjector`] for the current platform.
+#[must_use]
+pub fn create_default_injector() -> Box<dyn InputInjector> {
+    #[cfg(windows)]
+    {
+        Box::new(windows::WindowsInputInjector::new())
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        Box::new(unix::UnixInputInjector::new())
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        Box::new(NoopInputInjector)
+    }
+}
+
+/// No-op input injector used for view-only hosts or non-Windows headless sessions.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopInputInjector;
+
+impl InputInjector for NoopInputInjector {
+    fn inject_pointer(
+        &mut self,
+        _button_mask: u8,
+        _ext_buttons: u8,
+        _x: u16,
+        _y: u16,
+        _fb_width: u16,
+        _fb_height: u16,
+    ) -> Result<(), ServerError> {
+        Ok(())
+    }
+
+    fn inject_key(
+        &mut self,
+        _down: bool,
+        _keysym: u32,
+        _xt_scancode: Option<u32>,
+    ) -> Result<(), ServerError> {
+        Ok(())
+    }
+
+    fn inject_sas(&mut self) -> Result<(), ServerError> {
+        Ok(())
+    }
+}
+
+/// Recorded input event emitted by [`RecordingInputInjector`] (for deterministic tests).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordedInput {
+    /// Pointer move/click/wheel event.
+    Pointer {
+        /// Standard RFB button mask.
+        button_mask: u8,
+        /// Extended mouse buttons mask.
+        ext_buttons: u8,
+        /// X coordinate.
+        x: u16,
+        /// Y coordinate.
+        y: u16,
+    },
+    /// Key press/release event.
+    Key {
+        /// `true` for press, `false` for release.
+        down: bool,
+        /// X11 `KeySym`.
+        keysym: u32,
+        /// Optional XT Set 1 scancode.
+        xt_scancode: Option<u32>,
+    },
+    /// Secure Attention Sequence (`Ctrl+Alt+Del`).
+    Sas,
+}
+
+/// Thread-safe test [`InputInjector`] that records every injected event.
+#[derive(Debug, Default, Clone)]
+pub struct RecordingInputInjector {
+    /// Shared log of injected events.
+    pub events: Arc<Mutex<Vec<RecordedInput>>>,
+}
+
+impl RecordingInputInjector {
+    /// Creates a new empty [`RecordingInputInjector`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns a cloned snapshot of all recorded events.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<RecordedInput> {
+        self.events.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+impl InputInjector for RecordingInputInjector {
+    fn inject_pointer(
+        &mut self,
+        button_mask: u8,
+        ext_buttons: u8,
+        x: u16,
+        y: u16,
+        _fb_width: u16,
+        _fb_height: u16,
+    ) -> Result<(), ServerError> {
+        if let Ok(mut g) = self.events.lock() {
+            g.push(RecordedInput::Pointer {
+                button_mask,
+                ext_buttons,
+                x,
+                y,
+            });
+        }
+        Ok(())
+    }
+
+    fn inject_key(
+        &mut self,
+        down: bool,
+        keysym: u32,
+        xt_scancode: Option<u32>,
+    ) -> Result<(), ServerError> {
+        if let Ok(mut g) = self.events.lock() {
+            g.push(RecordedInput::Key {
+                down,
+                keysym,
+                xt_scancode,
+            });
+        }
+        Ok(())
+    }
+
+    fn inject_sas(&mut self) -> Result<(), ServerError> {
+        if let Ok(mut g) = self.events.lock() {
+            g.push(RecordedInput::Sas);
+        }
+        Ok(())
+    }
+}
+
+/// Decodes a Unicode scalar from an X11 `KeySym` (supports Latin-1 `0x0020..=0x00FF` and
+/// X11 `0x0100_0000 | codepoint` Unicode keysyms, including Turkish `ğ, ü, ş, ı, İ, ö, ç`).
+#[must_use]
+pub fn keysym_to_unicode(keysym: u32) -> Option<char> {
+    if (0x0020..=0x00FF).contains(&keysym) {
+        return char::from_u32(keysym);
+    }
+    if (keysym & 0xFF00_0000) == 0x0100_0000 {
+        let cp = keysym & 0x00FF_FFFF;
+        return char::from_u32(cp);
+    }
+    // Legacy X11 Turkish keysyms (ISO-8859-9)
+    match keysym {
+        0x02AB => Some('ğ'),
+        0x02BB => Some('Ğ'),
+        0x02B9 => Some('ı'),
+        0x02A9 => Some('İ'),
+        0x01BA => Some('ş'),
+        0x01AA => Some('Ş'),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keysym_unicode_decodes_ascii_and_turkish() {
+        assert_eq!(keysym_to_unicode(0x0041), Some('A'));
+        assert_eq!(keysym_to_unicode(0x0100_011F), Some('ğ'));
+        assert_eq!(keysym_to_unicode(0x0100_015F), Some('ş'));
+        assert_eq!(keysym_to_unicode(0x0100_0130), Some('İ'));
+        assert_eq!(keysym_to_unicode(0x02AB), Some('ğ'));
+        assert_eq!(keysym_to_unicode(0xFF0D), None); // Return is a named key, not Unicode
+    }
+}

@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 230" width="1120" height="230" role="img" aria-labelledby="sec-title sec-desc">
+  <title id="sec-title">RustVNC Defense-in-Depth Security Pipeline</title>
+  <desc id="sec-desc">Four-stage security pipeline: Encrypted Transport, TOFU Host Identity Verification, Secret Vault and Keyring, and OS Process Hardening.</desc>
+  <defs>
+    <linearGradient id="sbg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B0F17"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <marker id="sArrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4FD1FF"/>
+    </marker>
+  </defs>
+
+  <rect width="1120" height="230" rx="16" fill="url(#sbg)"/>
+  <rect x="0.75" y="0.75" width="1118.5" height="228.5" rx="15.5" fill="none" stroke="#1F2937" stroke-width="1.5"/>
+
+  <text x="32" y="38" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700">Defense-in-Depth Security Stack</text>
+  <text x="32" y="57" fill="#94A3B8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12">End-to-end cryptographic verification from wire handshake to OS kernel confinement</text>
+
+  <!-- Step 1 -->
+  <rect x="30" y="76" width="242" height="128" rx="12" fill="#111C30" stroke="#2F6FED" stroke-width="1.4"/>
+  <rect x="44" y="88" width="66" height="20" rx="10" fill="#1E3A8A"/>
+  <text x="55" y="102" fill="#93C5FD" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="10.5" font-weight="700">LAYER 1</text>
+  <text x="44" y="129" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700">Wire Encryption</text>
+  <text x="44" y="150" fill="#CBD5E1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• VeNCrypt 0.2 (TLS 1.3 / X.509)</text>
+  <text x="44" y="168" fill="#CBD5E1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• RA256 / RA2 (RSA + AES-EAX)</text>
+  <text x="44" y="186" fill="#CBD5E1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Apple ARD (DH + AES-128)</text>
+
+  <line x1="272" y1="140" x2="298" y2="140" stroke="#4FD1FF" stroke-width="1.8" marker-end="url(#sArrow)"/>
+
+  <!-- Step 2 -->
+  <rect x="302" y="76" width="242" height="128" rx="12" fill="#111C30" stroke="#4FD1FF" stroke-width="1.4"/>
+  <rect x="316" y="88" width="66" height="20" rx="10" fill="#164E63"/>
+  <text x="327" y="102" fill="#67E8F9" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="10.5" font-weight="700">LAYER 2</text>
+  <text x="316" y="129" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700">TOFU Identity Check</text>
+  <text x="316" y="150" fill="#CBD5E1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• SHA-256 + 6-word fingerprint</text>
+  <text x="316" y="168" fill="#CBD5E1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Red MITM key-change blocker</text>
+  <text x="316" y="186" fill="#CBD5E1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Unencrypted fallback gate</text>
+
+  <line x1="544" y1="140" x2="570" y2="140" stroke="#4FD1FF" stroke-width="1.8" marker-end="url(#sArrow)"/>
+
+  <!-- Step 3 -->
+  <rect x="574" y="76" width="242" height="128" rx="12" fill="#111C30" stroke="#10B981" stroke-width="1.4"/>
+  <rect x="588" y="88" width="66" height="20" rx="10" fill="#064E3B"/>
+  <text x="599" y="102" fill="#6EE7B7" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="10.5" font-weight="700">LAYER 3</text>
+  <text x="588" y="129" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700">Zeroized Secrets</text>
+  <text x="588" y="150" fill="#CBD5E1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• OS Keyring (Win/macOS/Linux)</text>
+  <text x="588" y="168" fill="#CBD5E1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Argon2id + AES-256-GCM Vault</text>
+  <text x="588" y="186" fill="#CBD5E1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Redacted diagnostics ZIP</text>
+
+  <line x1="816" y1="140" x2="842" y2="140" stroke="#4FD1FF" stroke-width="1.8" marker-end="url(#sArrow)"/>
+
+  <!-- Step 4 -->
+  <rect x="846" y="76" width="244" height="128" rx="12" fill="#1C1917" stroke="#E0823D" stroke-width="1.4"/>
+  <rect x="860" y="88" width="66" height="20" rx="10" fill="#78350F"/>
+  <text x="871" y="102" fill="#FDE68A" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="10.5" font-weight="700">LAYER 4</text>
+  <text x="860" y="129" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700">OS Hardening</text>
+  <text x="860" y="150" fill="#CBD5E1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Win32 DEP / ASLR / ACG</text>
+  <text x="860" y="168" fill="#CBD5E1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Linux Landlock + seccomp-bpf</text>
+  <text x="860" y="186" fill="#CBD5E1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Ed25519 signed update verify</text>
+</svg>

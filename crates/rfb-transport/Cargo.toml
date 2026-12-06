@@ -1,0 +1,26 @@
+[package]
+name = "rfb-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["mdns"]
+mdns = ["dep:mdns-sd"]
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+mdns-sd = { workspace = true, optional = true }
+rfb-core.workspace = true
+rfb-hardening.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+zeroize.workspace = true

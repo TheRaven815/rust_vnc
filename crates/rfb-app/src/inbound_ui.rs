@@ -1,0 +1,878 @@
+//! Integrated Inbound VNC Server ("Bu Cihaz / This Device") management panel,
+//! interactive `AllowConnection` approval modal, Privacy Mode controls (including custom
+//! `.jpg`/`.jpeg` curtain path), and 9-digit Code Connect generator (`rfb-app` <-> `rfb-server`).
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use rfb_server::input::create_default_injector;
+use rfb_server::{
+    ApprovalDecision, AuthConfig, ChannelApprover, ConnectionApprover, PendingApproval,
+    PrivacyConfig, RfbServer, Role, ServerConfig, ServerEvent, ServerHandle, StaticApprover,
+    create_default_capturer,
+};
+use tokio::runtime::Handle as RuntimeHandle;
+use tokio::sync::mpsc;
+use zeroize::Zeroizing;
+
+use crate::dialogs::{paint_hairline, show_compact_modal};
+use crate::i18n::{Locale, t};
+use crate::theme::{
+    AppPalette, badge_pill, danger_button, paint_status_dot, pill_toggle, primary_button,
+    secondary_button,
+};
+
+/// Active viewer metadata displayed in the "This Device" status panel.
+#[derive(Debug, Clone)]
+pub struct ConnectedViewerEntry {
+    /// Server-assigned connection ID.
+    pub connection_id: u64,
+    /// Remote peer IP/port.
+    pub peer: String,
+    /// Authenticated username (if any).
+    pub username: Option<String>,
+    /// Assigned RBAC role.
+    pub role: Role,
+    /// Negotiated security mechanism.
+    pub security_detail: String,
+}
+
+/// Interactive state for the in-process Inbound VNC Server embedded in `rfb-app`.
+#[allow(clippy::struct_excessive_bools)]
+pub struct InboundServerState {
+    /// Bind address (e.g. `"0.0.0.0:5900"` or `"127.0.0.1:5900"`).
+    pub bind_addr: String,
+    /// Advertised remote desktop name.
+    pub desktop_name: String,
+    /// Maximum concurrent viewers (`ConcurrentSessions` cap).
+    pub max_viewers: usize,
+    /// Shared VNC / RA256 / `VeNCrypt` password.
+    pub password: String,
+    /// Toggle password visibility in the settings form.
+    pub show_password: bool,
+    /// Enable `VeNCrypt (19)` TLS 1.3 transport.
+    pub enable_vencrypt_tls: bool,
+    /// Enable `RA256 (129)` RSA-2048 + AES-256-EAX transport.
+    pub enable_ra256: bool,
+    /// Allow legacy unencrypted `VncAuth (2)` fallback.
+    pub allow_vnc_auth: bool,
+    /// Prompt the local user (`AllowConnection` modal) for every incoming viewer.
+    pub require_approval: bool,
+    /// Default RBAC role assigned to viewers.
+    pub default_role: Role,
+    /// Blank physical monitors while a viewer is connected (`Privacy Mode`).
+    pub blank_screen: bool,
+    /// Lock local keyboard/mouse while a viewer is connected (`Ctrl+Alt+Del` always unlocks).
+    pub lock_local_input: bool,
+    /// Optional path to a custom `.jpg` / `.jpeg` privacy curtain image.
+    pub curtain_jpeg_path: String,
+    /// Running server handle, if active.
+    handle: Option<ServerHandle>,
+    /// Approval prompt receiver when `require_approval` is enabled.
+    approval_rx: Option<mpsc::Receiver<PendingApproval>>,
+    /// Queue of pending interactive `AllowConnection` requests.
+    pub pending_approvals: VecDeque<PendingApproval>,
+    /// Currently connected remote viewers.
+    pub connected_viewers: Vec<ConnectedViewerEntry>,
+    /// Most recently issued 9-digit Code Connect ticket (`XXX-XXX-XXX`).
+    pub active_code_connect: Option<String>,
+    /// Recent lifecycle log lines (newest first).
+    pub event_log: VecDeque<String>,
+    /// Last startup or configuration error.
+    pub last_error: Option<String>,
+}
+
+impl std::fmt::Debug for InboundServerState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InboundServerState")
+            .field("bind_addr", &self.bind_addr)
+            .field("running", &self.handle.is_some())
+            .field("connected_viewers", &self.connected_viewers.len())
+            .field("pending_approvals", &self.pending_approvals.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for InboundServerState {
+    fn default() -> Self {
+        let host = rfb_ipc::logging::current_hostname();
+        Self {
+            bind_addr: "0.0.0.0:5900".to_owned(),
+            desktop_name: format!("{host} (RustVNC)"),
+            max_viewers: 4,
+            password: String::new(),
+            show_password: false,
+            enable_vencrypt_tls: true,
+            enable_ra256: true,
+            allow_vnc_auth: false,
+            require_approval: true,
+            default_role: Role::Admin,
+            blank_screen: false,
+            lock_local_input: false,
+            curtain_jpeg_path: String::new(),
+            handle: None,
+            approval_rx: None,
+            pending_approvals: VecDeque::new(),
+            connected_viewers: Vec::new(),
+            active_code_connect: None,
+            event_log: VecDeque::with_capacity(32),
+            last_error: None,
+        }
+    }
+}
+
+impl InboundServerState {
+    /// Returns `true` when the embedded inbound VNC server is actively listening.
+    #[must_use]
+    pub const fn is_running(&self) -> bool {
+        self.handle.is_some()
+    }
+
+    /// Returns the number of currently connected remote viewers.
+    #[must_use]
+    pub fn active_viewer_count(&self) -> usize {
+        self.handle
+            .as_ref()
+            .map_or(0, |h| h.active_viewers.load(Ordering::Relaxed))
+    }
+
+    /// Returns the number of incoming connections awaiting local user approval.
+    #[must_use]
+    pub fn pending_approval_count(&self) -> usize {
+        self.pending_approvals.len()
+    }
+
+    /// Returns the bound local TCP address string when running.
+    #[must_use]
+    pub fn bound_address(&self) -> Option<String> {
+        self.handle.as_ref().map(|h| h.local_addr.to_string())
+    }
+
+    /// Returns the server's TLS certificate SHA-256 fingerprint when running.
+    #[must_use]
+    pub fn tls_fingerprint(&self) -> Option<&str> {
+        self.handle.as_ref().map(|h| h.tls_cert_sha256.as_str())
+    }
+
+    /// Starts the embedded `rfb-server` instance on `rt_handle`.
+    pub fn start(&mut self, rt_handle: &RuntimeHandle) {
+        if self.handle.is_some() {
+            return;
+        }
+        self.last_error = None;
+
+        let trimmed_pw = self.password.trim();
+        let allow_none = trimmed_pw.is_empty();
+
+        let curtain_jpeg = {
+            let p = self.curtain_jpeg_path.trim();
+            if p.is_empty() {
+                None
+            } else {
+                let path = PathBuf::from(p);
+                if let Err(err) = rfb_server::privacy::load_privacy_jpeg_file_rgba(&path) {
+                    self.last_error = Some(err);
+                    return;
+                }
+                Some(path)
+            }
+        };
+
+        let cfg = ServerConfig {
+            bind_addr: self.bind_addr.trim().to_owned(),
+            desktop_name: self.desktop_name.trim().to_owned(),
+            max_viewers: self.max_viewers.clamp(1, 32),
+            disconnect_others_on_non_shared: true,
+            capture_interval: Duration::from_millis(25),
+            auth: AuthConfig {
+                enable_vencrypt_tls: self.enable_vencrypt_tls,
+                enable_ra256: self.enable_ra256 && !allow_none,
+                enable_ra2: false,
+                allow_unencrypted_vnc_auth: self.allow_vnc_auth && !allow_none,
+                allow_none,
+                vnc_password: (!allow_none).then(|| Zeroizing::new(trimmed_pw.to_owned())),
+                default_role: self.default_role,
+                users: Vec::new(),
+                tls_subject_alt_names: vec![
+                    "localhost".to_owned(),
+                    "127.0.0.1".to_owned(),
+                    rfb_ipc::logging::current_hostname(),
+                ],
+            },
+            privacy: PrivacyConfig {
+                blank_screen: self.blank_screen,
+                lock_local_input: self.lock_local_input,
+                curtain_jpeg_path: curtain_jpeg,
+                apply_os_hooks: true,
+                ..PrivacyConfig::default()
+            },
+            rsa_bits: 2048,
+        };
+
+        let capturer = match create_default_capturer() {
+            Ok(c) => c,
+            Err(err) => {
+                self.last_error = Some(format!("Capture init failed: {err}"));
+                return;
+            }
+        };
+        let injector = create_default_injector();
+
+        let (approver, approval_rx): (
+            Arc<dyn ConnectionApprover>,
+            Option<mpsc::Receiver<PendingApproval>>,
+        ) = if self.require_approval {
+            let (ch, rx) = ChannelApprover::new(Duration::from_secs(45), ApprovalDecision::Deny);
+            (ch, Some(rx))
+        } else {
+            (Arc::new(StaticApprover::allow()), None)
+        };
+
+        match rt_handle.block_on(RfbServer::start_with_backends(
+            cfg, capturer, injector, approver,
+        )) {
+            Ok(handle) => {
+                let addr = handle.local_addr;
+                self.push_log(format!("Inbound VNC server started on {addr}"));
+                self.handle = Some(handle);
+                self.approval_rx = approval_rx;
+                self.connected_viewers.clear();
+                self.pending_approvals.clear();
+            }
+            Err(err) => {
+                self.last_error = Some(format!("Failed to start inbound server: {err}"));
+            }
+        }
+    }
+
+    /// Stops the embedded `rfb-server` instance cleanly and releases Privacy Mode.
+    pub fn stop(&mut self, rt_handle: &RuntimeHandle) {
+        self.approval_rx = None;
+        while let Some(pending) = self.pending_approvals.pop_front() {
+            let _ = pending.respond.send(ApprovalDecision::Deny);
+        }
+        if let Some(handle) = self.handle.take() {
+            rt_handle.block_on(handle.shutdown());
+            self.push_log("Inbound VNC server stopped".to_owned());
+        }
+        self.connected_viewers.clear();
+        self.active_code_connect = None;
+    }
+
+    /// Polls incoming `ServerEvent`s and interactive `ApprovalRequest`s without blocking the UI.
+    ///
+    /// Returns `true` if any state changed (so the caller can request a redraw).
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
+
+        let mut new_approvals = Vec::new();
+        if let Some(ref mut rx) = self.approval_rx {
+            while let Ok(req) = rx.try_recv() {
+                new_approvals.push(req);
+            }
+        }
+        for req in new_approvals {
+            self.push_log(format!(
+                "Approval requested by {} ({:?})",
+                req.request.peer_display, req.request.role
+            ));
+            self.pending_approvals.push_back(req);
+            changed = true;
+        }
+
+        let mut drained_events = Vec::new();
+        if let Some(ref mut handle) = self.handle {
+            while let Ok(ev) = handle.events_rx.try_recv() {
+                drained_events.push(ev);
+            }
+        }
+
+        for ev in drained_events {
+            changed = true;
+            match ev {
+                ServerEvent::ViewerConnected {
+                    connection_id,
+                    peer,
+                    username,
+                    role,
+                    security_detail,
+                } => {
+                    self.push_log(format!(
+                        "Viewer #{connection_id} connected from {peer} [{security_detail}]"
+                    ));
+                    self.connected_viewers.push(ConnectedViewerEntry {
+                        connection_id,
+                        peer,
+                        username: (!username.is_empty()).then_some(username),
+                        role,
+                        security_detail,
+                    });
+                }
+                ServerEvent::ViewerDisconnected {
+                    connection_id,
+                    reason,
+                } => {
+                    self.connected_viewers
+                        .retain(|v| v.connection_id != connection_id);
+                    self.push_log(format!("Viewer #{connection_id} disconnected ({reason})"));
+                }
+                ServerEvent::ViewerRejected { peer, reason } => {
+                    self.push_log(format!("Rejected connection from {peer}: {reason}"));
+                }
+            }
+        }
+
+        changed
+    }
+
+    /// Issues a fresh single-use 9-digit Code Connect ticket (`XXX-XXX-XXX`, valid for 10 min).
+    pub fn generate_code_connect(&mut self) {
+        if let Some(ref handle) = self.handle {
+            let ticket = handle
+                .code_connect
+                .mint(&self.desktop_name, Duration::from_secs(600));
+            let formatted = ticket.display_code;
+            self.push_log(format!("Generated one-time Code Connect: {formatted}"));
+            self.active_code_connect = Some(formatted);
+        }
+    }
+
+    /// Engages or releases Privacy Mode immediately on the running server.
+    pub fn apply_live_privacy(&mut self) {
+        if let Some(ref handle) = self.handle {
+            let mut cfg = handle.privacy.config();
+            cfg.blank_screen = self.blank_screen;
+            cfg.lock_local_input = self.lock_local_input;
+            let trimmed = self.curtain_jpeg_path.trim();
+            cfg.curtain_jpeg_path = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+            handle.privacy.update_config(cfg);
+            let _ = handle
+                .privacy
+                .set_privacy(self.blank_screen, self.lock_local_input);
+        }
+    }
+
+    fn push_log(&mut self, line: String) {
+        if self.event_log.len() >= 30 {
+            let _ = self.event_log.pop_back();
+        }
+        self.event_log.push_front(line);
+    }
+}
+
+/// Actions emitted by rendering the "This Device / Inbound Server" workspace panel.
+#[derive(Debug, Default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct InboundPanelActions {
+    /// Start the embedded inbound server.
+    pub start_server: bool,
+    /// Stop the embedded inbound server.
+    pub stop_server: bool,
+    /// Generate a fresh 9-digit Code Connect ticket.
+    pub generate_code: bool,
+    /// Apply live Privacy Mode toggles to the running server.
+    pub apply_privacy: bool,
+}
+
+/// Renders the "This Device / Inbound Server" workspace inside the Address Book central pane.
+#[allow(clippy::too_many_lines)]
+pub fn render_inbound_panel(
+    ui: &mut egui::Ui,
+    state: &mut InboundServerState,
+    locale: Locale,
+    pal: &AppPalette,
+) -> InboundPanelActions {
+    let mut actions = InboundPanelActions::default();
+
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        // Header row with Start / Stop CTA
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new(t(
+                        locale,
+                        "Bu Cihaz — Gelen VNC Sunucusu",
+                        "This Device — Inbound VNC Server",
+                    ))
+                    .size(18.0)
+                    .strong()
+                    .color(pal.text_primary),
+                );
+                ui.label(
+                    egui::RichText::new(t(
+                        locale,
+                        "Diğer VNC istemcilerinin bu bilgisayara şifreli (VeNCrypt TLS 1.3 / RA256) bağlanmasını yönetin.",
+                        "Allow other VNC viewers to connect securely to this computer (VeNCrypt TLS 1.3 / RA256).",
+                    ))
+                    .size(12.5)
+                    .color(pal.text_muted),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if state.is_running() {
+                    if ui
+                        .add(
+                            danger_button(pal, t(locale, "Sunucuyu Durdur", "Stop Server"))
+                                .min_size(egui::vec2(138.0, 34.0)),
+                        )
+                        .clicked()
+                    {
+                        actions.stop_server = true;
+                    }
+                    ui.add_space(8.0);
+                    badge_pill(
+                        ui,
+                        pal.success_soft,
+                        pal.success,
+                        t(locale, "ÇALIŞIYOR", "RUNNING"),
+                    );
+                } else {
+                    if ui
+                        .add(
+                            primary_button(pal, t(locale, "Sunucuyu Başlat", "Start Server"))
+                                .min_size(egui::vec2(138.0, 34.0)),
+                        )
+                        .clicked()
+                    {
+                        actions.start_server = true;
+                    }
+                    ui.add_space(8.0);
+                    badge_pill(
+                        ui,
+                        pal.card_bg,
+                        pal.text_muted,
+                        t(locale, "DURDURULDU", "STOPPED"),
+                    );
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+        paint_hairline(ui, pal.border_subtle);
+        ui.add_space(12.0);
+
+        if let Some(ref err) = state.last_error {
+            egui::Frame::NONE
+                .fill(pal.danger_soft)
+                .stroke(egui::Stroke::new(1.0_f32, pal.danger))
+                .corner_radius(egui::CornerRadius::same(5))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(err).color(pal.danger).strong());
+                });
+            ui.add_space(10.0);
+        }
+
+        // Live status card when running
+        if let Some(addr) = state.bound_address() {
+            egui::Frame::NONE
+                .fill(pal.card_bg)
+                .stroke(egui::Stroke::new(1.0_f32, pal.success))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        paint_status_dot(ui, pal.success, "Listening");
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} {addr}",
+                                t(locale, "Dinlenen Adres:", "Listening on:")
+                            ))
+                            .strong()
+                            .color(pal.text_primary),
+                        );
+                        ui.add_space(12.0);
+                        badge_pill(
+                            ui,
+                            pal.accent_soft,
+                            pal.accent,
+                            &format!(
+                                "{}: {}",
+                                t(locale, "İzleyici", "Viewers"),
+                                state.active_viewer_count()
+                            ),
+                        );
+                    });
+                    if let Some(fp) = state.tls_fingerprint() {
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new("TLS SHA-256:")
+                                    .size(12.0)
+                                    .color(pal.text_muted),
+                            );
+                            ui.label(
+                                egui::RichText::new(fp)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(pal.text_secondary),
+                            );
+                        });
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                secondary_button(
+                                    pal,
+                                    t(
+                                        locale,
+                                        "Tek Seferlik Kod Üret (Code Connect)",
+                                        "Generate One-Time Code",
+                                    ),
+                                )
+                                .min_size(egui::vec2(0.0, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            actions.generate_code = true;
+                        }
+                        if let Some(ref code) = state.active_code_connect {
+                            ui.add_space(8.0);
+                            badge_pill(ui, pal.accent_soft, pal.accent, code);
+                        }
+                    });
+                });
+            ui.add_space(12.0);
+        }
+
+        // Configuration card (editable while stopped; privacy editable live)
+        let editable = !state.is_running();
+        egui::Frame::NONE
+            .fill(pal.card_bg)
+            .stroke(egui::Stroke::new(1.0_f32, pal.border_subtle))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(t(
+                        locale,
+                        "Sunucu & Güvenlik Ayarları",
+                        "Server & Security Settings",
+                    ))
+                    .size(14.0)
+                    .strong()
+                    .color(pal.text_primary),
+                );
+                ui.add_space(8.0);
+
+                ui.add_enabled_ui(editable, |ui| {
+                    egui::Grid::new("inbound_settings_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label(t(locale, "Dinleme Adresi:", "Bind Address:"));
+                            ui.add_sized(
+                                [240.0, 28.0],
+                                egui::TextEdit::singleline(&mut state.bind_addr),
+                            );
+                            ui.end_row();
+
+                            ui.label(t(locale, "Masaüstü Adı:", "Desktop Name:"));
+                            ui.add_sized(
+                                [240.0, 28.0],
+                                egui::TextEdit::singleline(&mut state.desktop_name),
+                            );
+                            ui.end_row();
+
+                            ui.label(t(locale, "Erişim Parolası:", "Access Password:"));
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    [190.0, 28.0],
+                                    egui::TextEdit::singleline(&mut state.password)
+                                        .password(!state.show_password)
+                                        .hint_text(t(
+                                            locale,
+                                            "boş = parolasız (sadece test)",
+                                            "empty = no password (local test)",
+                                        )),
+                                );
+                                let lbl = if state.show_password {
+                                    t(locale, "Gizle", "Hide")
+                                } else {
+                                    t(locale, "Göster", "Show")
+                                };
+                                if ui.button(lbl).clicked() {
+                                    state.show_password = !state.show_password;
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label(t(locale, "Varsayılan Rol (RBAC):", "Default Role (RBAC):"));
+                            ui.horizontal(|ui| {
+                                for (role, lbl) in [
+                                    (Role::Admin, "Admin"),
+                                    (Role::Standard, "Standard"),
+                                    (Role::ViewOnly, "ViewOnly"),
+                                    (Role::InputOnly, "InputOnly"),
+                                ] {
+                                    if ui
+                                        .add(pill_toggle(pal, state.default_role == role, lbl))
+                                        .clicked()
+                                    {
+                                        state.default_role = role;
+                                    }
+                                }
+                            });
+                            ui.end_row();
+                        });
+
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut state.enable_vencrypt_tls, "VeNCrypt TLS 1.3");
+                        ui.checkbox(&mut state.enable_ra256, "RA256 (RSA + AES-256-EAX)");
+                        ui.checkbox(
+                            &mut state.allow_vnc_auth,
+                            t(locale, "Legacy VncAuth", "Legacy VncAuth"),
+                        );
+                        ui.checkbox(
+                            &mut state.require_approval,
+                            t(
+                                locale,
+                                "Her bağlantıda onay iste (AllowConnection)",
+                                "Prompt before allowing each connection",
+                            ),
+                        );
+                    });
+                });
+
+                ui.add_space(10.0);
+                paint_hairline(ui, pal.border_subtle);
+                ui.add_space(8.0);
+
+                ui.label(
+                    egui::RichText::new(t(
+                        locale,
+                        "Gizlilik Modu (Privacy Mode)",
+                        "Privacy Mode",
+                    ))
+                    .size(13.5)
+                    .strong()
+                    .color(pal.text_primary),
+                );
+                ui.add_space(4.0);
+                let mut priv_changed = false;
+                ui.horizontal_wrapped(|ui| {
+                    priv_changed |= ui
+                        .checkbox(
+                            &mut state.blank_screen,
+                            t(
+                                locale,
+                                "Uzak bağlantı varken fiziksel ekranı karart",
+                                "Blank physical screen while viewer connected",
+                            ),
+                        )
+                        .changed();
+                    priv_changed |= ui
+                        .checkbox(
+                            &mut state.lock_local_input,
+                            t(
+                                locale,
+                                "Yerel klavye/fareyi kilitle (Ctrl+Alt+Del açar)",
+                                "Lock local input (Ctrl+Alt+Del unlocks)",
+                            ),
+                        )
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label(t(
+                        locale,
+                        "Özel Karartma Görseli (.jpg/.jpeg):",
+                        "Custom Blank Screen Image (.jpg/.jpeg):",
+                    ));
+                    ui.add_sized(
+                        [280.0, 26.0],
+                        egui::TextEdit::singleline(&mut state.curtain_jpeg_path)
+                            .hint_text("C:\\path\\to\\privacy.jpg"),
+                    );
+                });
+                if priv_changed && state.is_running() {
+                    actions.apply_privacy = true;
+                }
+            });
+
+        ui.add_space(12.0);
+
+        // Connected viewers + recent server event log
+        egui::Frame::NONE
+            .fill(pal.card_bg)
+            .stroke(egui::Stroke::new(1.0_f32, pal.border_subtle))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(t(
+                        locale,
+                        "Bağlı İzleyiciler ve Olay Günlüğü",
+                        "Connected Viewers & Event Log",
+                    ))
+                    .size(14.0)
+                    .strong()
+                    .color(pal.text_primary),
+                );
+                ui.add_space(6.0);
+                if state.connected_viewers.is_empty() {
+                    ui.label(
+                        egui::RichText::new(t(
+                            locale,
+                            "Şu an bağlı uzak izleyici yok.",
+                            "No remote viewers currently connected.",
+                        ))
+                        .size(12.5)
+                        .color(pal.text_muted),
+                    );
+                } else {
+                    for v in &state.connected_viewers {
+                        ui.horizontal(|ui| {
+                            paint_status_dot(ui, pal.success, "Connected");
+                            let user_suffix = v
+                                .username
+                                .as_deref()
+                                .map(|u| format!(" [{u}]"))
+                                .unwrap_or_default();
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "#{} {}{user_suffix} ({:?}) — {}",
+                                    v.connection_id,
+                                    v.peer,
+                                    v.role,
+                                    v.security_detail
+                                ))
+                                .size(12.5)
+                                .color(pal.text_primary),
+                            );
+                        });
+                    }
+                }
+                if !state.event_log.is_empty() {
+                    ui.add_space(8.0);
+                    paint_hairline(ui, pal.border_subtle);
+                    ui.add_space(6.0);
+                    for line in state.event_log.iter().take(8) {
+                        ui.label(
+                            egui::RichText::new(line)
+                                .monospace()
+                                .size(11.5)
+                                .color(pal.text_secondary),
+                        );
+                    }
+                }
+            });
+    });
+
+    actions
+}
+
+/// Renders the interactive `AllowConnection` approval modal whenever a remote viewer requests
+/// access to the embedded inbound server.
+pub fn render_inbound_approval_modal(
+    ctx: &egui::Context,
+    state: &mut InboundServerState,
+    locale: Locale,
+    pal: &AppPalette,
+) {
+    let Some(front) = state.pending_approvals.front() else {
+        return;
+    };
+    let req = front.request.clone();
+    let mut chosen: Option<ApprovalDecision> = None;
+
+    let ((), escape) = show_compact_modal(
+        ctx,
+        "inbound_allow_connection_modal",
+        460.0,
+        egui::Stroke::new(1.5_f32, pal.accent),
+        pal,
+        |ui| {
+            ui.label(
+                egui::RichText::new(t(
+                    locale,
+                    "Gelen Bağlantı İsteği (AllowConnection)",
+                    "Incoming Connection Request",
+                ))
+                .size(16.0)
+                .strong()
+                .color(pal.text_primary),
+            );
+            ui.add_space(6.0);
+            paint_hairline(ui, pal.border_subtle);
+            ui.add_space(10.0);
+
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} {}",
+                    t(locale, "İstemci:", "Peer:"),
+                    req.peer_display
+                ))
+                .strong()
+                .color(pal.text_primary),
+            );
+            if !req.username.is_empty() {
+                ui.label(format!(
+                    "{} {}",
+                    t(locale, "Kullanıcı:", "Username:"),
+                    req.username
+                ));
+            }
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} {}  |  {:?}",
+                    t(locale, "Güvenlik:", "Security:"),
+                    req.security_detail,
+                    req.role
+                ))
+                .size(12.5)
+                .color(pal.text_secondary),
+            );
+
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        primary_button(pal, t(locale, "İzin Ver", "Allow"))
+                            .min_size(egui::vec2(104.0, 32.0)),
+                    )
+                    .clicked()
+                {
+                    chosen = Some(ApprovalDecision::Allow);
+                }
+                if ui
+                    .add(
+                        secondary_button(pal, t(locale, "Sadece İzle", "View Only"))
+                            .min_size(egui::vec2(104.0, 32.0)),
+                    )
+                    .clicked()
+                {
+                    chosen = Some(ApprovalDecision::AllowViewOnly);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            danger_button(pal, t(locale, "Reddet", "Deny"))
+                                .min_size(egui::vec2(88.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        chosen = Some(ApprovalDecision::Deny);
+                    }
+                });
+            });
+        },
+    );
+    if escape && chosen.is_none() {
+        chosen = Some(ApprovalDecision::Deny);
+    }
+
+    if let Some(decision) = chosen {
+        if let Some(pending) = state.pending_approvals.pop_front() {
+            state.push_log(format!(
+                "Connection from {} -> {:?}",
+                pending.request.peer_display, decision
+            ));
+            let _ = pending.respond.send(decision);
+        }
+    }
+}

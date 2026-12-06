@@ -1,0 +1,40 @@
+[package]
+name = "rustvnc-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+libfuzzer-sys = "0.4"
+rfb-config = { path = "../crates/rfb-config" }
+rfb-core = { path = "../crates/rfb-core" }
+rfb-decode = { path = "../crates/rfb-decode" }
+rfb-framebuffer = { path = "../crates/rfb-framebuffer" }
+rfb-ipc = { path = "../crates/rfb-ipc" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt"] }
+
+[[bin]]
+name = "fuzz_rfb_core"
+path = "fuzz_targets/fuzz_rfb_core.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_rfb_decode"
+path = "fuzz_targets/fuzz_rfb_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_rfb_config"
+path = "fuzz_targets/fuzz_rfb_config.rs"
+test = false
+doc = false
+bench = false

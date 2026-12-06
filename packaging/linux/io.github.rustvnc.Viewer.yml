@@ -1,0 +1,30 @@
+id: io.github.rustvnc.Viewer
+runtime: org.freedesktop.Platform
+runtime-version: "24.08"
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: rustvnc
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --talk-name=org.freedesktop.secrets
+modules:
+  - name: rustvnc
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/rustvnc/cargo
+    build-commands:
+      - cargo build --release --offline -p rfb-app
+      - install -Dm755 target/release/rustvnc /app/bin/rustvnc
+      - install -Dm644 packaging/linux/rustvnc.desktop /app/share/applications/io.github.rustvnc.Viewer.desktop
+      - install -Dm644 packaging/linux/rustvnc-mime.xml /app/share/mime/packages/io.github.rustvnc.Viewer.xml
+      - install -Dm644 packaging/linux/io.github.rustvnc.Viewer.metainfo.xml /app/share/metainfo/io.github.rustvnc.Viewer.metainfo.xml
+    sources:
+      - type: dir
+        path: ../..

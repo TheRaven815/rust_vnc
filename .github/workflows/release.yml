@@ -1,0 +1,120 @@
+name: Release & Signed Artifacts
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.1.0)"
+        required: true
+        default: "0.1.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Windows x64 Binary & MSI
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release -p rfb-app
+
+      - name: Optional Authenticode signing (rustvnc.exe)
+        if: ${{ env.WIN_CERT_PFX_B64 != '' }}
+        shell: pwsh
+        env:
+          WIN_CERT_PFX_B64: ${{ secrets.WIN_CERT_PFX_B64 }}
+          WIN_CERT_PASSWORD: ${{ secrets.WIN_CERT_PASSWORD }}
+        run: |
+          [IO.File]::WriteAllBytes("cert.pfx", [Convert]::FromBase64String($env:WIN_CERT_PFX_B64))
+          signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f cert.pfx /p $env:WIN_CERT_PASSWORD target/release/rustvnc.exe
+          Remove-Item -Force cert.pfx
+
+      - name: Package WiX MSI
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart("v")
+          if (-not $ver -or $ver -eq "main") { $ver = "${{ inputs.version }}" }
+          mkdir -Force dist | Out-Null
+          Copy-Item target/release/rustvnc.exe "dist/rustvnc-$ver-x86_64-windows.exe"
+          dotnet tool install --global wix --version 4.*
+          wix build packaging/windows/main.wxs -d "Version=$ver" -d "BinaryPath=target/release/rustvnc.exe" -o "dist/rustvnc-$ver-x64.msi"
+
+      - name: Generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem dist/* | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          } | Set-Content -Encoding utf8 dist/SHA256SUMS-windows.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/*
+
+  build-linux:
+    name: Linux x64 Binary, .deb, .rpm & AppDir
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux GUI/packaging build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev
+
+      - name: Build release binary
+        run: cargo build --release -p rfb-app
+
+      - name: Prepare distribution artifacts
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if [[ -z "${VER}" || "${VER}" == "main" ]]; then VER="${{ inputs.version }}"; fi
+          mkdir -p dist
+          cp target/release/rustvnc "dist/rustvnc-${VER}-x86_64-linux"
+          tar -czf "dist/rustvnc-${VER}-x86_64-linux.tar.gz" -C target/release rustvnc -C ../../packaging/linux rustvnc.desktop rustvnc-mime.xml io.github.rustvnc.Viewer.metainfo.xml
+          (cd dist && sha256sum rustvnc-* > SHA256SUMS-linux.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist/*
+
+  build-macos:
+    name: macOS Universal .app & .dmg
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Universal .app & .dmg
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEYCHAIN_PROFILE: ${{ secrets.APPLE_NOTARY_KEYCHAIN_PROFILE }}
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if [[ -z "${VER}" || "${VER}" == "main" ]]; then VER="${{ inputs.version }}"; fi
+          chmod +x packaging/macos/build-dmg.sh
+          ./packaging/macos/build-dmg.sh "${VER}"
+          (cd dist && shasum -a 256 *.dmg > SHA256SUMS-macos.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist/*

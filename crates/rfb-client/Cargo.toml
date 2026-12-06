@@ -1,0 +1,29 @@
+[package]
+name = "rfb-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+flate2.workspace = true
+rfb-config.workspace = true
+rfb-core.workspace = true
+rfb-crypto.workspace = true
+rfb-decode.workspace = true
+rfb-framebuffer.workspace = true
+rfb-ipc.workspace = true
+rfb-transport.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+rsa.workspace = true

@@ -1,0 +1,59 @@
+# Developer Guide
+
+## Architecture Overview
+
+`rustvnc` is organized as a modular Cargo workspace with strict dependency layering and zero circular dependencies:
+
+| Crate | Responsibility | `unsafe` Policy |
+|---|---|---|
+| `rfb-core` | Pure RFB 3.3–3.8 constants, wire codecs, handshake `RfbState` machine, X11 `KeySym` (incl. Turkish Unicode), branding | `#![forbid(unsafe_code)]` |
+| `rfb-transport` | Async TCP/TLS/Proxy (`HTTP CONNECT`, `SOCKS5`, system proxy), Reverse VNC listener, mDNS discovery | `#![forbid(unsafe_code)]` |
+| `rfb-crypto` | `VncAuth`, `VeNCrypt` (`rustls`), `RA2/RA256` (`AesEaxStream`), Apple `ARD`, `SecVerifier` TOFU | `#![forbid(unsafe_code)]` |
+| `rfb-framebuffer` | `FullFramePixelBuffer`, fast-path `ColorConverter` (`BGRA`/`RGBA`/`RGB565`/`Indexed8`), `Region` damage tracking | `#![forbid(unsafe_code)]` |
+| `rfb-decode` | `Raw`, `CopyRect`, `RRE`, `Hextile`, `Zlib`, `TRLE`, `ZRLE`, `Tight` + JPEG, `QualSelector`, wire framing | `#![forbid(unsafe_code)]` |
+| `rfb-config` | Priority `ConfigRegistry`, TOML + SQLite `AppStore`, `.vnc` parser, OS Keyring + Master Vault, signed `.pkg`, Ed25519 updater, redacted diagnostics ZIP | `#![forbid(unsafe_code)]` |
+| `rfb-hardening` | Isolated OS process mitigation wrappers (`SetProcessMitigationPolicy`, Linux `prctl`/Landlock/seccomp-bpf) | `#![deny(unsafe_code)]` (audited syscall FFI only) |
+| `rfb-ipc` | UI ↔ Core `EventBus`, single-instance loopback wakeup, `rustvnc://` URI parser, `MemoryLogBuffer` | `#![forbid(unsafe_code)]` |
+| `rfb-client` | Headless async VNC session engine + dedicated `"rfb-decoder"` CPU thread pipeline | `#![forbid(unsafe_code)]` |
+| `rfb-app` | Desktop GUI (`winit` + `wgpu` + `egui`), multi-session tabs/detach/`MultiSurface`, CLI entrypoint | `#![forbid(unsafe_code)]` |
+
+## Build & Quality Gates
+
+Default builds are **100% pure Rust** (no CMake, NASM, or OpenSSL required):
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo deny check
+```
+
+Optional live server interop test (skipped by default):
+```bash
+VNC_TEST_HOST=192.0.2.10:5900 VNC_TEST_PASS=secret \
+  cargo test -p rfb-client --test live_interop -- --ignored --nocapture
+```
+
+## Fuzzing (`P7.1`)
+
+1. **In-workspace deterministic adversarial fuzz tests** run automatically on every `cargo test --workspace`:
+   - `crates/rfb-core/tests/fuzz_corpus.rs` (10,000 wire/handshake mutations)
+   - `crates/rfb-decode/tests/fuzz_corpus.rs` (3,000 decoder mutations + 2 MiB decompression-bomb rejection test)
+   - `crates/rfb-config/tests/fuzz_corpus.rs` (5,000 `.vnc`/TOML/`.pkg`/PNG mutations)
+2. **Continuous `libFuzzer` (`cargo-fuzz`)** targets live in `fuzz/` (excluded from default workspace build):
+   ```bash
+   cargo +nightly fuzz run fuzz_rfb_core -- -max_total_time=60
+   cargo +nightly fuzz run fuzz_rfb_decode -- -max_total_time=60 -rss_limit_mb=2048
+   cargo +nightly fuzz run fuzz_rfb_config -- -max_total_time=60
+   ```
+   Automated weekly via `.github/workflows/fuzz.yml`.
+
+## Benchmarking & Profiling (`P7.3`)
+
+Run Criterion micro-benchmarks:
+```bash
+cargo bench -p rfb-framebuffer --bench fb_bench
+cargo bench -p rfb-decode --bench decode_bench
+```
+
+See [PERFORMANCE_BENCHMARKS.md](./PERFORMANCE_BENCHMARKS.md) for measured baseline numbers and `tracy` / `tokio-console` profiling notes.

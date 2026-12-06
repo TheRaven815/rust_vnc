@@ -1,0 +1,183 @@
+[workspace]
+members = [
+    "crates/rfb-core",
+    "crates/rfb-transport",
+    "crates/rfb-crypto",
+    "crates/rfb-framebuffer",
+    "crates/rfb-decode",
+    "crates/rfb-config",
+    "crates/rfb-hardening",
+    "crates/rfb-ipc",
+    "crates/rfb-client",
+    "crates/rfb-server",
+    "crates/rfb-app",
+]
+exclude = ["fuzz"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+authors = ["rustvnc contributors"]
+repository = "https://github.com/TheRaven815/rust_vnc"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+todo = "warn"
+dbg_macro = "warn"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[workspace.dependencies]
+# Internal workspace crates
+rfb-core = { path = "crates/rfb-core" }
+rfb-transport = { path = "crates/rfb-transport" }
+rfb-crypto = { path = "crates/rfb-crypto" }
+rfb-framebuffer = { path = "crates/rfb-framebuffer" }
+rfb-decode = { path = "crates/rfb-decode" }
+rfb-config = { path = "crates/rfb-config" }
+rfb-hardening = { path = "crates/rfb-hardening" }
+rfb-ipc = { path = "crates/rfb-ipc" }
+rfb-client = { path = "crates/rfb-client" }
+rfb-server = { path = "crates/rfb-server" }
+
+# Core async, bytes, error handling, logging (100% Pure Rust defaults)
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = "0.6"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "local-offset", "macros"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+zeroize = { version = "1", features = ["derive"] }
+
+# Planned P1-P4 Pure Rust dependencies (declared centrally for version alignment)
+aes = "0.8"
+aes-gcm = "0.10"
+arboard = { version = "3", default-features = false }
+argon2 = "0.5"
+base64 = "0.22"
+cpal = "0.15"
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+des = "0.8"
+directories = "6"
+eax = "0.5"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+egui = "0.31"
+egui-wgpu = "0.31"
+egui-winit = { version = "0.31", default-features = false, features = ["links"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+hex = "0.4"
+jpeg-encoder = "0.6"
+keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
+md-5 = "0.10"
+mdns-sd = "0.13"
+num-bigint-dig = "0.8"
+proptest = "1"
+rand = "0.8"
+rcgen = "0.13"
+rsa = { version = "0.9", features = ["sha2"] }
+rusqlite = { version = "0.33", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sha1 = "0.10"
+sha2 = "0.10"
+subtle = "2"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tray-icon = "0.19"
+wgpu = "24"
+winit = "0.30"
+zune-jpeg = "0.4"
+
+# Optimize pure-Rust cryptographic primitives and hot-path RFB pixel/compression codecs
+# even in debug builds so RSA-2048/Argon2id and 1080p Tight/ZRLE/JPEG decoding run at full speed.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+
+[profile.dev.package.rsa]
+opt-level = 3
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.aead]
+opt-level = 3
+
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.aes-gcm]
+opt-level = 3
+
+[profile.dev.package.cipher]
+opt-level = 3
+
+[profile.dev.package.cmac]
+opt-level = 3
+
+[profile.dev.package.ctr]
+opt-level = 3
+
+[profile.dev.package.dbl]
+opt-level = 3
+
+[profile.dev.package.eax]
+opt-level = 3
+
+[profile.dev.package.ghash]
+opt-level = 3
+
+[profile.dev.package.polyval]
+opt-level = 3
+
+[profile.dev.package.universal-hash]
+opt-level = 3
+
+[profile.dev.package.ring]
+opt-level = 3
+
+[profile.dev.package.rustls]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.zlib-rs]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+[profile.dev.package.rfb-crypto]
+opt-level = 3
+
+[profile.dev.package.rfb-decode]
+opt-level = 3
+
+[profile.dev.package.rfb-framebuffer]
+opt-level = 3
+
+[profile.dev.package.rfb-transport]
+opt-level = 3
+
+[profile.dev.package.rfb-client]
+opt-level = 3
+
+[profile.dev.package.rfb-server]
+opt-level = 3
