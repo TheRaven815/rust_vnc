@@ -1,5 +1,6 @@
 //! System-aware Light/Dark theme controller, neutral architectural palette (charcoal dark /
-//! studio light), crisp lightly-squared (`4px`) geometry, and custom vector icon kit.
+//! studio light), crisp lightly-squared (`4px`) geometry, hover-aware button widgets,
+//! and custom vector icon kit.
 
 use winit::window::Theme as WinitTheme;
 
@@ -16,6 +17,9 @@ pub enum ThemePreference {
 }
 
 impl ThemePreference {
+    /// Ordered list of all theme options for the Settings selector.
+    pub const ALL: &'static [Self] = &[Self::System, Self::Light, Self::Dark];
+
     /// Resolves whether the effective UI should render in dark mode.
     #[must_use]
     pub const fn is_dark(self, system_theme: Option<WinitTheme>) -> bool {
@@ -26,6 +30,17 @@ impl ThemePreference {
         }
     }
 
+    /// Converts this preference to the corresponding `winit` OS window theme override
+    /// (`None` follows the OS theme automatically).
+    #[must_use]
+    pub const fn winit_theme(self) -> Option<WinitTheme> {
+        match self {
+            Self::System => None,
+            Self::Dark => Some(WinitTheme::Dark),
+            Self::Light => Some(WinitTheme::Light),
+        }
+    }
+
     /// Cycles `System -> Dark -> Light -> System`.
     #[must_use]
     pub const fn next(self) -> Self {
@@ -33,6 +48,26 @@ impl ThemePreference {
             Self::System => Self::Dark,
             Self::Dark => Self::Light,
             Self::Light => Self::System,
+        }
+    }
+
+    /// Canonical storage key value persisted in SQLite `app_settings`.
+    #[must_use]
+    pub const fn as_storage_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    /// Parses a persisted storage key value back into [`ThemePreference`].
+    #[must_use]
+    pub fn from_storage_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "dark" => Self::Dark,
+            "light" => Self::Light,
+            _ => Self::System,
         }
     }
 }
@@ -61,6 +96,8 @@ pub struct AppPalette {
     pub border_subtle: egui::Color32,
     /// Standard card and control hairline border.
     pub card_stroke: egui::Color32,
+    /// Crisp border color when hovering interactive controls.
+    pub border_hover: egui::Color32,
     /// Primary high-contrast body & heading text.
     pub text_primary: egui::Color32,
     /// Secondary descriptive text (WCAG AA compliant).
@@ -71,8 +108,10 @@ pub struct AppPalette {
     pub accent: egui::Color32,
     /// Solid primary CTA button fill (contrast-safe for white text).
     pub accent_solid: egui::Color32,
-    /// Primary CTA button border/hover tint.
+    /// Primary CTA button hover fill.
     pub accent_solid_hover: egui::Color32,
+    /// Primary CTA button pressed fill.
+    pub accent_solid_active: egui::Color32,
     /// Subtle tinted surface for active tags and selected controls.
     pub accent_soft: egui::Color32,
     /// High-contrast text placed inside `accent_soft` surfaces.
@@ -107,16 +146,18 @@ impl AppPalette {
                 card_bg: egui::Color32::from_rgb(27, 29, 34),
                 input_bg: egui::Color32::from_rgb(15, 16, 19),
                 control_bg: egui::Color32::from_rgb(33, 36, 42),
-                control_hover_bg: egui::Color32::from_rgb(42, 46, 54),
-                control_active_bg: egui::Color32::from_rgb(51, 56, 65),
+                control_hover_bg: egui::Color32::from_rgb(47, 52, 62),
+                control_active_bg: egui::Color32::from_rgb(58, 64, 76),
                 border_subtle: egui::Color32::from_rgb(36, 39, 46),
-                card_stroke: egui::Color32::from_rgb(48, 52, 61),
+                card_stroke: egui::Color32::from_rgb(50, 55, 65),
+                border_hover: egui::Color32::from_rgb(82, 90, 108),
                 text_primary: egui::Color32::from_rgb(236, 238, 242),
                 text_secondary: egui::Color32::from_rgb(158, 164, 176),
                 text_muted: egui::Color32::from_rgb(112, 118, 130),
                 accent: egui::Color32::from_rgb(76, 139, 245),
                 accent_solid: egui::Color32::from_rgb(43, 108, 216),
-                accent_solid_hover: egui::Color32::from_rgb(59, 125, 232),
+                accent_solid_hover: egui::Color32::from_rgb(63, 128, 236),
+                accent_solid_active: egui::Color32::from_rgb(34, 92, 190),
                 accent_soft: egui::Color32::from_rgb(36, 44, 58),
                 accent_soft_text: egui::Color32::from_rgb(196, 218, 250),
                 on_accent: egui::Color32::from_rgb(255, 255, 255),
@@ -136,16 +177,18 @@ impl AppPalette {
                 card_bg: egui::Color32::from_rgb(255, 255, 255),
                 input_bg: egui::Color32::from_rgb(255, 255, 255),
                 control_bg: egui::Color32::from_rgb(255, 255, 255),
-                control_hover_bg: egui::Color32::from_rgb(236, 238, 242),
-                control_active_bg: egui::Color32::from_rgb(225, 228, 234),
+                control_hover_bg: egui::Color32::from_rgb(230, 234, 242),
+                control_active_bg: egui::Color32::from_rgb(215, 221, 233),
                 border_subtle: egui::Color32::from_rgb(221, 223, 229),
-                card_stroke: egui::Color32::from_rgb(206, 209, 217),
+                card_stroke: egui::Color32::from_rgb(204, 208, 217),
+                border_hover: egui::Color32::from_rgb(160, 168, 186),
                 text_primary: egui::Color32::from_rgb(22, 24, 29),
                 text_secondary: egui::Color32::from_rgb(84, 89, 102),
                 text_muted: egui::Color32::from_rgb(120, 126, 140),
                 accent: egui::Color32::from_rgb(36, 95, 214),
                 accent_solid: egui::Color32::from_rgb(36, 95, 214),
-                accent_solid_hover: egui::Color32::from_rgb(28, 80, 190),
+                accent_solid_hover: egui::Color32::from_rgb(25, 79, 192),
+                accent_solid_active: egui::Color32::from_rgb(19, 64, 164),
                 accent_soft: egui::Color32::from_rgb(228, 236, 248),
                 accent_soft_text: egui::Color32::from_rgb(26, 68, 158),
                 on_accent: egui::Color32::from_rgb(255, 255, 255),
@@ -161,49 +204,49 @@ impl AppPalette {
     }
 }
 
-/// Applies the resolved Dark or Light theme visuals, readable desktop typography scale,
-/// and crisp lightly-squared (`4px`) control geometry to an `egui::Context`.
+/// Applies the resolved Dark or Light theme visuals, crisp desktop typography scale,
+/// and compact lightly-squared (`4px`) control geometry to an `egui::Context`.
 pub fn apply_theme(ctx: &egui::Context, dark: bool) -> AppPalette {
     let palette = AppPalette::for_mode(dark);
     let mut style = (*ctx.style()).clone();
 
-    // 1. Balanced desktop typography scale
+    // 1. Crisp, balanced desktop typography scale
     style.text_styles = [
         (
             egui::TextStyle::Small,
-            egui::FontId::new(12.0, egui::FontFamily::Proportional),
+            egui::FontId::new(11.5, egui::FontFamily::Proportional),
         ),
         (
             egui::TextStyle::Body,
-            egui::FontId::new(13.5, egui::FontFamily::Proportional),
+            egui::FontId::new(13.0, egui::FontFamily::Proportional),
         ),
         (
             egui::TextStyle::Button,
-            egui::FontId::new(13.5, egui::FontFamily::Proportional),
+            egui::FontId::new(12.5, egui::FontFamily::Proportional),
         ),
         (
             egui::TextStyle::Monospace,
-            egui::FontId::new(12.5, egui::FontFamily::Monospace),
+            egui::FontId::new(12.0, egui::FontFamily::Monospace),
         ),
         (
             egui::TextStyle::Heading,
-            egui::FontId::new(19.0, egui::FontFamily::Proportional),
+            egui::FontId::new(18.0, egui::FontFamily::Proportional),
         ),
     ]
     .into();
 
-    // 2. Disciplined desktop spacing & hit targets
-    style.spacing.interact_size = egui::vec2(42.0, 28.0);
-    style.spacing.button_padding = egui::vec2(10.0, 5.0);
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    // 2. Refined compact desktop spacing & hit targets
+    style.spacing.interact_size = egui::vec2(36.0, 26.0);
+    style.spacing.button_padding = egui::vec2(9.0, 4.0);
+    style.spacing.item_spacing = egui::vec2(7.0, 5.0);
     style.spacing.menu_margin = egui::Margin::same(6);
-    style.spacing.window_margin = egui::Margin::same(16);
+    style.spacing.window_margin = egui::Margin::same(14);
     style.spacing.combo_height = 240.0;
     style.spacing.indent = 16.0;
-    style.spacing.icon_width = 15.0;
+    style.spacing.icon_width = 14.0;
     style.spacing.icon_spacing = 6.0;
 
-    // 3. Complete Visuals — pure neutral surfaces, crisp 4px corners, high contrast
+    // 3. Complete Visuals — pure neutral surfaces, crisp 4px corners, clear hover states
     let mut visuals = if dark {
         egui::Visuals::dark()
     } else {
@@ -259,7 +302,7 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) -> AppPalette {
 
     visuals.widgets.hovered.bg_fill = palette.control_hover_bg;
     visuals.widgets.hovered.weak_bg_fill = palette.control_hover_bg;
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, palette.card_stroke);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, palette.border_hover);
     visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.2_f32, palette.text_primary);
     visuals.widgets.hovered.corner_radius = radius;
     visuals.widgets.hovered.expansion = 0.0;
@@ -282,122 +325,343 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) -> AppPalette {
     palette
 }
 
+/// Custom hover-aware desktop button widget (`egui::Button::fill` disables hover effects,
+/// so `StyledButton` paints explicit inactive / hover / active states + pointing-hand cursor).
+#[derive(Debug, Clone)]
+pub struct StyledButton {
+    text: String,
+    font_size: f32,
+    strong: bool,
+    icon: Option<ToolbarIcon>,
+    min_size: egui::Vec2,
+    padding: egui::Vec2,
+    radius: f32,
+    fill_inactive: egui::Color32,
+    fill_hovered: egui::Color32,
+    fill_active: egui::Color32,
+    stroke_inactive: egui::Stroke,
+    stroke_hovered: egui::Stroke,
+    stroke_active: egui::Stroke,
+    text_inactive: egui::Color32,
+    text_hovered: egui::Color32,
+    text_active: egui::Color32,
+}
+
+impl StyledButton {
+    /// Overrides the minimum button size `(width, height)`.
+    #[must_use]
+    pub const fn min_size(mut self, min_size: egui::Vec2) -> Self {
+        self.min_size = min_size;
+        self
+    }
+
+    /// Adds a crisp leading vector icon to this button.
+    #[must_use]
+    pub const fn with_icon(mut self, icon: ToolbarIcon) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+}
+
+impl egui::Widget for StyledButton {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        let enabled = ui.is_enabled();
+        let mut rich = egui::RichText::new(&self.text).size(self.font_size);
+        if self.strong {
+            rich = rich.strong();
+        }
+        let galley = egui::WidgetText::from(rich).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Button,
+        );
+
+        let icon_extra = if self.icon.is_some() { 18.0 } else { 0.0 };
+        let content_w = galley.size().x + icon_extra;
+        let desired_w = (content_w + self.padding.x * 2.0).max(self.min_size.x);
+        let desired_h = (galley.size().y + self.padding.y * 2.0).max(self.min_size.y);
+
+        let (rect, mut response) =
+            ui.allocate_exact_size(egui::vec2(desired_w, desired_h), egui::Sense::click());
+        if enabled {
+            response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+
+        if ui.is_rect_visible(rect) {
+            let (bg, stroke, fg) = if !enabled {
+                (
+                    self.fill_inactive.gamma_multiply(0.55),
+                    egui::Stroke::new(
+                        self.stroke_inactive.width,
+                        self.stroke_inactive.color.gamma_multiply(0.5),
+                    ),
+                    self.text_inactive.gamma_multiply(0.5),
+                )
+            } else if response.is_pointer_button_down_on() {
+                (self.fill_active, self.stroke_active, self.text_active)
+            } else if response.hovered() || response.has_focus() {
+                (self.fill_hovered, self.stroke_hovered, self.text_hovered)
+            } else {
+                (self.fill_inactive, self.stroke_inactive, self.text_inactive)
+            };
+
+            let painter = ui.painter();
+            painter.rect(rect, self.radius, bg, stroke, egui::StrokeKind::Inside);
+
+            let start_x = rect.center().x - content_w * 0.5;
+            let text_x = if let Some(ic) = self.icon {
+                let ic_center = egui::pos2(start_x + 7.0, rect.center().y);
+                paint_toolbar_icon(painter, ic_center, ic, fg);
+                start_x + 18.0
+            } else {
+                start_x
+            };
+
+            let text_pos = egui::pos2(text_x, rect.center().y - galley.size().y * 0.5);
+            painter.galley(text_pos, galley, fg);
+        }
+
+        response
+    }
+}
+
 /// Primary accent CTA button — use sparingly (1 main CTA per screen/dialog).
-pub fn primary_button<'a>(palette: &AppPalette, text: impl Into<String>) -> egui::Button<'a> {
-    egui::Button::new(
-        egui::RichText::new(text.into())
-            .size(13.5)
-            .strong()
-            .color(palette.on_accent),
-    )
-    .fill(palette.accent_solid)
-    .stroke(egui::Stroke::new(1.0_f32, palette.accent_solid_hover))
-    .corner_radius(egui::CornerRadius::same(4))
-    .min_size(egui::vec2(0.0, 32.0))
+#[must_use]
+pub fn primary_button(palette: &AppPalette, text: impl Into<String>) -> StyledButton {
+    StyledButton {
+        text: text.into(),
+        font_size: 12.5,
+        strong: true,
+        icon: None,
+        min_size: egui::vec2(0.0, 28.0),
+        padding: egui::vec2(11.0, 4.0),
+        radius: 4.0,
+        fill_inactive: palette.accent_solid,
+        fill_hovered: palette.accent_solid_hover,
+        fill_active: palette.accent_solid_active,
+        stroke_inactive: egui::Stroke::new(1.0_f32, palette.accent_solid),
+        stroke_hovered: egui::Stroke::new(1.0_f32, palette.accent),
+        stroke_active: egui::Stroke::new(1.0_f32, palette.accent_solid_active),
+        text_inactive: palette.on_accent,
+        text_hovered: palette.on_accent,
+        text_active: palette.on_accent,
+    }
 }
 
-/// Crisp secondary button with subtle hairline border (`4px` corner radius).
-pub fn secondary_button<'a>(palette: &AppPalette, text: impl Into<String>) -> egui::Button<'a> {
-    egui::Button::new(
-        egui::RichText::new(text.into())
-            .size(13.0)
-            .color(palette.text_primary),
-    )
-    .fill(palette.control_bg)
-    .stroke(egui::Stroke::new(1.0_f32, palette.card_stroke))
-    .corner_radius(egui::CornerRadius::same(4))
-    .min_size(egui::vec2(0.0, 30.0))
+/// Crisp secondary button with subtle hairline border (`4px` corner radius) and clear hover state.
+#[must_use]
+pub fn secondary_button(palette: &AppPalette, text: impl Into<String>) -> StyledButton {
+    StyledButton {
+        text: text.into(),
+        font_size: 12.5,
+        strong: false,
+        icon: None,
+        min_size: egui::vec2(0.0, 26.0),
+        padding: egui::vec2(10.0, 4.0),
+        radius: 4.0,
+        fill_inactive: palette.control_bg,
+        fill_hovered: palette.control_hover_bg,
+        fill_active: palette.control_active_bg,
+        stroke_inactive: egui::Stroke::new(1.0_f32, palette.card_stroke),
+        stroke_hovered: egui::Stroke::new(1.0_f32, palette.border_hover),
+        stroke_active: egui::Stroke::new(1.0_f32, palette.accent),
+        text_inactive: palette.text_primary,
+        text_hovered: palette.text_primary,
+        text_active: palette.text_primary,
+    }
 }
 
-/// Quiet borderless utility button (theme switcher, locale, secondary card actions).
-pub fn ghost_button<'a>(palette: &AppPalette, text: impl Into<String>) -> egui::Button<'a> {
-    egui::Button::new(
-        egui::RichText::new(text.into())
-            .size(13.0)
-            .color(palette.text_secondary),
-    )
-    .fill(egui::Color32::TRANSPARENT)
-    .stroke(egui::Stroke::NONE)
-    .corner_radius(egui::CornerRadius::same(4))
-    .min_size(egui::vec2(0.0, 30.0))
+/// Quiet borderless utility button (secondary card actions, inline links) with soft hover pill.
+#[must_use]
+pub fn ghost_button(palette: &AppPalette, text: impl Into<String>) -> StyledButton {
+    StyledButton {
+        text: text.into(),
+        font_size: 12.5,
+        strong: false,
+        icon: None,
+        min_size: egui::vec2(0.0, 26.0),
+        padding: egui::vec2(9.0, 4.0),
+        radius: 4.0,
+        fill_inactive: egui::Color32::TRANSPARENT,
+        fill_hovered: palette.control_hover_bg,
+        fill_active: palette.control_active_bg,
+        stroke_inactive: egui::Stroke::NONE,
+        stroke_hovered: egui::Stroke::new(1.0_f32, palette.border_subtle),
+        stroke_active: egui::Stroke::new(1.0_f32, palette.card_stroke),
+        text_inactive: palette.text_secondary,
+        text_hovered: palette.text_primary,
+        text_active: palette.text_primary,
+    }
 }
 
-/// Destructive / danger button (Delete, Reject, Disconnect, Shutdown).
-pub fn danger_button<'a>(palette: &AppPalette, text: impl Into<String>) -> egui::Button<'a> {
-    egui::Button::new(
-        egui::RichText::new(text.into())
-            .size(13.0)
-            .strong()
-            .color(palette.danger),
-    )
-    .fill(palette.danger_soft)
-    .stroke(egui::Stroke::new(1.0_f32, palette.danger))
-    .corner_radius(egui::CornerRadius::same(4))
-    .min_size(egui::vec2(0.0, 30.0))
+/// Destructive / danger button (Delete, Reject, Disconnect, Shutdown) with solid-red hover.
+#[must_use]
+pub fn danger_button(palette: &AppPalette, text: impl Into<String>) -> StyledButton {
+    StyledButton {
+        text: text.into(),
+        font_size: 12.5,
+        strong: true,
+        icon: None,
+        min_size: egui::vec2(0.0, 26.0),
+        padding: egui::vec2(10.0, 4.0),
+        radius: 4.0,
+        fill_inactive: palette.danger_soft,
+        fill_hovered: palette.danger,
+        fill_active: palette.danger.gamma_multiply(0.85),
+        stroke_inactive: egui::Stroke::new(1.0_f32, palette.danger),
+        stroke_hovered: egui::Stroke::new(1.0_f32, palette.danger),
+        stroke_active: egui::Stroke::new(1.0_f32, palette.danger),
+        text_inactive: palette.danger,
+        text_hovered: palette.on_accent,
+        text_active: palette.on_accent,
+    }
 }
 
 /// Neutral architectural segmented toggle (tabs, view switchers, quick options toggle).
-pub fn pill_toggle<'a>(
-    palette: &AppPalette,
-    selected: bool,
-    text: impl Into<String>,
-) -> egui::Button<'a> {
-    let (fill, stroke, text_col) = if selected {
-        (
-            palette.control_hover_bg,
-            egui::Stroke::new(1.0_f32, palette.card_stroke),
-            palette.text_primary,
-        )
-    } else {
-        (
-            egui::Color32::TRANSPARENT,
-            egui::Stroke::NONE,
-            palette.text_secondary,
-        )
-    };
-    let mut rt = egui::RichText::new(text.into()).size(13.0).color(text_col);
+#[must_use]
+pub fn pill_toggle(palette: &AppPalette, selected: bool, text: impl Into<String>) -> StyledButton {
     if selected {
-        rt = rt.strong();
+        StyledButton {
+            text: text.into(),
+            font_size: 12.5,
+            strong: true,
+            icon: None,
+            min_size: egui::vec2(0.0, 26.0),
+            padding: egui::vec2(9.0, 4.0),
+            radius: 4.0,
+            fill_inactive: palette.control_hover_bg,
+            fill_hovered: palette.control_active_bg,
+            fill_active: palette.control_active_bg,
+            stroke_inactive: egui::Stroke::new(1.0_f32, palette.card_stroke),
+            stroke_hovered: egui::Stroke::new(1.0_f32, palette.border_hover),
+            stroke_active: egui::Stroke::new(1.0_f32, palette.accent),
+            text_inactive: palette.text_primary,
+            text_hovered: palette.text_primary,
+            text_active: palette.text_primary,
+        }
+    } else {
+        StyledButton {
+            text: text.into(),
+            font_size: 12.5,
+            strong: false,
+            icon: None,
+            min_size: egui::vec2(0.0, 26.0),
+            padding: egui::vec2(9.0, 4.0),
+            radius: 4.0,
+            fill_inactive: egui::Color32::TRANSPARENT,
+            fill_hovered: palette.control_hover_bg,
+            fill_active: palette.control_active_bg,
+            stroke_inactive: egui::Stroke::NONE,
+            stroke_hovered: egui::Stroke::new(1.0_f32, palette.border_subtle),
+            stroke_active: egui::Stroke::new(1.0_f32, palette.card_stroke),
+            text_inactive: palette.text_secondary,
+            text_hovered: palette.text_primary,
+            text_active: palette.text_primary,
+        }
     }
-    egui::Button::new(rt)
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(egui::CornerRadius::same(4))
-        .min_size(egui::vec2(0.0, 28.0))
 }
 
 /// Compact toggle for the annotation mini-bar (`4px` corner radius).
-pub fn toolbar_toggle<'a>(
+#[must_use]
+pub fn toolbar_toggle(
     palette: &AppPalette,
     selected: bool,
     text: impl Into<String>,
-) -> egui::Button<'a> {
-    let (fill, stroke, text_col) = if selected {
-        (
-            palette.accent_soft,
-            egui::Stroke::new(1.0_f32, palette.accent),
-            palette.accent_soft_text,
-        )
-    } else {
-        (
-            palette.control_bg,
-            egui::Stroke::new(1.0_f32, palette.border_subtle),
-            palette.text_primary,
-        )
-    };
-    let mut rt = egui::RichText::new(text.into()).size(12.5).color(text_col);
+) -> StyledButton {
     if selected {
-        rt = rt.strong();
+        StyledButton {
+            text: text.into(),
+            font_size: 12.0,
+            strong: true,
+            icon: None,
+            min_size: egui::vec2(0.0, 25.0),
+            padding: egui::vec2(8.0, 3.0),
+            radius: 4.0,
+            fill_inactive: palette.accent_soft,
+            fill_hovered: palette.accent_soft,
+            fill_active: palette.accent_soft,
+            stroke_inactive: egui::Stroke::new(1.0_f32, palette.accent),
+            stroke_hovered: egui::Stroke::new(1.0_f32, palette.accent),
+            stroke_active: egui::Stroke::new(1.0_f32, palette.accent),
+            text_inactive: palette.accent_soft_text,
+            text_hovered: palette.accent_soft_text,
+            text_active: palette.accent_soft_text,
+        }
+    } else {
+        StyledButton {
+            text: text.into(),
+            font_size: 12.0,
+            strong: false,
+            icon: None,
+            min_size: egui::vec2(0.0, 25.0),
+            padding: egui::vec2(8.0, 3.0),
+            radius: 4.0,
+            fill_inactive: palette.control_bg,
+            fill_hovered: palette.control_hover_bg,
+            fill_active: palette.control_active_bg,
+            stroke_inactive: egui::Stroke::new(1.0_f32, palette.border_subtle),
+            stroke_hovered: egui::Stroke::new(1.0_f32, palette.border_hover),
+            stroke_active: egui::Stroke::new(1.0_f32, palette.accent),
+            text_inactive: palette.text_primary,
+            text_hovered: palette.text_primary,
+            text_active: palette.text_primary,
+        }
     }
-    egui::Button::new(rt)
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(egui::CornerRadius::same(4))
-        .min_size(egui::vec2(0.0, 28.0))
+}
+
+/// Compact square icon button (`28×28`, `4px` radius) for header utility controls
+/// (Theme toggle, Settings, About).
+pub fn header_icon_button(
+    ui: &mut egui::Ui,
+    palette: &AppPalette,
+    icon: ToolbarIcon,
+    active: bool,
+    badge_dot: Option<egui::Color32>,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let pressed = resp.is_pointer_button_down_on();
+        let (bg, stroke, fg) = if pressed {
+            (
+                palette.control_active_bg,
+                egui::Stroke::new(1.0_f32, palette.accent),
+                palette.text_primary,
+            )
+        } else if active {
+            (
+                palette.control_hover_bg,
+                egui::Stroke::new(1.0_f32, palette.accent),
+                palette.text_primary,
+            )
+        } else if hovered {
+            (
+                palette.control_hover_bg,
+                egui::Stroke::new(1.0_f32, palette.border_hover),
+                palette.text_primary,
+            )
+        } else {
+            (
+                egui::Color32::TRANSPARENT,
+                egui::Stroke::NONE,
+                palette.text_secondary,
+            )
+        };
+        let painter = ui.painter();
+        painter.rect(rect, 4.0, bg, stroke, egui::StrokeKind::Inside);
+        paint_toolbar_icon(painter, rect.center(), icon, fg);
+        if let Some(dot) = badge_dot {
+            painter.circle_filled(egui::pos2(rect.right() - 4.5, rect.top() + 4.5), 3.0, dot);
+        }
+    }
+    resp.on_hover_text(tooltip)
 }
 
 /// Renders a clean, understated full-width sidebar navigation row (`4px` radius, neutral active
-/// surface, tabular right-aligned count — no neon border or round bubble badges).
+/// surface, crisp hover highlight, tabular right-aligned count).
 pub fn sidebar_nav_item(
     ui: &mut egui::Ui,
     palette: &AppPalette,
@@ -406,11 +670,13 @@ pub fn sidebar_nav_item(
     count: usize,
 ) -> egui::Response {
     let avail_w = ui.available_width().max(120.0);
-    let desired = egui::vec2(avail_w, 32.0);
+    let desired = egui::vec2(avail_w, 29.0);
     let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
 
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
+        let pressed = response.is_pointer_button_down_on();
         let (bg, border, text_col, count_col) = if selected {
             (
                 palette.control_hover_bg,
@@ -418,9 +684,16 @@ pub fn sidebar_nav_item(
                 palette.text_primary,
                 palette.text_primary,
             )
+        } else if pressed {
+            (
+                palette.control_active_bg,
+                egui::Stroke::new(1.0_f32, palette.border_subtle),
+                palette.text_primary,
+                palette.text_primary,
+            )
         } else if hovered {
             (
-                palette.control_bg,
+                palette.control_hover_bg,
                 egui::Stroke::NONE,
                 palette.text_primary,
                 palette.text_secondary,
@@ -442,7 +715,7 @@ pub fn sidebar_nav_item(
             text_pos,
             egui::Align2::LEFT_CENTER,
             label,
-            egui::FontId::proportional(13.0),
+            egui::FontId::proportional(12.5),
             text_col,
         );
 
@@ -450,9 +723,66 @@ pub fn sidebar_nav_item(
             egui::pos2(rect.right() - 10.0, rect.center().y),
             egui::Align2::RIGHT_CENTER,
             count.to_string(),
-            egui::FontId::monospace(12.0),
+            egui::FontId::monospace(11.5),
             count_col,
         );
+    }
+
+    response
+}
+
+/// Renders a clickable collapsible section disclosure row inside the left sidebar
+/// (e.g. collapsed-by-default "Tools" accordion with vector chevron and optional active dot).
+pub fn sidebar_disclosure_row(
+    ui: &mut egui::Ui,
+    palette: &AppPalette,
+    expanded: bool,
+    label: &str,
+    active_dot: Option<egui::Color32>,
+) -> egui::Response {
+    let avail_w = ui.available_width().max(120.0);
+    let desired = egui::vec2(avail_w, 28.0);
+    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let (bg, fg) = if hovered {
+            (palette.control_hover_bg, palette.text_primary)
+        } else if expanded {
+            (egui::Color32::TRANSPARENT, palette.text_primary)
+        } else {
+            (egui::Color32::TRANSPARENT, palette.text_secondary)
+        };
+
+        let painter = ui.painter();
+        if hovered {
+            painter.rect_filled(rect, 4.0, bg);
+        }
+
+        let icon = if expanded {
+            ToolbarIcon::ChevronDown
+        } else {
+            ToolbarIcon::ChevronRight
+        };
+        paint_toolbar_icon(
+            painter,
+            egui::pos2(rect.left() + 12.0, rect.center().y),
+            icon,
+            fg,
+        );
+
+        painter.text(
+            egui::pos2(rect.left() + 24.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(12.0),
+            fg,
+        );
+
+        if let Some(dot) = active_dot {
+            painter.circle_filled(egui::pos2(rect.right() - 12.0, rect.center().y), 3.5, dot);
+        }
     }
 
     response
@@ -462,7 +792,7 @@ pub fn sidebar_nav_item(
 pub fn section_header(ui: &mut egui::Ui, palette: &AppPalette, title: &str) {
     ui.label(
         egui::RichText::new(title)
-            .size(11.0)
+            .size(10.5)
             .strong()
             .color(palette.text_muted),
     );
@@ -475,7 +805,7 @@ pub fn badge_pill(ui: &mut egui::Ui, bg: egui::Color32, fg: egui::Color32, text:
         .corner_radius(egui::CornerRadius::same(3))
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
-            ui.add(egui::Label::new(egui::RichText::new(text).size(11.5).color(fg)).extend());
+            ui.add(egui::Label::new(egui::RichText::new(text).size(11.0).color(fg)).extend());
         });
 }
 
@@ -536,6 +866,16 @@ pub enum ToolbarIcon {
     ChevronUp,
     /// Downward chevron (expand bar / dropdown).
     ChevronDown,
+    /// Rightward chevron (collapsed disclosure header).
+    ChevronRight,
+    /// Sun icon (Light theme).
+    Sun,
+    /// Crescent moon icon (Dark theme).
+    Moon,
+    /// Half-filled contrast circle (System / Auto theme).
+    ThemeAuto,
+    /// Gear / cog icon (Application Settings).
+    Settings,
     /// Four corner expand arrows (fullscreen).
     Fullscreen,
     /// Keyboard outline (keyboard shortcut grab).
@@ -568,7 +908,7 @@ pub enum ToolbarIcon {
     AudioOff,
     /// IEC power symbol (XVP remote power).
     Power,
-    /// Circle `i` (session telemetry & info).
+    /// Circle `i` (session telemetry & About).
     Info,
     /// Pop-out window arrow (detach into OS window).
     Detach,
@@ -599,12 +939,68 @@ pub fn paint_toolbar_icon(
             painter.line_segment([p(0.0, 0.5), p(0.0, 6.0)], s);
         }
         ToolbarIcon::ChevronUp => {
-            painter.line_segment([p(-4.5, 2.0), p(0.0, -2.5)], s);
-            painter.line_segment([p(0.0, -2.5), p(4.5, 2.0)], s);
+            painter.line_segment([p(-4.0, 1.8), p(0.0, -2.2)], s);
+            painter.line_segment([p(0.0, -2.2), p(4.0, 1.8)], s);
         }
         ToolbarIcon::ChevronDown => {
-            painter.line_segment([p(-4.5, -2.0), p(0.0, 2.5)], s);
-            painter.line_segment([p(0.0, 2.5), p(4.5, -2.0)], s);
+            painter.line_segment([p(-4.0, -1.8), p(0.0, 2.2)], s);
+            painter.line_segment([p(0.0, 2.2), p(4.0, -1.8)], s);
+        }
+        ToolbarIcon::ChevronRight => {
+            painter.line_segment([p(-1.8, -4.0), p(2.2, 0.0)], s);
+            painter.line_segment([p(2.2, 0.0), p(-1.8, 4.0)], s);
+        }
+        ToolbarIcon::Sun => {
+            painter.circle_stroke(center, 3.2, s);
+            for i in 0_u8..8 {
+                let angle = f32::from(i) * std::f32::consts::FRAC_PI_4;
+                let (sin, cos) = angle.sin_cos();
+                painter.line_segment([p(cos * 5.0, sin * 5.0), p(cos * 6.8, sin * 6.8)], thin);
+            }
+        }
+        ToolbarIcon::Moon => {
+            // Crisp crescent moon polygon
+            let outer_r = 5.8_f32;
+            let mut pts = Vec::with_capacity(18);
+            // Outer arc from -55 deg to +155 deg
+            for step in 0_u8..=10 {
+                let t = f32::from(step) / 10.0;
+                let a = -0.95 + t * 3.65;
+                let (sin, cos) = a.sin_cos();
+                pts.push(p(cos * outer_r, sin * outer_r));
+            }
+            // Inner cutout arc returning back
+            let offset_x = 2.4_f32;
+            let offset_y = -1.6_f32;
+            let cut_r = 4.6_f32;
+            for step in (0_u8..=8).rev() {
+                let t = f32::from(step) / 8.0;
+                let a = -0.35 + t * 2.55;
+                let (sin, cos) = a.sin_cos();
+                pts.push(p(offset_x + cos * cut_r, offset_y + sin * cut_r));
+            }
+            painter.add(egui::Shape::closed_line(pts, s));
+        }
+        ToolbarIcon::ThemeAuto => {
+            painter.circle_stroke(center, 5.6, s);
+            // Fill left semicircle to represent Auto Light/Dark
+            let mut semi = Vec::with_capacity(14);
+            for step in 0_u8..=12 {
+                let t = f32::from(step) / 12.0;
+                let a = std::f32::consts::FRAC_PI_2 + t * std::f32::consts::PI;
+                let (sin, cos) = a.sin_cos();
+                semi.push(p(cos * 5.0, sin * 5.0));
+            }
+            painter.add(egui::Shape::convex_polygon(semi, color, egui::Stroke::NONE));
+        }
+        ToolbarIcon::Settings => {
+            painter.circle_stroke(center, 2.3, s);
+            painter.circle_stroke(center, 4.7, thin);
+            for i in 0_u8..8 {
+                let angle = f32::from(i) * std::f32::consts::FRAC_PI_4;
+                let (sin, cos) = angle.sin_cos();
+                painter.line_segment([p(cos * 4.8, sin * 4.8), p(cos * 6.8, sin * 6.8)], s);
+            }
         }
         ToolbarIcon::Fullscreen => {
             painter.line_segment([p(-6.0, -2.5), p(-6.0, -6.0)], s);
@@ -772,7 +1168,7 @@ pub fn paint_status_dot(ui: &mut egui::Ui, color: egui::Color32, tooltip: &str) 
     }
 }
 
-/// Compact vector icon toggle button for the session toolbar (`30×28`, `4px` radius).
+/// Compact vector icon toggle button for the session toolbar (`28×26`, `4px` radius).
 pub fn icon_toolbar_button(
     ui: &mut egui::Ui,
     palette: &AppPalette,
@@ -835,23 +1231,31 @@ fn icon_toolbar_button_inner(
     badge_dot: Option<egui::Color32>,
     tooltip: &str,
 ) -> egui::Response {
-    let w = if has_caret { 36.0 } else { 29.0 };
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 27.0), egui::Sense::click());
+    let w = if has_caret { 34.0 } else { 27.0 };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 25.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered();
+        let pressed = resp.is_pointer_button_down_on();
         let (bg, stroke, fg) = if danger {
             (
-                if hovered {
+                if hovered || pressed {
                     palette.danger
                 } else {
                     palette.danger_soft
                 },
                 egui::Stroke::new(1.0_f32, palette.danger),
-                if hovered {
+                if hovered || pressed {
                     palette.on_accent
                 } else {
                     palette.danger
                 },
+            )
+        } else if pressed {
+            (
+                palette.control_active_bg,
+                egui::Stroke::new(1.0_f32, palette.accent),
+                palette.text_primary,
             )
         } else if active {
             (
@@ -862,7 +1266,7 @@ fn icon_toolbar_button_inner(
         } else if hovered {
             (
                 palette.control_hover_bg,
-                egui::Stroke::new(1.0_f32, palette.border_subtle),
+                egui::Stroke::new(1.0_f32, palette.border_hover),
                 palette.text_primary,
             )
         } else {
@@ -916,7 +1320,8 @@ pub fn tiny_icon_button(
     danger_hover: bool,
     tooltip: &str,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(21.0, 21.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered();
         let (bg, fg) = if hovered && danger_hover {

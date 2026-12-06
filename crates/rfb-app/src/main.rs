@@ -17,6 +17,7 @@ mod printing;
 mod recorder;
 mod session_state;
 mod session_ui;
+mod settings_ui;
 mod theme;
 mod tray;
 mod updater;

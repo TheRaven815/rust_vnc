@@ -2,7 +2,8 @@
 //!
 //! Displays the `RustVNC` icon in the host OS notification area with live Inbound Server /
 //! active viewer status tooltip and quick actions (Show Window, Toggle Inbound Server, Quit).
-//! Gracefully degrades to `None` in headless or CI environments without a desktop tray.
+//! Caches the last tooltip string so `Shell_NotifyIconW` is only invoked on real state changes,
+//! preventing event-loop stalls during window dragging.
 
 /// High-level action triggered from the OS system tray icon or its context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +25,7 @@ mod native {
     };
 
     use super::TrayAction;
+    use crate::i18n::{Locale, TextKey, t, tr};
 
     /// Live OS system tray icon handle.
     pub struct AppTray {
@@ -31,6 +33,7 @@ mod native {
         show_id: MenuId,
         toggle_server_id: MenuId,
         quit_id: MenuId,
+        last_tooltip: String,
     }
 
     impl std::fmt::Debug for AppTray {
@@ -44,13 +47,14 @@ mod native {
         ///
         /// Returns `None` without panicking if the host desktop has no tray service.
         #[must_use]
-        pub fn try_new(rgba: Vec<u8>, width: u32, height: u32) -> Option<Self> {
+        pub fn try_new(rgba: Vec<u8>, width: u32, height: u32, locale: Locale) -> Option<Self> {
             let icon = Icon::from_rgba(rgba, width, height).ok()?;
             let menu = Menu::new();
-            let show_item = MenuItem::new("Show RustVNC", true, None);
-            let toggle_server_item = MenuItem::new("Start / Stop Inbound VNC Server", true, None);
+            let show_item = MenuItem::new(tr(locale, TextKey::TrayShowWindow), true, None);
+            let toggle_server_item =
+                MenuItem::new(tr(locale, TextKey::TrayToggleServer), true, None);
             let sep = PredefinedMenuItem::separator();
-            let quit_item = MenuItem::new("Quit RustVNC", true, None);
+            let quit_item = MenuItem::new(tr(locale, TextKey::TrayQuit), true, None);
 
             let show_id = show_item.id().clone();
             let toggle_server_id = toggle_server_item.id().clone();
@@ -61,9 +65,10 @@ mod native {
             let _ = menu.append(&sep);
             let _ = menu.append(&quit_item);
 
+            let initial_tip = tr(locale, TextKey::TrayReady).to_owned();
             let tray = TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
-                .with_tooltip("RustVNC — Ready")
+                .with_tooltip(&initial_tip)
                 .with_icon(icon)
                 .build()
                 .ok()?;
@@ -73,26 +78,37 @@ mod native {
                 show_id,
                 toggle_server_id,
                 quit_id,
+                last_tooltip: initial_tip,
             })
         }
 
-        /// Updates the OS tray tooltip text with current Inbound Server and viewer counts.
+        /// Updates the OS tray tooltip text only when the rendered status string actually changed.
         pub fn update_status(
-            &self,
+            &mut self,
             server_running: bool,
             active_viewers: usize,
             active_tabs: usize,
+            locale: Locale,
         ) {
             let tip = if server_running {
                 format!(
-                    "RustVNC — Server Running ({active_viewers} viewer(s)) | {active_tabs} session(s)"
+                    "RustVNC — {} ({active_viewers} {}) | {active_tabs} {}",
+                    tr(locale, TextKey::TrayServerRunning),
+                    t(locale, "izleyici", "viewer(s)"),
+                    t(locale, "oturum", "session(s)"),
                 )
             } else if active_tabs > 0 {
-                format!("RustVNC — {active_tabs} active VNC session(s)")
+                format!(
+                    "RustVNC — {active_tabs} {}",
+                    tr(locale, TextKey::TrayActiveSessions)
+                )
             } else {
-                "RustVNC — Ready".to_owned()
+                tr(locale, TextKey::TrayReady).to_owned()
             };
-            let _ = self.tray.set_tooltip(Some(tip));
+            if tip != self.last_tooltip {
+                let _ = self.tray.set_tooltip(Some(&tip));
+                self.last_tooltip = tip;
+            }
         }
 
         /// Non-blocking poll for user interactions on the tray icon or context menu.
@@ -131,6 +147,7 @@ mod native {
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod native {
     use super::TrayAction;
+    use crate::i18n::Locale;
 
     /// Headless/Linux no-op tray handle when native GTK/AppIndicator deps are not enabled.
     #[derive(Debug)]
@@ -139,17 +156,18 @@ mod native {
     impl AppTray {
         /// Returns `None` on platforms without native pure-Rust tray bindings.
         #[must_use]
-        pub fn try_new(_rgba: Vec<u8>, _width: u32, _height: u32) -> Option<Self> {
+        pub fn try_new(_rgba: Vec<u8>, _width: u32, _height: u32, _locale: Locale) -> Option<Self> {
             None
         }
 
         /// No-op status update.
         #[allow(clippy::unused_self)]
         pub fn update_status(
-            &self,
+            &mut self,
             _server_running: bool,
             _active_viewers: usize,
             _active_tabs: usize,
+            _locale: Locale,
         ) {
         }
 

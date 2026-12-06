@@ -176,6 +176,12 @@ mod tests {
         assert!(!store.is_unencrypted_allowed("192.0.2.10:5900")?);
         store.allow_unencrypted("192.0.2.10:5900")?;
         assert!(store.is_unencrypted_allowed("192.0.2.10:5900")?);
+
+        assert_eq!(store.get_setting("locale")?, None);
+        store.set_setting("locale", "en_US")?;
+        assert_eq!(store.get_setting("locale")?, Some("en_US".to_owned()));
+        store.set_setting("locale", "tr_TR")?;
+        assert_eq!(store.get_setting("locale")?, Some("tr_TR".to_owned()));
         Ok(())
     }
 

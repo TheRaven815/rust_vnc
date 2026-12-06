@@ -797,7 +797,7 @@ async fn execute_security_handshake(
                 .verify_unencrypted(host_id, SecurityTypeId::None)?;
             let mut sec = SecTypeNone;
             sec.handshake(&mut stream).await?;
-            Ok((stream, "None (Şifresiz)".to_owned(), false, None))
+            Ok((stream, "None (Unencrypted)".to_owned(), false, None))
         }
         SecurityTypeId::VncAuth => {
             config
@@ -810,7 +810,7 @@ async fn execute_security_handshake(
             };
             let mut sec = SecTypeVncAuth::new(password);
             sec.handshake(&mut stream).await?;
-            Ok((stream, "VncAuth (Şifresiz)".to_owned(), false, None))
+            Ok((stream, "VncAuth (Unencrypted)".to_owned(), false, None))
         }
         SecurityTypeId::Dh => {
             config
@@ -853,8 +853,8 @@ async fn execute_security_handshake(
             let detail = match variant {
                 Ra2Variant::Ra256 => "RA256 (AES-256-EAX)".to_owned(),
                 Ra2Variant::Ra2 => "RA2 (AES-128-EAX)".to_owned(),
-                Ra2Variant::Ra2ne256 => "RA2ne256 (Şifresiz Oturum)".to_owned(),
-                Ra2Variant::Ra2ne => "RA2ne (Şifresiz Oturum)".to_owned(),
+                Ra2Variant::Ra2ne256 => "RA2ne256 (Unencrypted)".to_owned(),
+                Ra2Variant::Ra2ne => "RA2ne (Unencrypted)".to_owned(),
             };
             Ok((upgraded, detail, enc, Some(outcome.fingerprint)))
         }

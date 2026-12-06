@@ -416,7 +416,7 @@ pub fn render_inbound_panel(
                     if ui
                         .add(
                             danger_button(pal, t(locale, "Sunucuyu Durdur", "Stop Server"))
-                                .min_size(egui::vec2(138.0, 34.0)),
+                                .min_size(egui::vec2(124.0, 28.0)),
                         )
                         .clicked()
                     {
@@ -433,7 +433,7 @@ pub fn render_inbound_panel(
                     if ui
                         .add(
                             primary_button(pal, t(locale, "Sunucuyu Başlat", "Start Server"))
-                                .min_size(egui::vec2(138.0, 34.0)),
+                                .min_size(egui::vec2(124.0, 28.0)),
                         )
                         .clicked()
                     {
@@ -475,7 +475,11 @@ pub fn render_inbound_panel(
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        paint_status_dot(ui, pal.success, "Listening");
+                        paint_status_dot(
+                            ui,
+                            pal.success,
+                            t(locale, "Dinleniyor", "Listening"),
+                        );
                         ui.label(
                             egui::RichText::new(format!(
                                 "{} {addr}",
@@ -604,10 +608,10 @@ pub fn render_inbound_panel(
                             ui.label(t(locale, "Varsayılan Rol (RBAC):", "Default Role (RBAC):"));
                             ui.horizontal(|ui| {
                                 for (role, lbl) in [
-                                    (Role::Admin, "Admin"),
-                                    (Role::Standard, "Standard"),
-                                    (Role::ViewOnly, "ViewOnly"),
-                                    (Role::InputOnly, "InputOnly"),
+                                    (Role::Admin, t(locale, "Yönetici", "Admin")),
+                                    (Role::Standard, t(locale, "Standart", "Standard")),
+                                    (Role::ViewOnly, t(locale, "Sadece İzle", "ViewOnly")),
+                                    (Role::InputOnly, t(locale, "Sadece Girdi", "InputOnly")),
                                 ] {
                                     if ui
                                         .add(pill_toggle(pal, state.default_role == role, lbl))
@@ -727,7 +731,11 @@ pub fn render_inbound_panel(
                 } else {
                     for v in &state.connected_viewers {
                         ui.horizontal(|ui| {
-                            paint_status_dot(ui, pal.success, "Connected");
+                            paint_status_dot(
+                                ui,
+                                pal.success,
+                                t(locale, "Bağlı", "Connected"),
+                            );
                             let user_suffix = v
                                 .username
                                 .as_deref()
@@ -833,7 +841,7 @@ pub fn render_inbound_approval_modal(
                 if ui
                     .add(
                         primary_button(pal, t(locale, "İzin Ver", "Allow"))
-                            .min_size(egui::vec2(104.0, 32.0)),
+                            .min_size(egui::vec2(92.0, 28.0)),
                     )
                     .clicked()
                 {
@@ -842,7 +850,7 @@ pub fn render_inbound_approval_modal(
                 if ui
                     .add(
                         secondary_button(pal, t(locale, "Sadece İzle", "View Only"))
-                            .min_size(egui::vec2(104.0, 32.0)),
+                            .min_size(egui::vec2(92.0, 28.0)),
                     )
                     .clicked()
                 {
@@ -852,7 +860,7 @@ pub fn render_inbound_approval_modal(
                     if ui
                         .add(
                             danger_button(pal, t(locale, "Reddet", "Deny"))
-                                .min_size(egui::vec2(88.0, 32.0)),
+                                .min_size(egui::vec2(80.0, 28.0)),
                         )
                         .clicked()
                     {

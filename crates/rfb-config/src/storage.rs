@@ -257,6 +257,10 @@ impl AppStore {
                 height INTEGER NOT NULL,
                 maximized INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             ",
         )?;
         // Idempotent P4 schema upgrades for existing databases.
@@ -681,6 +685,35 @@ impl AppStore {
             out.push(item?);
         }
         Ok(out)
+    }
+
+    /// Reads a persisted application preference value by `key` (e.g., `"locale"`, `"theme"`).
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, ConfigError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let value = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(value)
+    }
+
+    /// Persists an application preference `value` under `key`.
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), ConfigError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+        Ok(())
     }
 }
 

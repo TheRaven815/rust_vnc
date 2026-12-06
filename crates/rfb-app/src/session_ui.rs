@@ -10,7 +10,7 @@ use rfb_decode::QualityMode;
 use crate::annotation::AnnotationTool;
 use crate::dialogs::{paint_hairline, render_signature_card, show_compact_modal};
 use crate::file_manager::{TransferDirection, TransferStatus, join_remote, parent_remote};
-use crate::i18n::{Locale, t};
+use crate::i18n::{Locale, quality_label, t};
 use crate::printing::PrintJobStatus;
 use crate::recorder::{RecordingCodec, ScreenRecorder, open_folder_in_os};
 use crate::session_state::{
@@ -634,7 +634,7 @@ fn render_toolbar_row(
         );
 
         // Quality selector icon menu
-        let qual_tip = session.quality_mode.label();
+        let qual_tip = quality_label(locale, session.quality_mode);
         icon_menu_button(
             ui,
             format!("tb_qual_{}", session.id),
@@ -651,7 +651,7 @@ fn render_toolbar_row(
                     QualityMode::Low,
                 ] {
                     if ui
-                        .selectable_label(session.quality_mode == m, m.label())
+                        .selectable_label(session.quality_mode == m, quality_label(locale, m))
                         .clicked()
                     {
                         session.quality_mode = m;
@@ -739,7 +739,13 @@ fn render_toolbar_row(
                         ui.memory_mut(egui::Memory::close_popup);
                     }
                     for (i, scr) in session.screens.iter().enumerate() {
-                        let lbl = format!("Monitor {} ({}x{})", i + 1, scr.width, scr.height);
+                        let lbl = format!(
+                            "{} {} ({}x{})",
+                            t(locale, "Monitör", "Monitor"),
+                            i + 1,
+                            scr.width,
+                            scr.height
+                        );
                         if ui
                             .selectable_label(
                                 session.monitor_selection == MonitorSelection::Single(i),
@@ -839,7 +845,7 @@ fn render_toolbar_row(
             |ui| {
                 for mode in [CursorMode::Remote, CursorMode::Dot, CursorMode::Local] {
                     if ui
-                        .selectable_label(session.cursor_mode == mode, mode.label())
+                        .selectable_label(session.cursor_mode == mode, mode.label(locale))
                         .clicked()
                     {
                         session.cursor_mode = mode;
@@ -1060,11 +1066,13 @@ fn render_recorder_button(
             if let Some(ref rec) = session.recorder {
                 let st = rec.stats();
                 ui.label(format!(
-                    "{}: {} frames ({} KB, {}s)",
+                    "{}: {} {} ({} KB, {}{})",
                     t(locale, "Kaydediliyor", "Recording"),
                     st.frames_written,
+                    t(locale, "kare", "frames"),
                     st.bytes_written / 1024,
-                    st.elapsed.as_secs()
+                    st.elapsed.as_secs(),
+                    t(locale, "sn", "s"),
                 ));
                 if ui
                     .add(danger_button(
@@ -1091,19 +1099,19 @@ fn render_recorder_button(
                         500..=10_000,
                     )
                     .suffix(" kbps")
-                    .text("Bitrate"),
+                    .text(t(locale, "Bit Hızı", "Bitrate")),
                 );
                 ui.horizontal(|ui| {
-                    ui.label(t(locale, "Codec:", "Codec:"));
+                    ui.label(t(locale, "Kodek:", "Codec:"));
                     ui.selectable_value(
                         &mut session.recorder_config.codec,
                         RecordingCodec::Mjpeg,
-                        "MJPEG (Compact)",
+                        t(locale, "MJPEG (Kompakt)", "MJPEG (Compact)"),
                     );
                     ui.selectable_value(
                         &mut session.recorder_config.codec,
                         RecordingCodec::RawBgr24,
-                        "Raw AVI",
+                        t(locale, "Ham AVI", "Raw AVI"),
                     );
                 });
                 ui.add_space(4.0);
@@ -1641,10 +1649,11 @@ fn render_session_info_window(
                             .color(palette.text_secondary),
                     );
                     ui.label(format!(
-                        "{} × {} ({} monitör)",
+                        "{} × {} ({} {})",
                         session.info.width,
                         session.info.height,
-                        session.screens.len().max(1)
+                        session.screens.len().max(1),
+                        t(locale, "monitör", "monitor(s)"),
                     ));
                     ui.end_row();
 

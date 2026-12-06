@@ -60,7 +60,7 @@ use crate::dialogs::{
     render_connecting_modal, render_security_prompt_modal, render_update_dialog,
 };
 use crate::file_manager::FileManagerState;
-use crate::i18n::{Locale, t};
+use crate::i18n::{Locale, TextKey, t, tr};
 use crate::inbound_ui::{InboundServerState, render_inbound_approval_modal};
 use crate::input::{KeyboardState, extended_mouse_button_bit, mouse_button_bit, scroll_delta_bits};
 use crate::printing::RemotePrintManager;
@@ -70,6 +70,10 @@ use crate::session_state::{
     ViewportLayout, apply_bump_scroll, current_hms_string, layout_viewport_to_framebuffer,
 };
 use crate::session_ui::{SessionUiActions, render_session_view};
+use crate::settings_ui::{
+    AboutActions, SettingsActions, SettingsDialogState, SettingsView, render_about_modal,
+    render_settings_modal,
+};
 use crate::theme::{
     AppPalette, ThemePreference, ToolbarIcon, apply_theme, paint_status_dot, pill_toggle,
     tiny_icon_button,
@@ -113,19 +117,51 @@ pub enum EncodingPreset {
 }
 
 impl EncodingPreset {
-    /// Human-readable label shown in the dropdown.
+    /// Localized human-readable label shown in dropdowns.
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub const fn label(self, locale: Locale) -> &'static str {
         match self {
-            Self::Auto => "Auto (Tight / ZRLE / CopyRect / Hextile / Zlib / Raw)",
-            Self::Tight => "Tight + JPEG (Pure Rust)",
-            Self::Zrle => "ZRLE (64x64 Tiled Zlib)",
-            Self::Zlib => "Zlib (Persistent Stream)",
-            Self::Trle => "TRLE (Tiled RLE)",
-            Self::Hextile => "Hextile",
-            Self::Rre => "RRE",
-            Self::CopyRect => "CopyRect + Raw",
-            Self::Raw => "Raw (Uncompressed)",
+            Self::Auto => tr(locale, TextKey::PresetAuto),
+            Self::Tight => tr(locale, TextKey::PresetTight),
+            Self::Zrle => tr(locale, TextKey::PresetZrle),
+            Self::Zlib => tr(locale, TextKey::PresetZlib),
+            Self::Trle => tr(locale, TextKey::PresetTrle),
+            Self::Hextile => tr(locale, TextKey::PresetHextile),
+            Self::Rre => tr(locale, TextKey::PresetRre),
+            Self::CopyRect => tr(locale, TextKey::PresetCopyRect),
+            Self::Raw => tr(locale, TextKey::PresetRaw),
+        }
+    }
+
+    /// Canonical storage key persisted in SQLite `app_settings`.
+    #[must_use]
+    pub const fn as_storage_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Tight => "tight",
+            Self::Zrle => "zrle",
+            Self::Zlib => "zlib",
+            Self::Trle => "trle",
+            Self::Hextile => "hextile",
+            Self::Rre => "rre",
+            Self::CopyRect => "copyrect",
+            Self::Raw => "raw",
+        }
+    }
+
+    /// Parses a persisted storage key back into [`EncodingPreset`].
+    #[must_use]
+    pub fn from_storage_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tight" => Self::Tight,
+            "zrle" => Self::Zrle,
+            "zlib" => Self::Zlib,
+            "trle" => Self::Trle,
+            "hextile" => Self::Hextile,
+            "rre" => Self::Rre,
+            "copyrect" => Self::CopyRect,
+            "raw" => Self::Raw,
+            _ => Self::Auto,
         }
     }
 
@@ -194,13 +230,13 @@ pub enum CursorMode {
 }
 
 impl CursorMode {
-    /// Short label shown in the cursor menu.
+    /// Short localized label shown in the cursor menu.
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub const fn label(self, locale: Locale) -> &'static str {
         match self {
-            Self::Remote => "Remote Cursor",
-            Self::Dot => "Dot + Remote",
-            Self::Local => "Local OS Arrow",
+            Self::Remote => tr(locale, TextKey::CursorRemote),
+            Self::Dot => tr(locale, TextKey::CursorDot),
+            Self::Local => tr(locale, TextKey::CursorLocal),
         }
     }
 }
@@ -305,6 +341,7 @@ struct WindowSurface {
     egui_renderer: egui_wgpu::Renderer,
     fb_textures: HashMap<u64, FbTexture>,
     thumbnails: HashMap<String, egui::TextureHandle>,
+    app_icon_tex: Option<egui::TextureHandle>,
     role: WindowRole,
     modifiers: Modifiers,
     last_cursor: Option<egui::Pos2>,
@@ -393,6 +430,11 @@ impl WindowSurface {
         );
         let egui_renderer = egui_wgpu::Renderer::new(device_ref, surface_format, None, 1, false);
 
+        let app_icon_tex = decode_rgba_png(APP_ICON_PNG).ok().map(|(w, h, rgba)| {
+            let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            egui_ctx.load_texture("app_logo_icon", img, egui::TextureOptions::LINEAR)
+        });
+
         Ok(Self {
             window,
             surface,
@@ -402,6 +444,7 @@ impl WindowSurface {
             egui_renderer,
             fb_textures: HashMap::new(),
             thumbnails: HashMap::new(),
+            app_icon_tex,
             role,
             modifiers: Modifiers::default(),
             last_cursor: None,
@@ -657,6 +700,7 @@ impl VerificationCallback for GuiVerificationCallback {
 }
 
 /// Opens the desktop application window (Address Book + Hybrid Multi-Session GPU Viewer).
+#[allow(clippy::too_many_lines)]
 pub fn run_app_window(
     rt_handle: &RuntimeHandle,
     options: LaunchOptions,
@@ -687,6 +731,62 @@ pub fn run_app_window(
         ab.direct_target.clone_from(&options.target);
     }
 
+    // Load persisted user preferences (language, theme, update check, default connection options)
+    let saved_locale = store
+        .get_setting("locale")
+        .ok()
+        .flatten()
+        .and_then(|s| Locale::from_code(&s))
+        .unwrap_or_else(Locale::detect);
+    let saved_theme = store
+        .get_setting("theme")
+        .ok()
+        .flatten()
+        .map_or(ThemePreference::System, |s| {
+            ThemePreference::from_storage_str(&s)
+        });
+    let saved_startup_update = store
+        .get_setting("startup_update_check")
+        .ok()
+        .flatten()
+        .map_or_else(startup_update_check_enabled, |s| {
+            s == "1" || s.eq_ignore_ascii_case("true")
+        });
+
+    let mut quick_form = options;
+    if !auto_connect && !auto_listen {
+        if let Ok(Some(enc)) = store.get_setting("default_encryption")
+            && let Some(parsed) = EncryptionLevel::parse(&enc)
+        {
+            quick_form.encryption = parsed;
+        }
+        if let Ok(Some(preset)) = store.get_setting("default_encoding") {
+            quick_form.encoding = EncodingPreset::from_storage_str(&preset);
+        }
+        if let Ok(Some(q)) = store.get_setting("default_quality") {
+            quick_form.quality_mode = match q.to_ascii_lowercase().as_str() {
+                "high" => QualityMode::High,
+                "medium" => QualityMode::Medium,
+                "low" => QualityMode::Low,
+                _ => QualityMode::Auto,
+            };
+        }
+        if let Ok(Some(sc)) = store.get_setting("default_scaling") {
+            quick_form.scaling = ScalingMode::from_bookmark_str(&sc);
+        }
+        if let Ok(Some(proxy_str)) = store.get_setting("default_proxy")
+            && !proxy_str.trim().is_empty()
+        {
+            quick_form.proxy_setting = proxy_str;
+        }
+        if let Ok(Some(sh)) = store.get_setting("default_shared") {
+            quick_form.shared = sh == "1" || sh.eq_ignore_ascii_case("true");
+        }
+        if let Ok(Some(vo)) = store.get_setting("default_view_only") {
+            quick_form.view_only = vo == "1" || vo.eq_ignore_ascii_case("true");
+        }
+    }
+
     let mut app = ViewerApp {
         rt_handle: rt_handle.clone(),
         proxy,
@@ -696,8 +796,8 @@ pub fn run_app_window(
         keyring: OsKeyringStore::default(),
         local_clipboard: LocalClipboard::new(),
         last_clipboard_poll: Instant::now(),
-        locale: Locale::detect(),
-        theme_pref: ThemePreference::System,
+        locale: saved_locale,
+        theme_pref: saved_theme,
         system_theme: None,
         bookmarks,
         recents,
@@ -706,12 +806,16 @@ pub fn run_app_window(
         update_checking: false,
         available_update: None,
         update_dialog: None,
+        startup_update_check: saved_startup_update,
         startup_update_check_done: false,
         pending_exit_for_update: false,
+        settings_dialog: SettingsDialogState::default(),
+        about_open: false,
+        placement_dirty_at: None,
         address_book: ab,
         inbound_server: InboundServerState::default(),
         tray: None,
-        quick_form: options,
+        quick_form,
         show_password: false,
         last_error: None,
         info_note: None,
@@ -794,8 +898,12 @@ struct ViewerApp {
     update_checking: bool,
     available_update: Option<AvailableUpdate>,
     update_dialog: Option<UpdateDialogState>,
+    startup_update_check: bool,
     startup_update_check_done: bool,
     pending_exit_for_update: bool,
+    settings_dialog: SettingsDialogState,
+    about_open: bool,
+    placement_dirty_at: Option<Instant>,
     address_book: AddressBookState,
     inbound_server: InboundServerState,
     tray: Option<AppTray>,
@@ -827,7 +935,7 @@ struct ViewerApp {
 impl ViewerApp {
     fn export_diagnostics_bundle(&mut self) {
         let Ok(paths) = AppPaths::resolve_default() else {
-            self.last_error = Some("Could not resolve application data directory".to_owned());
+            self.last_error = Some(tr(self.locale, TextKey::ErrResolveDataDir).to_owned());
             return;
         };
         let _ = paths.ensure_dirs();
@@ -904,9 +1012,62 @@ impl ViewerApp {
 
     fn apply_theme_to_all_windows(&mut self) {
         let dark = self.is_dark();
+        let win_theme = self.theme_pref.winit_theme();
         for surf in self.windows.values_mut() {
+            surf.window.set_theme(win_theme);
             let _ = apply_theme(&surf.egui_ctx, dark);
             surf.window.request_redraw();
+        }
+    }
+
+    fn persist_connection_defaults(&self) {
+        let q = &self.quick_form;
+        let _ = self
+            .store
+            .set_setting("default_encryption", &format!("{:?}", q.encryption));
+        let _ = self
+            .store
+            .set_setting("default_encoding", q.encoding.as_storage_str());
+        let quality_str = match q.quality_mode {
+            QualityMode::High => "High",
+            QualityMode::Medium => "Medium",
+            QualityMode::Low => "Low",
+            QualityMode::Auto | QualityMode::Custom => "Auto",
+        };
+        let _ = self.store.set_setting("default_quality", quality_str);
+        let _ = self
+            .store
+            .set_setting("default_scaling", &q.scaling.to_bookmark_str());
+        let _ = self
+            .store
+            .set_setting("default_proxy", q.proxy_setting.trim());
+        let _ = self
+            .store
+            .set_setting("default_shared", if q.shared { "true" } else { "false" });
+        let _ = self.store.set_setting(
+            "default_view_only",
+            if q.view_only { "true" } else { "false" },
+        );
+    }
+
+    fn export_uri_registration(&mut self) {
+        if let Ok(exe) = std::env::current_exe() {
+            let reg = generate_windows_registration_reg(&exe.display().to_string());
+            if let Ok(paths) = AppPaths::resolve_default() {
+                let _ = paths.ensure_dirs();
+                let reg_path = paths.config_dir.join("register_rustvnc.reg");
+                if std::fs::write(&reg_path, reg).is_ok() {
+                    self.info_note = Some(format!(
+                        "{}: {}",
+                        t(
+                            self.locale,
+                            "Kayıt dosyası oluşturuldu",
+                            "Registration file written"
+                        ),
+                        reg_path.display()
+                    ));
+                }
+            }
         }
     }
 
@@ -942,6 +1103,7 @@ impl ViewerApp {
     }
 
     fn shutdown_all(&mut self) {
+        self.placement_dirty_at = None;
         self.save_main_window_placement();
         self.inbound_server.stop(&self.rt_handle);
         self.tray = None;
@@ -951,12 +1113,44 @@ impl ViewerApp {
         if let Some(cancel) = self.listening_cancel.take() {
             cancel.cancel();
         }
+        let mut tasks = Vec::new();
         for mut s in self.sessions.drain(..) {
             if let Some(rec) = s.recorder.take() {
                 let _ = rec.stop();
             }
+            for tk in s.keyboard.release_all() {
+                let _ = s.input_tx.try_send(SessionInput::ExtendedKeyEvent {
+                    down: tk.down,
+                    keysym: tk.keysym,
+                    keycode: tk.keycode,
+                });
+            }
+            if (s.button_mask != 0 || s.extended_button_mask != 0)
+                && let Some((fx, fy)) = s.remote_cursor_pos
+            {
+                let _ = s.input_tx.try_send(SessionInput::ExtendedPointerEvent {
+                    button_mask: 0,
+                    extended_buttons: 0,
+                    x: fx,
+                    y: fy,
+                });
+            }
             let _ = s.input_tx.try_send(SessionInput::Disconnect);
             s.cancel.cancel();
+            if let Some(task) = s.task.take() {
+                tasks.push(task);
+            }
+        }
+        // Briefly await clean TCP FIN / TLS close_notify flush on active sessions (bounded at 250ms)
+        if !tasks.is_empty() {
+            self.rt_handle.block_on(async {
+                let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                    for task in tasks {
+                        let _ = task.await;
+                    }
+                })
+                .await;
+            });
         }
     }
 
@@ -1109,7 +1303,10 @@ impl ViewerApp {
         let proxy_cfg = match ProxyConfig::parse_setting(&opts.proxy_setting) {
             Ok(p) => p,
             Err(err) => {
-                self.last_error = Some(format!("Proxy error: {err}"));
+                self.last_error = Some(format!(
+                    "{}: {err}",
+                    tr(self.locale, TextKey::ErrProxyPrefix)
+                ));
                 return;
             }
         };
@@ -1157,6 +1354,7 @@ impl ViewerApp {
 
         let proxy = self.proxy.clone();
         let bus = Arc::clone(&self.bus);
+        let cancel_msg = tr(self.locale, TextKey::ErrCancelledByUser).to_owned();
         self.rt_handle.spawn(async move {
             let _ = proxy.send_event(UserEvent::ConnectStageChanged {
                 session_id,
@@ -1174,7 +1372,7 @@ impl ViewerApp {
                         session_id,
                         opts,
                         reason: CloseReason::Cancelled,
-                        detail: "Connection cancelled by user".to_owned(),
+                        detail: cancel_msg,
                         replace_session_id,
                     });
                     return;
@@ -1215,7 +1413,7 @@ impl ViewerApp {
         }
         let bind_addr = self.quick_form.listen_bind.trim().to_owned();
         if bind_addr.is_empty() {
-            self.last_error = Some("Reverse VNC bind address cannot be empty".to_owned());
+            self.last_error = Some(tr(self.locale, TextKey::ErrReverseBindEmpty).to_owned());
             return;
         }
 
@@ -1241,6 +1439,8 @@ impl ViewerApp {
         let proxy = self.proxy.clone();
         let session_id = self.next_session_id;
         self.next_session_id += 1;
+        let bind_err_prefix = tr(self.locale, TextKey::ErrReverseBindFailed);
+        let accept_err_prefix = tr(self.locale, TextKey::ErrReverseAcceptFailed);
 
         self.rt_handle.spawn(async move {
             let listener = match ReverseListener::bind(ReverseListenerConfig {
@@ -1252,7 +1452,7 @@ impl ViewerApp {
                 Ok(l) => l,
                 Err(err) => {
                     let _ = proxy.send_event(UserEvent::ReverseStopped(Some(format!(
-                        "Reverse VNC bind failed ({bind_addr}): {err}"
+                        "{bind_err_prefix} ({bind_addr}): {err}"
                     ))));
                     return;
                 }
@@ -1269,7 +1469,7 @@ impl ViewerApp {
                         let _ = proxy.send_event(UserEvent::ReverseStopped(None));
                     } else {
                         let _ = proxy.send_event(UserEvent::ReverseStopped(Some(format!(
-                            "Reverse VNC accept failed: {err}"
+                            "{accept_err_prefix}: {err}"
                         ))));
                     }
                     return;
@@ -1571,6 +1771,23 @@ impl ViewerApp {
             if let Some(rec) = s.recorder.take() {
                 let _ = rec.stop();
             }
+            for tk in s.keyboard.release_all() {
+                let _ = s.input_tx.try_send(SessionInput::ExtendedKeyEvent {
+                    down: tk.down,
+                    keysym: tk.keysym,
+                    keycode: tk.keycode,
+                });
+            }
+            if (s.button_mask != 0 || s.extended_button_mask != 0)
+                && let Some((fx, fy)) = s.remote_cursor_pos
+            {
+                let _ = s.input_tx.try_send(SessionInput::ExtendedPointerEvent {
+                    button_mask: 0,
+                    extended_buttons: 0,
+                    x: fx,
+                    y: fy,
+                });
+            }
             let _ = s.input_tx.try_send(SessionInput::Disconnect);
             s.cancel.cancel();
 
@@ -1607,8 +1824,18 @@ impl ViewerApp {
         self.request_redraw_all();
     }
 
+    #[allow(clippy::too_many_lines)]
     fn poll_periodic_tasks(&mut self) {
         let now = Instant::now();
+
+        // 0. Debounced window placement persistence (prevents synchronous SQLite disk writes
+        //    on every WM_MOVE / WM_SIZE tick during title-bar dragging or resizing)
+        if let Some(dirty_at) = self.placement_dirty_at
+            && now.saturating_duration_since(dirty_at) >= Duration::from_millis(500)
+        {
+            self.placement_dirty_at = None;
+            self.save_main_window_placement();
+        }
 
         // 1. OS Clipboard sync for focused session
         if now.saturating_duration_since(self.last_clipboard_poll) >= Duration::from_millis(400) {
@@ -1734,7 +1961,8 @@ impl ViewerApp {
             };
             let mut attrs = Window::default_attributes()
                 .with_title(title)
-                .with_inner_size(LogicalSize::new(1120.0, 720.0));
+                .with_inner_size(LogicalSize::new(1120.0, 720.0))
+                .with_theme(self.theme_pref.winit_theme());
             if let Some(icon) = load_app_window_icon() {
                 attrs = attrs.with_window_icon(Some(icon));
             }
@@ -1788,11 +2016,13 @@ impl ViewerApp {
             for mon_idx in 0..count {
                 let mut attrs = Window::default_attributes()
                     .with_title(format!(
-                        "{title} — Monitor {} — {}",
+                        "{title} — {} {} — {}",
+                        t(self.locale, "Monitör", "Monitor"),
                         mon_idx + 1,
                         branding::APP_DISPLAY_NAME
                     ))
-                    .with_inner_size(LogicalSize::new(960.0, 600.0));
+                    .with_inner_size(LogicalSize::new(960.0, 600.0))
+                    .with_theme(self.theme_pref.winit_theme());
                 if let Some(icon) = load_app_window_icon() {
                     attrs = attrs.with_window_icon(Some(icon));
                 }
@@ -1982,45 +2212,24 @@ impl ViewerApp {
     fn apply_address_book_actions(&mut self, actions: AddressBookActions) {
         if actions.cycle_theme {
             self.theme_pref = self.theme_pref.next();
+            let _ = self
+                .store
+                .set_setting("theme", self.theme_pref.as_storage_str());
             self.apply_theme_to_all_windows();
         }
-        if actions.toggle_locale {
-            self.locale = match self.locale {
-                Locale::Tr => Locale::En,
-                Locale::En => Locale::Tr,
-            };
+        if actions.open_settings {
+            self.settings_dialog.open = true;
+            self.about_open = false;
+        }
+        if actions.open_about {
+            self.about_open = true;
+            self.settings_dialog.open = false;
         }
         if actions.scan_mdns {
             self.start_mdns_scan();
         }
         if actions.toggle_listen {
             self.toggle_reverse_listen();
-        }
-        if actions.export_uri_registration
-            && let Ok(exe) = std::env::current_exe()
-        {
-            let reg = generate_windows_registration_reg(&exe.display().to_string());
-            if let Ok(paths) = AppPaths::resolve_default() {
-                let _ = paths.ensure_dirs();
-                let reg_path = paths.config_dir.join("register_rustvnc.reg");
-                if std::fs::write(&reg_path, reg).is_ok() {
-                    self.info_note = Some(format!(
-                        "{}: {}",
-                        t(
-                            self.locale,
-                            "Kayıt dosyası oluşturuldu",
-                            "Registration file written"
-                        ),
-                        reg_path.display()
-                    ));
-                }
-            }
-        }
-        if actions.export_diagnostics_zip {
-            self.export_diagnostics_bundle();
-        }
-        if actions.check_updates {
-            self.start_update_check(false);
         }
         if actions.open_update_modal {
             if let Some(update) = self.available_update.clone() {
@@ -2114,6 +2323,60 @@ impl ViewerApp {
         }
     }
 
+    fn apply_settings_actions(&mut self, actions: SettingsActions) {
+        if let Some(new_loc) = actions.set_locale {
+            self.locale = new_loc;
+            let _ = self.store.set_setting("locale", new_loc.code());
+            self.request_redraw_all();
+        }
+        if let Some(new_theme) = actions.set_theme {
+            self.theme_pref = new_theme;
+            let _ = self
+                .store
+                .set_setting("theme", self.theme_pref.as_storage_str());
+            self.apply_theme_to_all_windows();
+        }
+        if let Some(enabled) = actions.set_startup_update_check {
+            self.startup_update_check = enabled;
+            let _ = self.store.set_setting(
+                "startup_update_check",
+                if enabled { "true" } else { "false" },
+            );
+        }
+        if actions.connection_defaults_changed {
+            self.persist_connection_defaults();
+        }
+        if actions.check_updates {
+            self.settings_dialog.open = false;
+            self.start_update_check(false);
+        }
+        if actions.export_uri_registration {
+            self.export_uri_registration();
+        }
+        if actions.export_diagnostics_zip {
+            self.export_diagnostics_bundle();
+        }
+        if actions.clear_thumbnails {
+            let _ = self.store.clear_all_thumbnails();
+            self.reload_store_lists();
+            self.info_note = Some(tr(self.locale, TextKey::SettingsThumbnailsCleared).to_owned());
+        }
+        if actions.open_about {
+            self.about_open = true;
+        }
+    }
+
+    fn apply_about_actions(&mut self, actions: AboutActions) {
+        if actions.open_github
+            && let Err(err) = open_release_url(&format!("https://github.com/{}", branding::GITHUB_REPO))
+        {
+            self.last_error = Some(err);
+        }
+        if actions.check_updates {
+            self.start_update_check(false);
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn render_window(&mut self, window_id: WindowId) {
         let Some(gpu) = self.gpu_shared.as_ref() else {
@@ -2171,6 +2434,8 @@ impl ViewerApp {
         let egui_ctx = surf.egui_ctx.clone();
 
         let mut ab_actions = AddressBookActions::default();
+        let mut settings_actions = SettingsActions::default();
+        let mut about_actions = AboutActions::default();
         let mut session_actions: Option<(u64, SessionUiActions)> = None;
         let mut cancel_connect = false;
         let mut security_decision = None;
@@ -2314,11 +2579,12 @@ impl ViewerApp {
                             discovered: &self.discovered,
                             thumbnails: &surf.thumbnails,
                             mdns_scanning: self.mdns_scanning,
-                            update_checking: self.update_checking,
                             update_available_version: self
                                 .available_update
                                 .as_ref()
                                 .map(|u| u.latest_version.as_str()),
+                            settings_open: self.settings_dialog.open,
+                            about_open: self.about_open,
                             listening_addr: self.listening_addr.as_deref(),
                             last_error: self.last_error.as_deref(),
                             info_note: self.info_note.as_deref(),
@@ -2369,6 +2635,34 @@ impl ViewerApp {
                 }
                 if let Some(ref upd_state) = self.update_dialog {
                     update_action = render_update_dialog(ctx, upd_state, locale, &palette);
+                }
+                if self.settings_dialog.open {
+                    let sview = SettingsView {
+                        locale,
+                        theme_pref: self.theme_pref,
+                        palette: &palette,
+                        startup_update_check: self.startup_update_check,
+                        update_checking: self.update_checking,
+                        update_available_version: self
+                            .available_update
+                            .as_ref()
+                            .map(|u| u.latest_version.as_str()),
+                    };
+                    settings_actions = render_settings_modal(
+                        ctx,
+                        &mut self.settings_dialog,
+                        &mut self.quick_form,
+                        &sview,
+                    );
+                }
+                if self.about_open {
+                    about_actions = render_about_modal(
+                        ctx,
+                        &mut self.about_open,
+                        surf.app_icon_tex.as_ref(),
+                        locale,
+                        &palette,
+                    );
                 }
             }
             WindowRole::DetachedSession { session_id } => {
@@ -2551,6 +2845,8 @@ impl ViewerApp {
             self.close_session(sid);
         }
         self.apply_address_book_actions(ab_actions);
+        self.apply_settings_actions(settings_actions);
+        self.apply_about_actions(about_actions);
         if let Some((sid, act)) = session_actions {
             self.apply_session_ui_actions(sid, window_id, act);
         }
@@ -2891,6 +3187,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
             Ok(win) => {
                 let win = Arc::new(win);
                 self.system_theme = win.theme();
+                win.set_theme(self.theme_pref.winit_theme());
                 let wid = win.id();
                 let dark = self.is_dark();
                 match WindowSurface::new(
@@ -2923,7 +3220,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
         if self.tray.is_none()
             && let Ok((w, h, rgba)) = decode_rgba_png(APP_ICON_PNG)
         {
-            self.tray = AppTray::try_new(rgba, w, h);
+            self.tray = AppTray::try_new(rgba, w, h, self.locale);
         }
 
         if self.auto_connect_pending {
@@ -2937,7 +3234,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
 
         if !self.startup_update_check_done {
             self.startup_update_check_done = true;
-            if startup_update_check_enabled() {
+            if self.startup_update_check {
                 self.start_update_check(true);
             }
         }
@@ -3158,7 +3455,10 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                             self.local_clipboard.apply_remote_text(&text);
                         }
                         SessionEvent::XvpStatus(code) => {
-                            s.status_note = Some(format!("XVP status: {code:?}"));
+                            s.status_note = Some(format!(
+                                "{}: {code:?}",
+                                tr(self.locale, TextKey::InfoXvpStatus)
+                            ));
                         }
                         SessionEvent::AudioState { active } => {
                             s.audio.enabled = active;
@@ -3248,11 +3548,12 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
         if self.inbound_server.poll() {
             self.request_redraw_all();
         }
-        if let Some(ref tray) = self.tray {
+        if let Some(ref mut tray) = self.tray {
             tray.update_status(
                 self.inbound_server.is_running(),
                 self.inbound_server.active_viewer_count(),
                 self.sessions.len(),
+                self.locale,
             );
             if let Some(action) = tray.poll_action() {
                 match action {
@@ -3306,9 +3607,11 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
         } else if !self.sessions.is_empty()
             || self.inbound_server.is_running()
             || self.tray.is_some()
+            || self.placement_dirty_at.is_some()
         {
             // FrameUpdated user_events trigger immediate redraws at full native FPS;
-            // periodic 200ms wakeup services clipboard, thumbnails, inbound server events & tray.
+            // periodic 200ms wakeup services clipboard, thumbnails, inbound server events,
+            // debounced window placement saves & tray.
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + Duration::from_millis(200),
             ));
@@ -3406,7 +3709,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                     surf.window.request_redraw();
                 }
                 if Some(window_id) == self.main_window_id {
-                    self.save_main_window_placement();
+                    self.placement_dirty_at = Some(Instant::now());
                 }
                 if let Some((sid, None)) = self.session_id_for_window(window_id)
                     && let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid)
@@ -3420,7 +3723,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
             }
             WindowEvent::Moved(_) => {
                 if Some(window_id) == self.main_window_id {
-                    self.save_main_window_placement();
+                    self.placement_dirty_at = Some(Instant::now());
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
