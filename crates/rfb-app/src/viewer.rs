@@ -56,8 +56,8 @@ use crate::annotation::AnnotationState;
 use crate::audio::AudioEngine;
 use crate::clipboard::LocalClipboard;
 use crate::dialogs::{
-    AuthDialogAction, AuthDialogState, render_auth_dialog, render_connecting_modal,
-    render_security_prompt_modal,
+    AuthDialogAction, AuthDialogState, UpdateDialogAction, UpdateDialogState, render_auth_dialog,
+    render_connecting_modal, render_security_prompt_modal, render_update_dialog,
 };
 use crate::file_manager::FileManagerState;
 use crate::i18n::{Locale, t};
@@ -75,6 +75,10 @@ use crate::theme::{
     tiny_icon_button,
 };
 use crate::tray::{AppTray, TrayAction};
+use crate::updater::{
+    ApplyOutcome, AvailableUpdate, StagedUpdate, UpdateCheckResult, apply_staged_update,
+    check_for_updates, download_update, open_release_url, startup_update_check_enabled,
+};
 
 /// Embedded 64×64 RGBA PNG application icon (filter-0) decoded at startup for OS windows.
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../packaging/assets/rustvnc-icon-64.png");
@@ -431,11 +435,12 @@ impl WindowSurface {
         // If detached/multi-surface window needs initial texture upload even when dirty was
         // consumed by another window, snapshot full frame when texture is missing.
         if cur_size.is_none() {
-            if let Some((w, h, rgba)) = fb.snapshot_rgba() {
-                if w > 0 && h > 0 {
-                    recreate = Some((w, h, rgba));
-                    fb_size = (w, h);
-                }
+            if let Some((w, h, rgba)) = fb.snapshot_rgba()
+                && w > 0
+                && h > 0
+            {
+                recreate = Some((w, h, rgba));
+                fb_size = (w, h);
             }
         } else {
             let _ = fb.consume_dirty(|w, h, _order, pixels, dirty| {
@@ -612,6 +617,15 @@ enum UserEvent {
     ReverseListening(String),
     ReverseStopped(Option<String>),
     MdnsFinished(Result<Vec<DiscoveredServer>, String>),
+    UpdateCheckFinished {
+        silent: bool,
+        result: Result<UpdateCheckResult, String>,
+    },
+    UpdateDownloadProgress {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    UpdateDownloadFinished(Result<StagedUpdate, String>),
     Session {
         session_id: u64,
         event: SessionEvent,
@@ -689,6 +703,11 @@ pub fn run_app_window(
         recents,
         discovered: Vec::new(),
         mdns_scanning: false,
+        update_checking: false,
+        available_update: None,
+        update_dialog: None,
+        startup_update_check_done: false,
+        pending_exit_for_update: false,
         address_book: ab,
         inbound_server: InboundServerState::default(),
         tray: None,
@@ -742,12 +761,11 @@ fn start_single_instance_listener(
 }
 
 fn open_persistent_store() -> Arc<AppStore> {
-    if let Ok(paths) = AppPaths::resolve_default() {
-        if paths.ensure_dirs().is_ok() {
-            if let Ok(store) = AppStore::open(&paths.sqlite_db_path()) {
-                return Arc::new(store);
-            }
-        }
+    if let Ok(paths) = AppPaths::resolve_default()
+        && paths.ensure_dirs().is_ok()
+        && let Ok(store) = AppStore::open(&paths.sqlite_db_path())
+    {
+        return Arc::new(store);
     }
     tracing::warn!(target: "Viewer", "Falling back to in-memory SQLite store");
     Arc::new(
@@ -773,6 +791,11 @@ struct ViewerApp {
     recents: Vec<RecentEntry>,
     discovered: Vec<DiscoveredServer>,
     mdns_scanning: bool,
+    update_checking: bool,
+    available_update: Option<AvailableUpdate>,
+    update_dialog: Option<UpdateDialogState>,
+    startup_update_check_done: bool,
+    pending_exit_for_update: bool,
     address_book: AddressBookState,
     inbound_server: InboundServerState,
     tray: Option<AppTray>,
@@ -940,10 +963,10 @@ impl ViewerApp {
     fn reload_store_lists(&mut self) {
         self.bookmarks = self.store.list_bookmarks().unwrap_or_default();
         self.recents = self.store.list_recents(25).unwrap_or_default();
-        if let Some(main_id) = self.main_window_id {
-            if let Some(surf) = self.windows.get_mut(&main_id) {
-                surf.reload_thumbnails(&self.store);
-            }
+        if let Some(main_id) = self.main_window_id
+            && let Some(surf) = self.windows.get_mut(&main_id)
+        {
+            surf.reload_thumbnails(&self.store);
         }
     }
 
@@ -1012,29 +1035,28 @@ impl ViewerApp {
         }
         // 2. Check `.vnc` profile file path
         let path = PathBuf::from(trimmed);
-        if path.exists() {
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                if let Ok(vnc) = parse_vnc_file(&content) {
-                    let mut opts = LaunchOptions {
-                        target: vnc.effective_target(),
-                        username: vnc.username.unwrap_or_default(),
-                        password: vnc
-                            .password
-                            .map_or_else(String::new, |p| p.as_str().to_owned()),
-                        encryption: vnc
-                            .encryption
-                            .as_deref()
-                            .and_then(EncryptionLevel::parse)
-                            .unwrap_or(EncryptionLevel::PreferOn),
-                        view_only: vnc.view_only.unwrap_or(false),
-                        shared: vnc.shared.unwrap_or(true),
-                        ..LaunchOptions::default()
-                    };
-                    self.prefill_keyring_password(&mut opts);
-                    self.start_connect(opts, None);
-                    return;
-                }
-            }
+        if path.exists()
+            && let Ok(content) = std::fs::read_to_string(&path)
+            && let Ok(vnc) = parse_vnc_file(&content)
+        {
+            let mut opts = LaunchOptions {
+                target: vnc.effective_target(),
+                username: vnc.username.unwrap_or_default(),
+                password: vnc
+                    .password
+                    .map_or_else(String::new, |p| p.as_str().to_owned()),
+                encryption: vnc
+                    .encryption
+                    .as_deref()
+                    .and_then(EncryptionLevel::parse)
+                    .unwrap_or(EncryptionLevel::PreferOn),
+                view_only: vnc.view_only.unwrap_or(false),
+                shared: vnc.shared.unwrap_or(true),
+                ..LaunchOptions::default()
+            };
+            self.prefill_keyring_password(&mut opts);
+            self.start_connect(opts, None);
+            return;
         }
         // 3. Fallback: treat as host:port
         let mut opts = LaunchOptions {
@@ -1053,10 +1075,10 @@ impl ViewerApp {
         // If user entered a `rustvnc://` URI directly into the Direct Connection bar, parse it.
         if let Some(uri) = parse_vnc_uri(&opts.target) {
             opts.target = uri.target_string();
-            if opts.username.is_empty() {
-                if let Some(u) = uri.username {
-                    opts.username = u;
-                }
+            if opts.username.is_empty()
+                && let Some(u) = uri.username
+            {
+                opts.username = u;
             }
             if let Some(enc) = uri.encryption.as_deref().and_then(EncryptionLevel::parse) {
                 opts.encryption = enc;
@@ -1293,6 +1315,112 @@ impl ViewerApp {
         });
     }
 
+    fn start_update_check(&mut self, silent: bool) {
+        if self.update_checking {
+            if !silent && self.update_dialog.is_none() {
+                self.update_dialog = Some(UpdateDialogState::Checking);
+            }
+            return;
+        }
+        self.update_checking = true;
+        if !silent {
+            self.update_dialog = Some(UpdateDialogState::Checking);
+        }
+        let proxy = self.proxy.clone();
+        self.rt_handle.spawn(async move {
+            let result = check_for_updates(branding::GITHUB_REPO).await;
+            let _ = proxy.send_event(UserEvent::UpdateCheckFinished { silent, result });
+        });
+        self.request_redraw_all();
+    }
+
+    fn start_update_download(&mut self, update: AvailableUpdate) {
+        let total = update
+            .asset
+            .as_ref()
+            .map(|a| a.size_bytes)
+            .filter(|&s| s > 0);
+        self.update_dialog = Some(UpdateDialogState::Downloading {
+            update: Box::new(update.clone()),
+            downloaded: 0,
+            total,
+        });
+        let proxy = self.proxy.clone();
+        self.rt_handle.spawn(async move {
+            let mut last_emit = Instant::now();
+            let res = download_update(&update, |downloaded, total_bytes| {
+                if downloaded == 0
+                    || total_bytes.is_some_and(|t| downloaded >= t)
+                    || last_emit.elapsed() >= Duration::from_millis(80)
+                {
+                    last_emit = Instant::now();
+                    let _ = proxy.send_event(UserEvent::UpdateDownloadProgress {
+                        downloaded,
+                        total: total_bytes,
+                    });
+                }
+            })
+            .await;
+            let _ = proxy.send_event(UserEvent::UpdateDownloadFinished(res));
+        });
+        self.request_redraw_all();
+    }
+
+    fn handle_update_dialog_action(&mut self, action: UpdateDialogAction) {
+        match action {
+            UpdateDialogAction::None => {}
+            UpdateDialogAction::Close => {
+                self.update_dialog = None;
+            }
+            UpdateDialogAction::CheckAgain => {
+                self.start_update_check(false);
+            }
+            UpdateDialogAction::OpenReleasePage(url) => {
+                if let Err(err) = open_release_url(&url) {
+                    self.last_error = Some(err);
+                }
+            }
+            UpdateDialogAction::Download => {
+                if let Some(UpdateDialogState::Available(update)) = self.update_dialog.clone() {
+                    self.start_update_download(*update);
+                }
+            }
+            UpdateDialogAction::ApplyAndRestart => {
+                if let Some(UpdateDialogState::ReadyToInstall { staged, .. }) =
+                    self.update_dialog.clone()
+                {
+                    match apply_staged_update(&staged) {
+                        Ok(ApplyOutcome::Restarting) => {
+                            self.update_dialog = None;
+                            self.pending_exit_for_update = true;
+                        }
+                        Ok(ApplyOutcome::SavedOnly(path)) => {
+                            self.update_dialog = None;
+                            self.info_note = Some(format!(
+                                "{}: {}",
+                                t(
+                                    self.locale,
+                                    "Güncelleme dosyası kaydedildi",
+                                    "Update package saved"
+                                ),
+                                path.display()
+                            ));
+                        }
+                        Err(err) => {
+                            self.update_dialog = Some(UpdateDialogState::Error {
+                                message: err,
+                                release_url: self.available_update.as_ref().map_or_else(
+                                    || branding::GITHUB_RELEASES_URL.to_owned(),
+                                    |u| u.html_url.clone(),
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn attach_session(
         &mut self,
@@ -1348,21 +1476,21 @@ impl ViewerApp {
 
         let session_pw = (!opts.password.is_empty()).then(|| Zeroizing::new(opts.password.clone()));
 
-        if let Some(existing_id) = replace_session_id {
-            if let Some(tab) = self.sessions.iter_mut().find(|s| s.id == existing_id) {
-                tab.info = info;
-                tab.framebuffer = framebuffer;
-                tab.input_tx = input_tx;
-                tab.cancel = cancel;
-                tab.task = Some(task);
-                tab.closed_reason = None;
-                tab.reconnect = None;
-                tab.session_password = session_pw;
-                tab.connected_at = Instant::now();
-                tab.thumbnail_saved = false;
-                tab.cursor_texture = None;
-                return;
-            }
+        if let Some(existing_id) = replace_session_id
+            && let Some(tab) = self.sessions.iter_mut().find(|s| s.id == existing_id)
+        {
+            tab.info = info;
+            tab.framebuffer = framebuffer;
+            tab.input_tx = input_tx;
+            tab.cancel = cancel;
+            tab.task = Some(task);
+            tab.closed_reason = None;
+            tab.reconnect = None;
+            tab.session_password = session_pw;
+            tab.connected_at = Instant::now();
+            tab.thumbnail_saved = false;
+            tab.cursor_texture = None;
+            return;
         }
 
         let tab = SessionTab {
@@ -1462,12 +1590,11 @@ impl ViewerApp {
                 self.windows.remove(&wid);
             }
             // Free framebuffer texture in main window
-            if let Some(main_id) = self.main_window_id {
-                if let Some(main) = self.windows.get_mut(&main_id) {
-                    if let Some(old) = main.fb_textures.remove(&session_id) {
-                        main.egui_renderer.free_texture(&old.id);
-                    }
-                }
+            if let Some(main_id) = self.main_window_id
+                && let Some(main) = self.windows.get_mut(&main_id)
+                && let Some(old) = main.fb_textures.remove(&session_id)
+            {
+                main.egui_renderer.free_texture(&old.id);
             }
         }
         if self.active_tab == MainTab::Session(session_id) {
@@ -1506,15 +1633,15 @@ impl ViewerApp {
 
         for s in &mut self.sessions {
             // Debounced SetDesktopSize
-            if let Some((w, h, due)) = s.pending_resize {
-                if now >= due {
-                    s.pending_resize = None;
-                    if s.extended_desktop_supported && s.auto_resize {
-                        let _ = s.input_tx.try_send(SessionInput::RequestDesktopSize {
-                            width: w,
-                            height: h,
-                        });
-                    }
+            if let Some((w, h, due)) = s.pending_resize
+                && now >= due
+            {
+                s.pending_resize = None;
+                if s.extended_desktop_supported && s.auto_resize {
+                    let _ = s.input_tx.try_send(SessionInput::RequestDesktopSize {
+                        width: w,
+                        height: h,
+                    });
                 }
             }
 
@@ -1522,22 +1649,18 @@ impl ViewerApp {
             if !s.thumbnail_saved
                 && s.closed_reason.is_none()
                 && s.connected_at.elapsed() >= Duration::from_millis(1500)
+                && let Some((w, h, rgba)) = s.framebuffer.snapshot_rgba()
+                && w > 0
+                && h > 0
             {
-                if let Some((w, h, rgba)) = s.framebuffer.snapshot_rgba() {
-                    if w > 0 && h > 0 {
-                        if let Ok(png) =
-                            encode_rgba_thumbnail_png(u32::from(w), u32::from(h), &rgba, 320, 180)
-                        {
-                            if let Ok((host, port)) =
-                                parse_target(&s.target, branding::DEFAULT_RFB_PORT)
-                            {
-                                let _ = self.store.save_thumbnail_for_target(&host, port, &png);
-                                thumbnails_updated = true;
-                            }
-                        }
-                        s.thumbnail_saved = true;
-                    }
+                if let Ok(png) =
+                    encode_rgba_thumbnail_png(u32::from(w), u32::from(h), &rgba, 320, 180)
+                    && let Ok((host, port)) = parse_target(&s.target, branding::DEFAULT_RFB_PORT)
+                {
+                    let _ = self.store.save_thumbnail_for_target(&host, port, &png);
+                    thumbnails_updated = true;
                 }
+                s.thumbnail_saved = true;
             }
 
             // Pump any active File Manager upload chunks
@@ -1558,38 +1681,38 @@ impl ViewerApp {
             }
 
             // Check auto-reconnect backoff deadline
-            if let Some(ref mut recon) = s.reconnect {
-                if now >= recon.next_attempt_at && self.connecting.is_none() {
-                    let opts = LaunchOptions {
-                        target: recon.target.clone(),
-                        username: recon.username.clone(),
-                        password: recon.password.as_str().to_owned(),
-                        encryption: recon.encryption,
-                        proxy_setting: recon.proxy_setting.clone(),
-                        remember_password: false,
-                        shared: recon.shared,
-                        view_only: recon.view_only,
-                        encoding: recon.encoding,
-                        quality_mode: recon.quality_mode,
-                        scaling: s.scaling,
-                        auto_connect: false,
-                        auto_listen: false,
-                        listen_bind: self.quick_form.listen_bind.clone(),
-                    };
-                    recon.attempt = recon.attempt.saturating_add(1);
-                    recon.delay_secs = ReconnectState::backoff_secs(recon.attempt);
-                    recon.next_attempt_at = now + Duration::from_secs(recon.delay_secs);
-                    trigger_reconnects.push((s.id, opts));
-                }
+            if let Some(ref mut recon) = s.reconnect
+                && now >= recon.next_attempt_at
+                && self.connecting.is_none()
+            {
+                let opts = LaunchOptions {
+                    target: recon.target.clone(),
+                    username: recon.username.clone(),
+                    password: recon.password.as_str().to_owned(),
+                    encryption: recon.encryption,
+                    proxy_setting: recon.proxy_setting.clone(),
+                    remember_password: false,
+                    shared: recon.shared,
+                    view_only: recon.view_only,
+                    encoding: recon.encoding,
+                    quality_mode: recon.quality_mode,
+                    scaling: s.scaling,
+                    auto_connect: false,
+                    auto_listen: false,
+                    listen_bind: self.quick_form.listen_bind.clone(),
+                };
+                recon.attempt = recon.attempt.saturating_add(1);
+                recon.delay_secs = ReconnectState::backoff_secs(recon.attempt);
+                recon.next_attempt_at = now + Duration::from_secs(recon.delay_secs);
+                trigger_reconnects.push((s.id, opts));
             }
         }
 
-        if thumbnails_updated {
-            if let Some(main_id) = self.main_window_id {
-                if let Some(main) = self.windows.get_mut(&main_id) {
-                    main.reload_thumbnails(&self.store);
-                }
-            }
+        if thumbnails_updated
+            && let Some(main_id) = self.main_window_id
+            && let Some(main) = self.windows.get_mut(&main_id)
+        {
+            main.reload_thumbnails(&self.store);
         }
 
         for (sid, opts) in trigger_reconnects {
@@ -1723,25 +1846,25 @@ impl ViewerApp {
 
         let mut reconnect_opts = None;
         if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session_id) {
-            if actions.reconnect_now {
-                if let Some(ref recon) = s.reconnect {
-                    reconnect_opts = Some(LaunchOptions {
-                        target: recon.target.clone(),
-                        username: recon.username.clone(),
-                        password: recon.password.as_str().to_owned(),
-                        encryption: recon.encryption,
-                        proxy_setting: recon.proxy_setting.clone(),
-                        remember_password: false,
-                        shared: recon.shared,
-                        view_only: recon.view_only,
-                        encoding: recon.encoding,
-                        quality_mode: recon.quality_mode,
-                        scaling: s.scaling,
-                        auto_connect: false,
-                        auto_listen: false,
-                        listen_bind: self.quick_form.listen_bind.clone(),
-                    });
-                }
+            if actions.reconnect_now
+                && let Some(ref recon) = s.reconnect
+            {
+                reconnect_opts = Some(LaunchOptions {
+                    target: recon.target.clone(),
+                    username: recon.username.clone(),
+                    password: recon.password.as_str().to_owned(),
+                    encryption: recon.encryption,
+                    proxy_setting: recon.proxy_setting.clone(),
+                    remember_password: false,
+                    shared: recon.shared,
+                    view_only: recon.view_only,
+                    encoding: recon.encoding,
+                    quality_mode: recon.quality_mode,
+                    scaling: s.scaling,
+                    auto_connect: false,
+                    auto_listen: false,
+                    listen_bind: self.quick_form.listen_bind.clone(),
+                });
             }
             if actions.cancel_reconnect {
                 s.reconnect = None;
@@ -1784,30 +1907,29 @@ impl ViewerApp {
             if let Some(cfg) = actions.clipboard_config_changed {
                 let _ = s.input_tx.try_send(SessionInput::SetClipboardConfig(cfg));
             }
-            if actions.type_clipboard {
-                if let Some(text) = self.local_clipboard.read_text() {
-                    if !text.is_empty() {
-                        let _ = s
-                            .input_tx
-                            .try_send(SessionInput::TypeText(Zeroizing::new(text)));
-                    }
-                }
+            if actions.type_clipboard
+                && let Some(text) = self.local_clipboard.read_text()
+                && !text.is_empty()
+            {
+                let _ = s
+                    .input_tx
+                    .try_send(SessionInput::TypeText(Zeroizing::new(text)));
             }
-            if actions.type_password {
-                if let Some(pw) = s.session_password.clone() {
-                    let _ = s.input_tx.try_send(SessionInput::TypeText(pw));
-                }
+            if actions.type_password
+                && let Some(pw) = s.session_password.clone()
+            {
+                let _ = s.input_tx.try_send(SessionInput::TypeText(pw));
             }
-            if actions.fit_remote_resolution {
-                if let Some(surf) = self.windows.get(&window_id) {
-                    let sz = surf.window.inner_size();
-                    let w = u16::try_from(sz.width.clamp(320, 7680)).unwrap_or(1280);
-                    let h = u16::try_from(sz.height.clamp(240, 4320)).unwrap_or(720);
-                    let _ = s.input_tx.try_send(SessionInput::RequestDesktopSize {
-                        width: w,
-                        height: h,
-                    });
-                }
+            if actions.fit_remote_resolution
+                && let Some(surf) = self.windows.get(&window_id)
+            {
+                let sz = surf.window.inner_size();
+                let w = u16::try_from(sz.width.clamp(320, 7680)).unwrap_or(1280);
+                let h = u16::try_from(sz.height.clamp(240, 4320)).unwrap_or(720);
+                let _ = s.input_tx.try_send(SessionInput::RequestDesktopSize {
+                    width: w,
+                    height: h,
+                });
             }
             if let Some(combo) = actions.send_special_keys {
                 for (down, keysym) in combo.key_sequence() {
@@ -1874,28 +1996,38 @@ impl ViewerApp {
         if actions.toggle_listen {
             self.toggle_reverse_listen();
         }
-        if actions.export_uri_registration {
-            if let Ok(exe) = std::env::current_exe() {
-                let reg = generate_windows_registration_reg(&exe.display().to_string());
-                if let Ok(paths) = AppPaths::resolve_default() {
-                    let _ = paths.ensure_dirs();
-                    let reg_path = paths.config_dir.join("register_rustvnc.reg");
-                    if std::fs::write(&reg_path, reg).is_ok() {
-                        self.info_note = Some(format!(
-                            "{}: {}",
-                            t(
-                                self.locale,
-                                "Kayıt dosyası oluşturuldu",
-                                "Registration file written"
-                            ),
-                            reg_path.display()
-                        ));
-                    }
+        if actions.export_uri_registration
+            && let Ok(exe) = std::env::current_exe()
+        {
+            let reg = generate_windows_registration_reg(&exe.display().to_string());
+            if let Ok(paths) = AppPaths::resolve_default() {
+                let _ = paths.ensure_dirs();
+                let reg_path = paths.config_dir.join("register_rustvnc.reg");
+                if std::fs::write(&reg_path, reg).is_ok() {
+                    self.info_note = Some(format!(
+                        "{}: {}",
+                        t(
+                            self.locale,
+                            "Kayıt dosyası oluşturuldu",
+                            "Registration file written"
+                        ),
+                        reg_path.display()
+                    ));
                 }
             }
         }
         if actions.export_diagnostics_zip {
             self.export_diagnostics_bundle();
+        }
+        if actions.check_updates {
+            self.start_update_check(false);
+        }
+        if actions.open_update_modal {
+            if let Some(update) = self.available_update.clone() {
+                self.update_dialog = Some(UpdateDialogState::Available(Box::new(update)));
+            } else {
+                self.start_update_check(false);
+            }
         }
         if actions.inbound.start_server {
             self.inbound_server.start(&self.rt_handle);
@@ -1919,52 +2051,50 @@ impl ViewerApp {
                 self.reload_store_lists();
             }
         }
-        if let Some(id) = actions.toggle_favorite {
-            if let Some(mut bm) = self.bookmarks.iter().find(|b| b.id == id).cloned() {
-                bm.favorite = !bm.favorite;
-                let _ = self.store.upsert_bookmark(&bm);
-                self.reload_store_lists();
-            }
+        if let Some(id) = actions.toggle_favorite
+            && let Some(mut bm) = self.bookmarks.iter().find(|b| b.id == id).cloned()
+        {
+            bm.favorite = !bm.favorite;
+            let _ = self.store.upsert_bookmark(&bm);
+            self.reload_store_lists();
         }
         if let Some((id, forget_pw)) = actions.delete_bookmark {
-            if forget_pw {
-                if let Some(bm) = self.bookmarks.iter().find(|b| b.id == id) {
-                    let _ = self.keyring.delete_secret(&bm.target_string());
-                }
+            if forget_pw && let Some(bm) = self.bookmarks.iter().find(|b| b.id == id) {
+                let _ = self.keyring.delete_secret(&bm.target_string());
             }
             let _ = self.store.delete_bookmark(&id);
             self.reload_store_lists();
         }
-        if let Some(bm) = actions.export_vnc_file {
-            if let Ok(paths) = AppPaths::resolve_default() {
-                let _ = paths.ensure_dirs();
-                let safe: String = bm
-                    .friendly_name
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                    .collect();
-                let file_path = paths.config_dir.join(format!("{safe}.vnc"));
-                let vnc = VncConnectionFile {
-                    host: bm.host.clone(),
-                    port: Some(bm.port),
-                    friendly_name: Some(bm.friendly_name.clone()),
-                    username: bm.username.clone(),
-                    encryption: Some(bm.encryption.clone()),
-                    view_only: Some(bm.view_only),
-                    shared: Some(bm.shared),
-                    ..VncConnectionFile::default()
-                };
-                if std::fs::write(&file_path, format_vnc_file(&vnc, false)).is_ok() {
-                    self.info_note = Some(format!(
-                        "{}: {}",
-                        t(
-                            self.locale,
-                            ".vnc profili kaydedildi",
-                            ".vnc profile exported"
-                        ),
-                        file_path.display()
-                    ));
-                }
+        if let Some(bm) = actions.export_vnc_file
+            && let Ok(paths) = AppPaths::resolve_default()
+        {
+            let _ = paths.ensure_dirs();
+            let safe: String = bm
+                .friendly_name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            let file_path = paths.config_dir.join(format!("{safe}.vnc"));
+            let vnc = VncConnectionFile {
+                host: bm.host.clone(),
+                port: Some(bm.port),
+                friendly_name: Some(bm.friendly_name.clone()),
+                username: bm.username.clone(),
+                encryption: Some(bm.encryption.clone()),
+                view_only: Some(bm.view_only),
+                shared: Some(bm.shared),
+                ..VncConnectionFile::default()
+            };
+            if std::fs::write(&file_path, format_vnc_file(&vnc, false)).is_ok() {
+                self.info_note = Some(format!(
+                    "{}: {}",
+                    t(
+                        self.locale,
+                        ".vnc profili kaydedildi",
+                        ".vnc profile exported"
+                    ),
+                    file_path.display()
+                ));
             }
         }
         if let Some(bm) = actions.connect_bookmark {
@@ -2045,6 +2175,7 @@ impl ViewerApp {
         let mut cancel_connect = false;
         let mut security_decision = None;
         let mut auth_action = AuthDialogAction::None;
+        let mut update_action = UpdateDialogAction::None;
         let mut close_tab_id = None;
         let mut detach_tab_id = None;
 
@@ -2183,6 +2314,11 @@ impl ViewerApp {
                             discovered: &self.discovered,
                             thumbnails: &surf.thumbnails,
                             mdns_scanning: self.mdns_scanning,
+                            update_checking: self.update_checking,
+                            update_available_version: self
+                                .available_update
+                                .as_ref()
+                                .map(|u| u.latest_version.as_str()),
                             listening_addr: self.listening_addr.as_deref(),
                             last_error: self.last_error.as_deref(),
                             info_note: self.info_note.as_deref(),
@@ -2215,16 +2351,11 @@ impl ViewerApp {
                 }
 
                 // Modals rendered on top of Main Window
-                if let Some(ref conn) = self.connecting {
-                    if self.pending_prompt.is_none() {
-                        cancel_connect = render_connecting_modal(
-                            ctx,
-                            &conn.target,
-                            &conn.stage,
-                            locale,
-                            &palette,
-                        );
-                    }
+                if let Some(ref conn) = self.connecting
+                    && self.pending_prompt.is_none()
+                {
+                    cancel_connect =
+                        render_connecting_modal(ctx, &conn.target, &conn.stage, locale, &palette);
                 }
                 if let Some(ref mut auth) = self.auth_dialog {
                     auth_action = render_auth_dialog(ctx, auth, locale, &palette);
@@ -2235,6 +2366,9 @@ impl ViewerApp {
                 }
                 if self.inbound_server.pending_approval_count() > 0 {
                     render_inbound_approval_modal(ctx, &mut self.inbound_server, locale, &palette);
+                }
+                if let Some(ref upd_state) = self.update_dialog {
+                    update_action = render_update_dialog(ctx, upd_state, locale, &palette);
                 }
             }
             WindowRole::DetachedSession { session_id } => {
@@ -2250,25 +2384,25 @@ impl ViewerApp {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
                     .show(ctx, |ui| {
-                        if let Some((tex_id, fb_w, fb_h)) = active_fb_tex {
-                            if let Some(tab) = self.sessions.iter().find(|s| s.id == session_id) {
-                                let avail = ui.available_rect_before_wrap();
-                                let layout = crate::session_state::compute_viewport_layout(
-                                    avail,
-                                    fb_w,
-                                    fb_h,
-                                    &tab.screens,
-                                    MonitorSelection::Single(monitor_index),
-                                    ScalingMode::Fit,
-                                    &mut surf.multi_pan,
-                                );
-                                ui.painter().image(
-                                    tex_id,
-                                    layout.image_rect,
-                                    layout.uv_rect,
-                                    egui::Color32::WHITE,
-                                );
-                            }
+                        if let Some((tex_id, fb_w, fb_h)) = active_fb_tex
+                            && let Some(tab) = self.sessions.iter().find(|s| s.id == session_id)
+                        {
+                            let avail = ui.available_rect_before_wrap();
+                            let layout = crate::session_state::compute_viewport_layout(
+                                avail,
+                                fb_w,
+                                fb_h,
+                                &tab.screens,
+                                MonitorSelection::Single(monitor_index),
+                                ScalingMode::Fit,
+                                &mut surf.multi_pan,
+                            );
+                            ui.painter().image(
+                                tex_id,
+                                layout.image_rect,
+                                layout.uv_rect,
+                                egui::Color32::WHITE,
+                            );
                         }
                     });
             }
@@ -2384,15 +2518,13 @@ impl ViewerApp {
         }
 
         // Dispatch post-frame UI actions cleanly
-        if cancel_connect {
-            if let Some(conn) = self.connecting.take() {
-                conn.cancel.cancel();
-            }
+        if cancel_connect && let Some(conn) = self.connecting.take() {
+            conn.cancel.cancel();
         }
-        if let Some(decision) = security_decision {
-            if let Some(pending) = self.pending_prompt.take() {
-                let _ = pending.reply.send(decision);
-            }
+        if let Some(decision) = security_decision
+            && let Some(pending) = self.pending_prompt.take()
+        {
+            let _ = pending.reply.send(decision);
         }
         match auth_action {
             AuthDialogAction::Submit => {
@@ -2411,6 +2543,7 @@ impl ViewerApp {
             }
             AuthDialogAction::None => {}
         }
+        self.handle_update_dialog_action(update_action);
         if let Some(sid) = detach_tab_id {
             self.pending_detach_requests.push(sid);
         }
@@ -2505,20 +2638,20 @@ impl ViewerApp {
                 s.last_cursor_logical = Some(pos);
 
                 // Edge bump-scrolling when zoomed in
-                if multi_mon.is_none() && s.bump_scroll_speed > 0.0 {
-                    if let Some(surf) = self.windows.get(&window_id) {
-                        let sz = surf.window.inner_size();
-                        #[allow(clippy::cast_possible_truncation)]
-                        let avail = egui::Rect::from_min_size(
-                            egui::Pos2::ZERO,
-                            egui::vec2(
-                                (f64::from(sz.width) / scale) as f32,
-                                (f64::from(sz.height) / scale) as f32,
-                            ),
-                        );
-                        let _ =
-                            apply_bump_scroll(pos, avail, &layout, &mut s.pan, s.bump_scroll_speed);
-                    }
+                if multi_mon.is_none()
+                    && s.bump_scroll_speed > 0.0
+                    && let Some(surf) = self.windows.get(&window_id)
+                {
+                    let sz = surf.window.inner_size();
+                    #[allow(clippy::cast_possible_truncation)]
+                    let avail = egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(
+                            (f64::from(sz.width) / scale) as f32,
+                            (f64::from(sz.height) / scale) as f32,
+                        ),
+                    );
+                    let _ = apply_bump_scroll(pos, avail, &layout, &mut s.pan, s.bump_scroll_speed);
                 }
 
                 let dragging = s.button_mask != 0 || s.extended_button_mask != 0;
@@ -2643,17 +2776,16 @@ impl ViewerApp {
             // Ctrl+W -> Close active docked session tab (unless keyboard grab is active)
             if modifiers.control_key()
                 && matches!(&key_event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("w"))
+                && let MainTab::Session(sid) = self.active_tab
             {
-                if let MainTab::Session(sid) = self.active_tab {
-                    let grabbed = self
-                        .sessions
-                        .iter()
-                        .find(|s| s.id == sid)
-                        .is_some_and(|s| s.keyboard_grab);
-                    if !grabbed && role == WindowRole::Main {
-                        self.close_session(sid);
-                        return;
-                    }
+                let grabbed = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == sid)
+                    .is_some_and(|s| s.keyboard_grab);
+                if !grabbed && role == WindowRole::Main {
+                    self.close_session(sid);
+                    return;
                 }
             }
             // Ctrl+Tab -> Cycle docked tabs
@@ -2681,12 +2813,12 @@ impl ViewerApp {
 
         // Session-level shortcuts: F8 (Session Menu), F11 (Fullscreen), Ctrl+Shift+G (Keyboard Grab)
         if pressed && !egui_wants_kb {
-            if key_event.logical_key == Key::Named(WinitNamedKey::F8) {
-                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
-                    s.f8_menu_open = !s.f8_menu_open;
-                    self.request_redraw_all();
-                    return;
-                }
+            if key_event.logical_key == Key::Named(WinitNamedKey::F8)
+                && let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid)
+            {
+                s.f8_menu_open = !s.f8_menu_open;
+                self.request_redraw_all();
+                return;
             }
             if key_event.logical_key == Key::Named(WinitNamedKey::F11) {
                 let act = SessionUiActions {
@@ -2788,10 +2920,10 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
             }
         }
 
-        if self.tray.is_none() {
-            if let Ok((w, h, rgba)) = decode_rgba_png(APP_ICON_PNG) {
-                self.tray = AppTray::try_new(rgba, w, h);
-            }
+        if self.tray.is_none()
+            && let Ok((w, h, rgba)) = decode_rgba_png(APP_ICON_PNG)
+        {
+            self.tray = AppTray::try_new(rgba, w, h);
         }
 
         if self.auto_connect_pending {
@@ -2802,16 +2934,23 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
             self.auto_listen_pending = false;
             self.toggle_reverse_listen();
         }
+
+        if !self.startup_update_check_done {
+            self.startup_update_check_done = true;
+            if startup_update_check_enabled() {
+                self.start_update_check(true);
+            }
+        }
     }
 
     #[allow(clippy::too_many_lines)]
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::ConnectStageChanged { session_id, stage } => {
-                if let Some(ref mut conn) = self.connecting {
-                    if conn.session_id == session_id {
-                        conn.stage = stage;
-                    }
+                if let Some(ref mut conn) = self.connecting
+                    && conn.session_id == session_id
+                {
+                    conn.stage = stage;
                 }
             }
             UserEvent::ConnectSucceeded {
@@ -2877,14 +3016,88 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                     }
                 }
             }
+            UserEvent::UpdateCheckFinished { silent, result } => {
+                self.update_checking = false;
+                match result {
+                    Ok(UpdateCheckResult::UpdateAvailable(update)) => {
+                        self.available_update = Some((*update).clone());
+                        if !silent
+                            || matches!(self.update_dialog, Some(UpdateDialogState::Checking))
+                        {
+                            self.update_dialog = Some(UpdateDialogState::Available(update));
+                        }
+                    }
+                    Ok(UpdateCheckResult::UpToDate {
+                        current_version,
+                        latest_version,
+                        release_url,
+                    }) => {
+                        self.available_update = None;
+                        if !silent
+                            || matches!(self.update_dialog, Some(UpdateDialogState::Checking))
+                        {
+                            self.update_dialog = Some(UpdateDialogState::UpToDate {
+                                current_version,
+                                latest_version,
+                                release_url,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(target: "Updater", %err, "Update check failed");
+                        if !silent
+                            || matches!(self.update_dialog, Some(UpdateDialogState::Checking))
+                        {
+                            self.update_dialog = Some(UpdateDialogState::Error {
+                                message: err,
+                                release_url: branding::GITHUB_RELEASES_URL.to_owned(),
+                            });
+                        }
+                    }
+                }
+            }
+            UserEvent::UpdateDownloadProgress { downloaded, total } => {
+                if let Some(UpdateDialogState::Downloading {
+                    downloaded: cur,
+                    total: tot,
+                    ..
+                }) = self.update_dialog.as_mut()
+                {
+                    *cur = downloaded;
+                    if total.is_some() {
+                        *tot = total;
+                    }
+                }
+            }
+            UserEvent::UpdateDownloadFinished(res) => match res {
+                Ok(staged) => {
+                    if let Some(update) = self.available_update.clone() {
+                        self.update_dialog = Some(UpdateDialogState::ReadyToInstall {
+                            update: Box::new(update),
+                            staged,
+                        });
+                    } else {
+                        self.update_dialog = None;
+                    }
+                }
+                Err(err) => {
+                    self.update_dialog = Some(UpdateDialogState::Error {
+                        message: err,
+                        release_url: self.available_update.as_ref().map_or_else(
+                            || branding::GITHUB_RELEASES_URL.to_owned(),
+                            |u| u.html_url.clone(),
+                        ),
+                    });
+                }
+            },
             UserEvent::ExternalTarget(target) => {
                 let _ = self.bus.emit(CoreEvent::ExternalLaunchRequested {
                     target: target.clone(),
                 });
-                if let Some(main_id) = self.main_window_id {
-                    if let Some(main) = self.windows.get(&main_id) {
-                        main.window.focus_window();
-                    }
+                if let Some(main_id) = self.main_window_id
+                    && let Some(main) = self.windows.get(&main_id)
+                {
+                    main.window.focus_window();
                 }
                 self.handle_external_target(&target);
             }
@@ -2901,14 +3114,14 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                         }
                         SessionEvent::DesktopNameChanged(new_name) => {
                             s.info.desktop_name = new_name;
-                            if let Some(wid) = s.detached_window {
-                                if let Some(surf) = self.windows.get(&wid) {
-                                    surf.window.set_title(&format!(
-                                        "{} — {}",
-                                        s.display_title(),
-                                        branding::APP_DISPLAY_NAME
-                                    ));
-                                }
+                            if let Some(wid) = s.detached_window
+                                && let Some(surf) = self.windows.get(&wid)
+                            {
+                                surf.window.set_title(&format!(
+                                    "{} — {}",
+                                    s.display_title(),
+                                    branding::APP_DISPLAY_NAME
+                                ));
                             }
                         }
                         SessionEvent::DesktopResized { width, height } => {
@@ -3026,6 +3239,11 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.pending_exit_for_update {
+            self.shutdown_all();
+            event_loop.exit();
+            return;
+        }
         self.poll_periodic_tasks();
         if self.inbound_server.poll() {
             self.request_redraw_all();
@@ -3039,12 +3257,12 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
             if let Some(action) = tray.poll_action() {
                 match action {
                     TrayAction::ShowWindow => {
-                        if let Some(main_id) = self.main_window_id {
-                            if let Some(surf) = self.windows.get(&main_id) {
-                                surf.window.set_minimized(false);
-                                surf.window.focus_window();
-                                surf.window.request_redraw();
-                            }
+                        if let Some(main_id) = self.main_window_id
+                            && let Some(surf) = self.windows.get(&main_id)
+                        {
+                            surf.window.set_minimized(false);
+                            surf.window.focus_window();
+                            surf.window.request_redraw();
                         }
                     }
                     TrayAction::ToggleInboundServer => {
@@ -3067,6 +3285,11 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
 
         let animating = self.connecting.is_some()
             || self.mdns_scanning
+            || self.update_checking
+            || matches!(
+                self.update_dialog,
+                Some(UpdateDialogState::Checking | UpdateDialogState::Downloading { .. })
+            )
             || self.inbound_server.pending_approval_count() > 0
             || self.sessions.iter().any(|s| {
                 s.reconnect.is_some()
@@ -3185,15 +3408,14 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                 if Some(window_id) == self.main_window_id {
                     self.save_main_window_placement();
                 }
-                if let Some((sid, None)) = self.session_id_for_window(window_id) {
-                    if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
-                        if s.auto_resize && s.extended_desktop_supported {
-                            let w = u16::try_from(phys.width.clamp(320, 7680)).unwrap_or(1280);
-                            let h = u16::try_from(phys.height.clamp(240, 4320)).unwrap_or(720);
-                            s.pending_resize =
-                                Some((w, h, Instant::now() + Duration::from_millis(250)));
-                        }
-                    }
+                if let Some((sid, None)) = self.session_id_for_window(window_id)
+                    && let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid)
+                    && s.auto_resize
+                    && s.extended_desktop_supported
+                {
+                    let w = u16::try_from(phys.width.clamp(320, 7680)).unwrap_or(1280);
+                    let h = u16::try_from(phys.height.clamp(240, 4320)).unwrap_or(720);
+                    s.pending_resize = Some((w, h, Instant::now() + Duration::from_millis(250)));
                 }
             }
             WindowEvent::Moved(_) => {
@@ -3210,27 +3432,26 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                 }
             }
             WindowEvent::Focused(false) => {
-                if let Some((sid, _)) = self.session_id_for_window(window_id) {
-                    if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
-                        for tk in s.keyboard.release_all() {
-                            let _ = s.input_tx.try_send(SessionInput::ExtendedKeyEvent {
-                                down: tk.down,
-                                keysym: tk.keysym,
-                                keycode: tk.keycode,
-                            });
-                        }
+                if let Some((sid, _)) = self.session_id_for_window(window_id)
+                    && let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid)
+                {
+                    for tk in s.keyboard.release_all() {
+                        let _ = s.input_tx.try_send(SessionInput::ExtendedKeyEvent {
+                            down: tk.down,
+                            keysym: tk.keysym,
+                            keycode: tk.keycode,
+                        });
                     }
                 }
             }
             WindowEvent::Focused(true) => {
-                if let Some(text) = self.local_clipboard.poll_changed() {
-                    if let Some((sid, _)) = self.session_id_for_window(window_id) {
-                        if let Some(s) = self.sessions.iter().find(|s| s.id == sid) {
-                            if !s.view_only && s.clipboard_config.send_clipboard {
-                                let _ = s.input_tx.try_send(SessionInput::SetClipboardText(text));
-                            }
-                        }
-                    }
+                if let Some(text) = self.local_clipboard.poll_changed()
+                    && let Some((sid, _)) = self.session_id_for_window(window_id)
+                    && let Some(s) = self.sessions.iter().find(|s| s.id == sid)
+                    && !s.view_only
+                    && s.clipboard_config.send_clipboard
+                {
+                    let _ = s.input_tx.try_send(SessionInput::SetClipboardText(text));
                 }
             }
             WindowEvent::RedrawRequested => {

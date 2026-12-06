@@ -245,11 +245,11 @@ impl MasterPasswordVault {
     }
 
     fn enforce_timeout(&mut self) {
-        if let (Some(limit), Some(last)) = (self.timeout, self.last_activity) {
-            if last.elapsed() >= limit {
-                tracing::info!(target: "MasterVault", "Auto-locking master password vault after timeout");
-                self.lock();
-            }
+        if let (Some(limit), Some(last)) = (self.timeout, self.last_activity)
+            && last.elapsed() >= limit
+        {
+            tracing::info!(target: "MasterVault", "Auto-locking master password vault after timeout");
+            self.lock();
         }
     }
 

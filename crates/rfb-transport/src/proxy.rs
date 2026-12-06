@@ -176,13 +176,12 @@ fn detect_system_proxy(target_host: &str) -> ProxyConfig {
     ] {
         if let Ok(val) = std::env::var(var) {
             let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                if let Ok(cfg) = ProxyConfig::parse_setting(trimmed) {
-                    if !matches!(cfg, ProxyConfig::Direct | ProxyConfig::System) {
-                        tracing::info!(target: "Proxy", env = var, "Using system environment proxy");
-                        return cfg;
-                    }
-                }
+            if !trimmed.is_empty()
+                && let Ok(cfg) = ProxyConfig::parse_setting(trimmed)
+                && !matches!(cfg, ProxyConfig::Direct | ProxyConfig::System)
+            {
+                tracing::info!(target: "Proxy", env = var, "Using system environment proxy");
+                return cfg;
             }
         }
     }
@@ -190,20 +189,20 @@ fn detect_system_proxy(target_host: &str) -> ProxyConfig {
     // Fallback to OS-native WinHTTP (WPAD / PAC auto-config + Windows manual IE proxy settings).
     let probe_url = format!("https://{target_host}/");
     let win = rfb_hardening::resolve_windows_system_proxy(&probe_url);
-    if let Some(ref bypass) = win.bypass_list {
-        if matches_winhttp_bypass(target_host, bypass) {
-            return ProxyConfig::Direct;
-        }
+    if let Some(ref bypass) = win.bypass_list
+        && matches_winhttp_bypass(target_host, bypass)
+    {
+        return ProxyConfig::Direct;
     }
-    if let Some(ref list) = win.proxy_list {
-        if let Some(cfg) = parse_winhttp_proxy_list(list) {
-            tracing::info!(
-                target: "Proxy",
-                source = ?win.source,
-                "Using Windows WinHTTP/PAC system proxy"
-            );
-            return cfg;
-        }
+    if let Some(ref list) = win.proxy_list
+        && let Some(cfg) = parse_winhttp_proxy_list(list)
+    {
+        tracing::info!(
+            target: "Proxy",
+            source = ?win.source,
+            "Using Windows WinHTTP/PAC system proxy"
+        );
+        return cfg;
     }
     ProxyConfig::Direct
 }
@@ -295,10 +294,10 @@ pub fn parse_winhttp_proxy_list(raw: &str) -> Option<ProxyConfig> {
         } else {
             format!("http://{entry}")
         };
-        if let Ok(cfg) = ProxyConfig::parse_setting(&url) {
-            if !matches!(cfg, ProxyConfig::Direct | ProxyConfig::System) {
-                secure_proxy.get_or_insert(cfg);
-            }
+        if let Ok(cfg) = ProxyConfig::parse_setting(&url)
+            && !matches!(cfg, ProxyConfig::Direct | ProxyConfig::System)
+        {
+            secure_proxy.get_or_insert(cfg);
         }
     }
 
@@ -325,10 +324,10 @@ pub fn matches_winhttp_bypass(target_host: &str, bypass_list: &str) -> bool {
             if host_lower == suffix || host_lower.ends_with(&format!(".{suffix}")) {
                 return true;
             }
-        } else if let Some(prefix) = pat.strip_suffix('*') {
-            if host_lower.starts_with(prefix) {
-                return true;
-            }
+        } else if let Some(prefix) = pat.strip_suffix('*')
+            && host_lower.starts_with(prefix)
+        {
+            return true;
         }
     }
     false

@@ -277,10 +277,10 @@ async fn upgrade_to_tls(
         Err(io_err) => {
             // If TofuCertVerifier recorded a strongly-typed DeviceIdentityChanged / SecurityRejected
             // error, surface that instead of a generic I/O error!
-            if let Ok(mut guard) = cert_verifier.rejection_error.lock() {
-                if let Some(rfb_err) = guard.take() {
-                    return Err(rfb_err);
-                }
+            if let Ok(mut guard) = cert_verifier.rejection_error.lock()
+                && let Some(rfb_err) = guard.take()
+            {
+                return Err(rfb_err);
             }
             Err(RfbError::ProtocolViolation(format!(
                 "VeNCrypt TLS handshake failed: {io_err}"

@@ -28,8 +28,9 @@ pub use storage::{
 };
 pub use thumbnail::{decode_rgba_png, encode_rgba_png, encode_rgba_thumbnail_png};
 pub use updater::{
-    SemVer, SignedUpdateManifest, UpdateArtifact, UpdateManifest, verify_artifact_file,
-    verify_artifact_sha256,
+    ReleaseAssetInfo, SemVer, SignedUpdateManifest, UpdateArtifact, UpdateInstallKind,
+    UpdateManifest, is_trusted_release_url, parse_sha256_sums, select_release_asset,
+    verify_artifact_file, verify_artifact_sha256,
 };
 pub use vnc_file::{
     VncConnectionFile, deobfuscate_vnc_password_hex, format_vnc_file, obfuscate_vnc_password_hex,

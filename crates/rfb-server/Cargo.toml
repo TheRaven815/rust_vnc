@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 description = "Pure-Rust inbound RFB 3.3-3.8 VNC Server (VeNCrypt TLS 1.3, RA256, DXGI/GDI capture, SendInput/SendSAS, Tight/ZRLE/Hextile/CopyRect encoders, RBAC, Privacy Mode, Service+Broker IPC, Inbound Cloud/Code Connect)"
 
 [lints]

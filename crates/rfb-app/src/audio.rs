@@ -282,19 +282,19 @@ impl AudioEngine {
                     }
                 }
                 QemuAudioSampleFormat::U16 => {
-                    for chunk in pcm.chunks_exact(2) {
+                    for chunk in pcm.as_chunks::<2>().0 {
                         let v = u16::from_le_bytes([chunk[0], chunk[1]]);
                         push_sample((f32::from(v) - 32_768.0) / 32_768.0);
                     }
                 }
                 QemuAudioSampleFormat::S16 => {
-                    for chunk in pcm.chunks_exact(2) {
+                    for chunk in pcm.as_chunks::<2>().0 {
                         let v = i16::from_le_bytes([chunk[0], chunk[1]]);
                         push_sample(f32::from(v) / 32_768.0);
                     }
                 }
                 QemuAudioSampleFormat::U32 => {
-                    for chunk in pcm.chunks_exact(4) {
+                    for chunk in pcm.as_chunks::<4>().0 {
                         let v = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                         #[allow(clippy::cast_precision_loss)]
                         let norm = (f64::from(v) - 2_147_483_648.0) / 2_147_483_648.0;
@@ -303,7 +303,7 @@ impl AudioEngine {
                     }
                 }
                 QemuAudioSampleFormat::S32 => {
-                    for chunk in pcm.chunks_exact(4) {
+                    for chunk in pcm.as_chunks::<4>().0 {
                         let v = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                         #[allow(clippy::cast_precision_loss)]
                         let norm = f64::from(v) / 2_147_483_648.0;

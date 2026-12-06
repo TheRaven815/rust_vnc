@@ -398,11 +398,12 @@ impl ClipboardManager {
                 }
             }
             ExtendedClipboardAction::Request { flags } => {
-                if self.config.send_clipboard && (flags & ext::FORMAT_TEXT) != 0 {
-                    if let Some(text) = &self.last_local_text {
-                        let provide = encode_ext_provide_text(text)?;
-                        return Ok((None, Some(ClientMessage::ExtendedCutText(provide))));
-                    }
+                if self.config.send_clipboard
+                    && (flags & ext::FORMAT_TEXT) != 0
+                    && let Some(text) = &self.last_local_text
+                {
+                    let provide = encode_ext_provide_text(text)?;
+                    return Ok((None, Some(ClientMessage::ExtendedCutText(provide))));
                 }
                 Ok((None, None))
             }

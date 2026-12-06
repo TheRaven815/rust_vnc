@@ -378,10 +378,8 @@ impl FileManagerState {
                 let id = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
                 let ok = payload[4] != 0;
                 let msg = String::from_utf8_lossy(&payload[5..]).into_owned();
-                if !ok {
-                    if let Some(item) = self.transfers.iter_mut().find(|t| t.id == id) {
-                        item.status = TransferStatus::Failed(msg.clone());
-                    }
+                if !ok && let Some(item) = self.transfers.iter_mut().find(|t| t.id == id) {
+                    item.status = TransferStatus::Failed(msg.clone());
                 }
                 if !msg.is_empty() {
                     self.status_message = Some(msg);

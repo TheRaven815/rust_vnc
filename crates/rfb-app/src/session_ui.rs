@@ -149,12 +149,11 @@ pub fn render_session_view(
             let full_avail = ui.available_rect_before_wrap();
 
             // In fullscreen mode, reveal floating toolbar only when cursor touches very top 5px edge
-            if session.fullscreen {
-                if let Some(pos) = ctx.pointer_hover_pos() {
-                    if pos.y <= full_avail.top() + 5.0 {
-                        session.reveal_toolbar();
-                    }
-                }
+            if session.fullscreen
+                && let Some(pos) = ctx.pointer_hover_pos()
+                && pos.y <= full_avail.top() + 5.0
+            {
+                session.reveal_toolbar();
             }
 
             if let Some((tex_id, fb_w, fb_h)) = fb_texture {
@@ -1921,11 +1920,10 @@ fn render_file_manager_window(
                     .add(secondary_button(palette, "..").min_size(egui::vec2(34.0, 28.0)))
                     .on_hover_text(t(locale, "Üst klasör", "Parent folder"))
                     .clicked()
+                    && let Some(parent) = session.file_manager.local_dir.parent()
                 {
-                    if let Some(parent) = session.file_manager.local_dir.parent() {
-                        session.file_manager.local_dir = parent.to_path_buf();
-                        session.file_manager.refresh_local();
-                    }
+                    session.file_manager.local_dir = parent.to_path_buf();
+                    session.file_manager.refresh_local();
                 }
                 if ui
                     .add(
@@ -2091,15 +2089,14 @@ fn render_file_manager_window(
                             .min_size(egui::vec2(100.0, 32.0)),
                     )
                     .clicked()
+                    && let Some(ref name) = session.file_manager.selected_remote
                 {
-                    if let Some(ref name) = session.file_manager.selected_remote {
-                        download_entry = session
-                            .file_manager
-                            .remote_entries
-                            .iter()
-                            .find(|e| &e.name == name)
-                            .cloned();
-                    }
+                    download_entry = session
+                        .file_manager
+                        .remote_entries
+                        .iter()
+                        .find(|e| &e.name == name)
+                        .cloned();
                 }
                 ui.add_sized(
                     [130.0, 32.0],
@@ -2225,10 +2222,10 @@ fn render_file_manager_window(
                     .extra_inputs
                     .push(session.file_manager.cancel_transfer(id));
             }
-            if let Some(id) = resume_id {
-                if let Ok(Some(pkt)) = session.file_manager.pump_upload_chunk(id) {
-                    actions.extra_inputs.push(pkt);
-                }
+            if let Some(id) = resume_id
+                && let Ok(Some(pkt)) = session.file_manager.pump_upload_chunk(id)
+            {
+                actions.extra_inputs.push(pkt);
             }
         }
     });
@@ -2565,37 +2562,37 @@ fn draw_remote_cursor_overlay(
         );
     }
 
-    if let Some(shape) = session.remote_cursor_shape.as_ref() {
-        if !shape.is_empty() {
-            if session.cursor_texture.is_none() {
-                let image = egui::ColorImage::from_rgba_premultiplied(
-                    [usize::from(shape.width), usize::from(shape.height)],
-                    &shape.rgba_premultiplied,
-                );
-                session.cursor_texture = Some(ctx.load_texture(
-                    format!("remote_cursor_{}", session.id),
-                    image,
-                    egui::TextureOptions::NEAREST,
-                ));
-            }
-            if let Some(tex) = session.cursor_texture.as_ref() {
-                let scale_x = layout.image_rect.width() / layout.crop_size.0.max(1.0);
-                let scale_y = layout.image_rect.height() / layout.crop_size.1.max(1.0);
-                let draw_w = f32::from(shape.width) * scale_x;
-                let draw_h = f32::from(shape.height) * scale_y;
-                let top_left = egui::pos2(
-                    cursor_pos.x - f32::from(shape.hotspot_x) * scale_x,
-                    cursor_pos.y - f32::from(shape.hotspot_y) * scale_y,
-                );
-                let cursor_rect = egui::Rect::from_min_size(top_left, egui::vec2(draw_w, draw_h));
-                painter.image(
-                    tex.id(),
-                    cursor_rect,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    egui::Color32::WHITE,
-                );
-                return;
-            }
+    if let Some(shape) = session.remote_cursor_shape.as_ref()
+        && !shape.is_empty()
+    {
+        if session.cursor_texture.is_none() {
+            let image = egui::ColorImage::from_rgba_premultiplied(
+                [usize::from(shape.width), usize::from(shape.height)],
+                &shape.rgba_premultiplied,
+            );
+            session.cursor_texture = Some(ctx.load_texture(
+                format!("remote_cursor_{}", session.id),
+                image,
+                egui::TextureOptions::NEAREST,
+            ));
+        }
+        if let Some(tex) = session.cursor_texture.as_ref() {
+            let scale_x = layout.image_rect.width() / layout.crop_size.0.max(1.0);
+            let scale_y = layout.image_rect.height() / layout.crop_size.1.max(1.0);
+            let draw_w = f32::from(shape.width) * scale_x;
+            let draw_h = f32::from(shape.height) * scale_y;
+            let top_left = egui::pos2(
+                cursor_pos.x - f32::from(shape.hotspot_x) * scale_x,
+                cursor_pos.y - f32::from(shape.hotspot_y) * scale_y,
+            );
+            let cursor_rect = egui::Rect::from_min_size(top_left, egui::vec2(draw_w, draw_h));
+            painter.image(
+                tex.id(),
+                cursor_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+            return;
         }
     }
 

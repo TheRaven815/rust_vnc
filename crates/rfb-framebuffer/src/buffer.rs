@@ -70,7 +70,7 @@ impl FullFramePixelBuffer {
         let byte_len = usize::from(width) * usize::from(height) * 4;
         let mut pixels = vec![0u8; byte_len];
         // Initialize alpha channel to opaque 0xFF.
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px[3] = 0xFF;
         }
         let mut dirty = Region::new();
@@ -93,7 +93,7 @@ impl FullFramePixelBuffer {
         self.height = height;
         self.pixels.clear();
         self.pixels.resize(byte_len, 0);
-        for px in self.pixels.chunks_exact_mut(4) {
+        for px in self.pixels.as_chunks_mut::<4>().0 {
             px[3] = 0xFF;
         }
         self.dirty.clear();
@@ -174,7 +174,7 @@ impl WritableFramebuffer for FullFramePixelBuffer {
     }
 
     fn write_converted_row(&mut self, x: u16, y: u16, pixels: &[u8]) -> Result<(), RfbError> {
-        if pixels.len() % 4 != 0 {
+        if !pixels.len().is_multiple_of(4) {
             return Err(RfbError::ProtocolViolation(
                 "converted row byte length must be a multiple of 4".to_owned(),
             ));
@@ -233,7 +233,10 @@ impl WritableFramebuffer for FullFramePixelBuffer {
         let first_start = usize::from(rect.y) * stride + usize::from(rect.x) * 4;
 
         // Fill first row once, then copy to subsequent rows.
-        for chunk in self.pixels[first_start..first_start + row_bytes].chunks_exact_mut(4) {
+        for chunk in self.pixels[first_start..first_start + row_bytes]
+            .as_chunks_mut::<4>()
+            .0
+        {
             chunk.copy_from_slice(&pixel);
         }
         for row in 1..usize::from(rect.height) {

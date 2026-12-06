@@ -204,11 +204,13 @@ fn decode_single_tile(
             let raw = reader.read_exact(tile_count * cpixel_len)?;
             let conv = fb.converter();
             let cmap = fb.colour_map();
-            for (src, dst) in raw
-                .chunks_exact(cpixel_len)
-                .zip(tile_pixels[..tile_count * 4].chunks_exact_mut(4))
-            {
-                dst.copy_from_slice(&cpixel.convert(src, conv, cmap));
+            for (src, dst) in raw.chunks_exact(cpixel_len).zip(
+                tile_pixels[..tile_count * 4]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut(),
+            ) {
+                *dst = cpixel.convert(src, conv, cmap);
             }
             write_tile_rows(tile_rect, &tile_pixels[..tile_count * 4], fb)
         }
@@ -242,7 +244,10 @@ fn decode_single_tile(
                 let raw = reader.read_exact(cpixel_len)?;
                 let px = cpixel.convert(raw, fb.converter(), fb.colour_map());
                 let run = reader.read_rle_length(tile_count - written)?;
-                for dst in tile_pixels[written * 4..(written + run) * 4].chunks_exact_mut(4) {
+                for dst in tile_pixels[written * 4..(written + run) * 4]
+                    .as_chunks_mut::<4>()
+                    .0
+                {
                     dst.copy_from_slice(&px);
                 }
                 written += run;
@@ -358,7 +363,10 @@ fn decode_palette_rle_tile(
         } else {
             1
         };
-        for dst in tile_pixels[written * 4..(written + run) * 4].chunks_exact_mut(4) {
+        for dst in tile_pixels[written * 4..(written + run) * 4]
+            .as_chunks_mut::<4>()
+            .0
+        {
             dst.copy_from_slice(&px);
         }
         written += run;

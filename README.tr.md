@@ -12,7 +12,7 @@
 <br />
 
 [![CI](https://github.com/TheRaven815/rust_vnc/actions/workflows/ci.yml/badge.svg)](https://github.com/TheRaven815/rust_vnc/actions/workflows/ci.yml)
-[![Rust 1.85+](https://img.shields.io/badge/Rust-1.85%2B%20(Edition%202024)-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Rust 1.89+](https://img.shields.io/badge/Rust-1.85%2B%20(Edition%202024)-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Lisans: MIT OR Apache-2.0](https://img.shields.io/badge/Lisans-MIT%20OR%20Apache--2.0-10B981.svg)](LICENSE-MIT)
 [![Güvenli Bellek](https://img.shields.io/badge/Core-forbid(unsafe__code)-0EA5E9)](Cargo.toml)
 [![Platformlar](https://img.shields.io/badge/Platformlar-Windows%20%7C%20Linux%20%7C%20macOS-475569)](#hızlı-başlangıç)
@@ -117,7 +117,7 @@
 ## Hızlı Başlangıç
 
 ### Gereksinimler
-- **Rust `1.85+`** (Edition 2024) — [rustup.rs](https://rustup.rs/) üzerinden kurabilirsiniz.
+- **Rust `1.89+`** (Edition 2024) — [rustup.rs](https://rustup.rs/) üzerinden kurabilirsiniz.
 - Varsayılan derleme için ek C/C++ aracı gerekmez (`cargo build` doğrudan çalışır).
 
 ### İstemciyi Derleme ve Çalıştırma (`rustvnc`)

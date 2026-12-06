@@ -5,6 +5,7 @@
 //! - Anti-rollback and expiration timestamps (`expires_unix`) prevent replay attacks.
 //! - Artifact URLs must use `https://` and downloaded binaries are verified against SHA-256.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -235,12 +236,12 @@ pub fn verify_artifact_file(
         hasher.update(&buf[..n]);
         total = total.saturating_add(u64::try_from(n).unwrap_or(0));
     }
-    if let Some(exp) = expected_size {
-        if total != exp {
-            return Err(ConfigError::InvalidSignature(format!(
-                "artifact byte size mismatch: expected {exp}, got {total}"
-            )));
-        }
+    if let Some(exp) = expected_size
+        && total != exp
+    {
+        return Err(ConfigError::InvalidSignature(format!(
+            "artifact byte size mismatch: expected {exp}, got {total}"
+        )));
     }
     let actual = hex::encode(hasher.finalize());
     if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
@@ -250,6 +251,183 @@ pub fn verify_artifact_file(
         )));
     }
     Ok(actual)
+}
+
+/// Strategy used to apply a verified downloaded update artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateInstallKind {
+    /// Replace the running portable `.exe` in place after exit (Windows).
+    WindowsPortableExe,
+    /// Launch the Windows Installer `.msi` package (`msiexec /i`).
+    WindowsMsi,
+    /// Verified archive/binary saved for manual extraction or external install.
+    ManualArchive,
+}
+
+/// Metadata for an asset published on a GitHub Release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseAssetInfo {
+    /// Exact asset filename (e.g., `"rustvnc-v0.2.0-x86_64-windows.exe"`).
+    pub name: String,
+    /// Direct HTTPS download URL.
+    pub download_url: String,
+    /// Asset byte length reported by GitHub Releases.
+    pub size_bytes: u64,
+}
+
+/// Parses a standard `SHA256SUMS.txt` file (`<64-hex-sha256>  <filename>`) into a filename -> digest map.
+///
+/// Blank lines, `#` comments, and optional leading `*` binary markers are handled gracefully.
+#[must_use]
+pub fn parse_sha256_sums(raw: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim().trim_start_matches('\u{feff}');
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Some(rest) = trimmed.get(hash.len()..) else {
+            continue;
+        };
+        let filename = rest.trim().trim_start_matches('*');
+        if !filename.is_empty() {
+            out.insert(filename.to_owned(), hash.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// Returns `true` when `url` is an `https://` URL targeting an official GitHub release host.
+#[must_use]
+pub fn is_trusted_release_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "github.com"
+            | "api.github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+    )
+}
+
+fn has_ext(name: &str, ext: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+/// Selects the best matching release asset for `target_os` (`"windows"`, `"linux"`, `"macos"`)
+/// and installation preference (`prefer_msi` on Windows when installed under `Program Files`).
+#[must_use]
+pub fn select_release_asset(
+    assets: &[ReleaseAssetInfo],
+    target_os: &str,
+    prefer_msi: bool,
+) -> Option<(ReleaseAssetInfo, UpdateInstallKind)> {
+    let valid: Vec<&ReleaseAssetInfo> = assets
+        .iter()
+        .filter(|a| is_trusted_release_url(&a.download_url))
+        .collect();
+
+    if target_os.eq_ignore_ascii_case("windows") {
+        let find_msi = || {
+            valid
+                .iter()
+                .find(|a| {
+                    let n = a.name.to_ascii_lowercase();
+                    n.contains("rustvnc") && has_ext(&a.name, "msi")
+                })
+                .copied()
+        };
+        let find_exe = || {
+            valid
+                .iter()
+                .find(|a| {
+                    let n = a.name.to_ascii_lowercase();
+                    n.starts_with("rustvnc-")
+                        && !n.contains("server")
+                        && n.contains("windows")
+                        && has_ext(&a.name, "exe")
+                })
+                .copied()
+                .or_else(|| {
+                    valid
+                        .iter()
+                        .find(|a| {
+                            let n = a.name.to_ascii_lowercase();
+                            n.contains("rustvnc")
+                                && !n.contains("server")
+                                && has_ext(&a.name, "exe")
+                        })
+                        .copied()
+                })
+        };
+        let find_zip = || {
+            valid
+                .iter()
+                .find(|a| {
+                    let n = a.name.to_ascii_lowercase();
+                    n.contains("rustvnc") && n.contains("windows") && has_ext(&a.name, "zip")
+                })
+                .copied()
+        };
+
+        if prefer_msi {
+            if let Some(a) = find_msi() {
+                return Some((a.clone(), UpdateInstallKind::WindowsMsi));
+            }
+            if let Some(a) = find_exe() {
+                return Some((a.clone(), UpdateInstallKind::WindowsPortableExe));
+            }
+        } else {
+            if let Some(a) = find_exe() {
+                return Some((a.clone(), UpdateInstallKind::WindowsPortableExe));
+            }
+            if let Some(a) = find_msi() {
+                return Some((a.clone(), UpdateInstallKind::WindowsMsi));
+            }
+        }
+        return find_zip().map(|a| (a.clone(), UpdateInstallKind::ManualArchive));
+    }
+
+    if target_os.eq_ignore_ascii_case("linux") {
+        return valid
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.contains("linux") && (n.ends_with(".tar.gz") || has_ext(&a.name, "appimage"))
+            })
+            .copied()
+            .map(|a| (a.clone(), UpdateInstallKind::ManualArchive));
+    }
+
+    if target_os.eq_ignore_ascii_case("macos") {
+        return valid
+            .iter()
+            .find(|a| has_ext(&a.name, "dmg"))
+            .copied()
+            .map(|a| (a.clone(), UpdateInstallKind::ManualArchive));
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -316,5 +494,68 @@ mod tests {
             Err(ConfigError::InvalidValue { .. })
         ));
         Ok(())
+    }
+
+    #[test]
+    fn parse_sha256_sums_and_select_windows_release_assets() {
+        let digest_exe = "a".repeat(64);
+        let digest_msi = "b".repeat(64);
+        let raw = format!(
+            "\u{feff}# release checksums\n{digest_exe}  rustvnc-v0.2.0-x86_64-windows.exe\n{digest_msi} *rustvnc-v0.2.0-x64.msi\ninvalid line\n"
+        );
+        let map = parse_sha256_sums(&raw);
+        assert_eq!(
+            map.get("rustvnc-v0.2.0-x86_64-windows.exe")
+                .map(String::as_str),
+            Some(digest_exe.as_str())
+        );
+        assert_eq!(
+            map.get("rustvnc-v0.2.0-x64.msi").map(String::as_str),
+            Some(digest_msi.as_str())
+        );
+
+        assert!(is_trusted_release_url(
+            "https://github.com/TheRaven815/rust_vnc/releases/download/v0.2.0/rustvnc.exe"
+        ));
+        assert!(is_trusted_release_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/123"
+        ));
+        assert!(!is_trusted_release_url(
+            "http://github.com/TheRaven815/rust_vnc/releases/download/v0.2.0/rustvnc.exe"
+        ));
+        assert!(!is_trusted_release_url(
+            "https://evil.example.com/rustvnc.exe"
+        ));
+        assert!(!is_trusted_release_url(
+            "https://github.com@evil.example.com/a.exe"
+        ));
+
+        let assets = vec![
+            ReleaseAssetInfo {
+                name: "rustvnc-server-v0.2.0-x86_64-windows.exe".to_owned(),
+                download_url: "https://github.com/TheRaven815/rust_vnc/releases/download/v0.2.0/rustvnc-server-v0.2.0-x86_64-windows.exe".to_owned(),
+                size_bytes: 5_000_000,
+            },
+            ReleaseAssetInfo {
+                name: "rustvnc-v0.2.0-x86_64-windows.exe".to_owned(),
+                download_url: "https://github.com/TheRaven815/rust_vnc/releases/download/v0.2.0/rustvnc-v0.2.0-x86_64-windows.exe".to_owned(),
+                size_bytes: 12_000_000,
+            },
+            ReleaseAssetInfo {
+                name: "rustvnc-v0.2.0-x64.msi".to_owned(),
+                download_url: "https://github.com/TheRaven815/rust_vnc/releases/download/v0.2.0/rustvnc-v0.2.0-x64.msi".to_owned(),
+                size_bytes: 14_000_000,
+            },
+        ];
+
+        let (portable, kind_p) =
+            select_release_asset(&assets, "windows", false).unwrap_or_else(|| panic!("portable"));
+        assert_eq!(portable.name, "rustvnc-v0.2.0-x86_64-windows.exe");
+        assert_eq!(kind_p, UpdateInstallKind::WindowsPortableExe);
+
+        let (msi, kind_m) =
+            select_release_asset(&assets, "windows", true).unwrap_or_else(|| panic!("msi"));
+        assert_eq!(msi.name, "rustvnc-v0.2.0-x64.msi");
+        assert_eq!(kind_m, UpdateInstallKind::WindowsMsi);
     }
 }

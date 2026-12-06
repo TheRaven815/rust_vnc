@@ -1,8 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  WiX v4 MSI installer definition for RustVNC Viewer (P7.4).
+  WiX v4 MSI installer definition for RustVNC Viewer & Inbound Server (P7.4).
   Build with:
-    wix build packaging/windows/main.wxs -d Version=0.1.0 -d BinaryPath=target/release/rustvnc.exe -o dist/rustvnc-0.1.0-x64.msi
+    wix build packaging/windows/main.wxs \
+      -d Version=0.1.0 \
+      -d BinaryPath=target/release/rustvnc.exe \
+      -d ServerBinaryPath=target/release/rustvnc-server.exe \
+      -d IconPath=packaging/windows/rustvnc.ico \
+      -o dist/rustvnc-v0.1.0-x64.msi
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package
@@ -13,6 +18,9 @@
       Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
     <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="RustVncIcon" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="RustVncIcon" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="RustVNC Viewer" />
@@ -43,19 +51,24 @@
         </RegistryKey>
       </Component>
 
+      <Component Id="ServerExecutable" Guid="C9D25F3B-0E84-4A3C-B25F-429A8E7D31A5">
+        <File Id="RustVncServerExe" Source="$(var.ServerBinaryPath)" KeyPath="yes" />
+      </Component>
+
       <Component Id="StartMenuShortcut" Directory="ApplicationProgramsFolder" Guid="E49A2F7B-6C15-4D83-8B92-540F3A7E1C6D">
         <Shortcut
             Id="ApplicationStartMenuShortcut"
             Name="RustVNC Viewer"
             Description="Pure-Rust Cross-Platform VNC Viewer"
             Target="[#RustVncExe]"
-            WorkingDirectory="INSTALLFOLDER" />
+            WorkingDirectory="INSTALLFOLDER"
+            Icon="RustVncIcon" />
         <RemoveFolder Id="CleanUpShortCut" Directory="ApplicationProgramsFolder" On="uninstall" />
         <RegistryValue Root="HKCU" Key="Software\RustVNC\Viewer" Name="installed" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </ComponentGroup>
 
-    <Feature Id="MainApplication" Title="RustVNC Viewer" Level="1">
+    <Feature Id="MainApplication" Title="RustVNC Viewer &amp; Server" Level="1">
       <ComponentGroupRef Id="ProductComponents" />
     </Feature>
   </Package>

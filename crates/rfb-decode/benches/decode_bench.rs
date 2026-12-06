@@ -71,7 +71,7 @@ fn build_zrle_frame(w: u16, h: u16) -> Vec<u8> {
         while x < w {
             let tw = (w - x).min(64);
             let total_px = usize::from(tw) * usize::from(th);
-            if tile_idx % 2 == 0 {
+            if tile_idx.is_multiple_of(2) {
                 // Solid tile (3-byte CPIXEL)
                 tiles.push(1);
                 tiles.extend_from_slice(&[28, 34, 46]);

@@ -74,15 +74,14 @@ pub fn parse_target(target: &str, default_port: u16) -> Result<(String, u16), Rf
     }
 
     // Explicit `host::port` syntax (always literal port, never display offset).
-    if let Some((host, port_str)) = trimmed.rsplit_once("::") {
-        if !host.is_empty()
-            && !host.contains(':')
-            && !port_str.contains(':')
-            && !port_str.is_empty()
-        {
-            let port = parse_port(port_str)?;
-            return Ok((host.to_owned(), port));
-        }
+    if let Some((host, port_str)) = trimmed.rsplit_once("::")
+        && !host.is_empty()
+        && !host.contains(':')
+        && !port_str.contains(':')
+        && !port_str.is_empty()
+    {
+        let port = parse_port(port_str)?;
+        return Ok((host.to_owned(), port));
     }
 
     // Bare IPv6 address (contains multiple colons without brackets) -> use default port.

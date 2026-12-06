@@ -216,7 +216,12 @@ impl ColorConverter {
 
         match self.fast_path {
             FastPath::Passthrough32 => {
-                for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                for (s, d) in src
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+                {
                     d[0] = s[0];
                     d[1] = s[1];
                     d[2] = s[2];
@@ -224,7 +229,12 @@ impl ColorConverter {
                 }
             }
             FastPath::SwapRb32 => {
-                for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                for (s, d) in src
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+                {
                     d[0] = s[2];
                     d[1] = s[1];
                     d[2] = s[0];
@@ -233,19 +243,25 @@ impl ColorConverter {
             }
             FastPath::Rgb565Le => {
                 let order = self.dst_order;
-                for (s, d) in src.chunks_exact(2).zip(dst.chunks_exact_mut(4)) {
+                for (s, d) in src
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+                {
                     let v = u16::from_le_bytes([s[0], s[1]]);
                     let r = LUT_5BIT[usize::from((v >> 11) & 0x1F)];
                     let g = LUT_6BIT[usize::from((v >> 5) & 0x3F)];
                     let b = LUT_5BIT[usize::from(v & 0x1F)];
-                    let px = order.pack_rgb(r, g, b);
-                    d.copy_from_slice(&px);
+                    *d = order.pack_rgb(r, g, b);
                 }
             }
             FastPath::Generic => {
-                for (s, d) in src.chunks_exact(bpp).zip(dst.chunks_exact_mut(4)) {
-                    let px = self.convert_pixel(s, colour_map);
-                    d.copy_from_slice(&px);
+                for (s, d) in src
+                    .chunks_exact(bpp)
+                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    *d = self.convert_pixel(s, colour_map);
                 }
             }
         }

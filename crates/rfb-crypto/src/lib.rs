@@ -362,7 +362,7 @@ mod tests {
         let key = Md5::digest(&shared_padded);
         let cipher = Aes128::new_from_slice(&key)
             .map_err(|_| RfbError::ProtocolViolation("bad aes key".to_owned()))?;
-        for chunk in enc.chunks_exact_mut(16) {
+        for chunk in enc.as_chunks_mut::<16>().0 {
             cipher.decrypt_block(AesBlock::from_mut_slice(chunk));
         }
 

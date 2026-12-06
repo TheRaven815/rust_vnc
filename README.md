@@ -12,7 +12,7 @@
 <br />
 
 [![CI](https://github.com/TheRaven815/rust_vnc/actions/workflows/ci.yml/badge.svg)](https://github.com/TheRaven815/rust_vnc/actions/workflows/ci.yml)
-[![Rust 1.85+](https://img.shields.io/badge/Rust-1.85%2B%20(Edition%202024)-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Rust 1.89+](https://img.shields.io/badge/Rust-1.85%2B%20(Edition%202024)-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-10B981.svg)](LICENSE-MIT)
 [![Unsafe Code](https://img.shields.io/badge/Core-forbid(unsafe__code)-0EA5E9)](Cargo.toml)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux%20%7C%20macOS-475569)](#quick-start)
@@ -117,7 +117,7 @@
 ## Quick Start
 
 ### Prerequisites
-- **Rust `1.85+`** (Edition 2024) — install via [rustup.rs](https://rustup.rs/)
+- **Rust `1.89+`** (Edition 2024) — install via [rustup.rs](https://rustup.rs/)
 - No C/C++ build dependencies required for default builds (`cargo build` works out of the box).
 
 ### Build & Run the Viewer (`rustvnc`)

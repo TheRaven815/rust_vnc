@@ -49,8 +49,13 @@ pub(crate) fn decode_jpeg_into_rect(
         for dy in 0..rect.height {
             let src_start = usize::from(dy) * row_rgb_len;
             let src_row = &pixels[src_start..src_start + row_rgb_len];
-            for (src_px, dst_px) in src_row.chunks_exact(3).zip(row_out.chunks_exact_mut(4)) {
-                dst_px.copy_from_slice(&order.pack_rgb(src_px[0], src_px[1], src_px[2]));
+            for (src_px, dst_px) in src_row
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(row_out.as_chunks_mut::<4>().0.iter_mut())
+            {
+                *dst_px = order.pack_rgb(src_px[0], src_px[1], src_px[2]);
             }
             fb.write_converted_row(rect.x, rect.y + dy, &row_out)?;
         }
@@ -58,8 +63,11 @@ pub(crate) fn decode_jpeg_into_rect(
         for dy in 0..rect.height {
             let src_start = usize::from(dy) * w;
             let src_row = &pixels[src_start..src_start + w];
-            for (&luma, dst_px) in src_row.iter().zip(row_out.chunks_exact_mut(4)) {
-                dst_px.copy_from_slice(&order.pack_rgb(luma, luma, luma));
+            for (&luma, dst_px) in src_row
+                .iter()
+                .zip(row_out.as_chunks_mut::<4>().0.iter_mut())
+            {
+                *dst_px = order.pack_rgb(luma, luma, luma);
             }
             fb.write_converted_row(rect.x, rect.y + dy, &row_out)?;
         }

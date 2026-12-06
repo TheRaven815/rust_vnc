@@ -430,7 +430,7 @@ impl SharedFramebuffer {
     pub fn new(width: u16, height: u16, order: OutputPixelOrder) -> Self {
         let len = usize::from(width) * usize::from(height) * 4;
         let mut pixels = vec![0u8; len];
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px[3] = 0xFF;
         }
         let mut dirty = Region::new();
@@ -513,7 +513,7 @@ impl SharedFramebuffer {
         let guard = self.inner.lock().ok()?;
         let mut rgba = guard.pixels.clone();
         if guard.order == OutputPixelOrder::Bgra8 {
-            for px in rgba.chunks_exact_mut(4) {
+            for px in rgba.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
             }
         }
@@ -1362,16 +1362,16 @@ async fn handle_non_pointer_input(
             if state.view_only {
                 return Ok(());
             }
-            if state.caps.qemu_extended_key_event {
-                if let Some(code) = keycode {
-                    ClientMessage::QemuExtendedKeyEvent {
-                        down,
-                        keysym,
-                        keycode: code,
-                    }
-                    .encode(out_buf)?;
-                    return stream.write_and_flush(out_buf).await;
+            if state.caps.qemu_extended_key_event
+                && let Some(code) = keycode
+            {
+                ClientMessage::QemuExtendedKeyEvent {
+                    down,
+                    keysym,
+                    keycode: code,
                 }
+                .encode(out_buf)?;
+                return stream.write_and_flush(out_buf).await;
             }
             ClientMessage::KeyEvent { down, key: keysym }.encode(out_buf)?;
             stream.write_and_flush(out_buf).await
@@ -1852,7 +1852,7 @@ async fn handle_server_message(
                 .read_vec_bounded(count * 6, MAX_COLOUR_MAP_ENTRIES * 6, "SetColourMapEntries")
                 .await?;
             let mut colours = Vec::with_capacity(count);
-            for chunk in raw.chunks_exact(6) {
+            for chunk in raw.as_chunks::<6>().0 {
                 colours.push(ColourMapEntry {
                     red: u16::from_be_bytes([chunk[0], chunk[1]]),
                     green: u16::from_be_bytes([chunk[2], chunk[3]]),
@@ -1975,11 +1975,11 @@ async fn handle_server_message(
                     payload[0], payload[1], payload[2], payload[3], payload[4], payload[5],
                     payload[6], payload[7],
                 ]);
-                if let Some((expected_seq, sent_at)) = state.in_flight_fence {
-                    if seq == expected_seq {
-                        state.in_flight_fence = None;
-                        state.qual_selector.record_rtt(sent_at.elapsed());
-                    }
+                if let Some((expected_seq, sent_at)) = state.in_flight_fence
+                    && seq == expected_seq
+                {
+                    state.in_flight_fence = None;
+                    state.qual_selector.record_rtt(sent_at.elapsed());
                 }
             }
             Ok(())

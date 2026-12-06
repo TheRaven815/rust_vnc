@@ -113,35 +113,38 @@ impl BlankablePixelBuffer {
     ) -> CapturedFrame {
         let len = usize::from(width) * usize::from(height) * 4;
         let mut pixels = vec![0u8; len];
-        if let Some((cw, ch, ref img)) = self.custom_rgba {
-            if cw > 0 && ch > 0 && width > 0 && height > 0 {
-                let dst_w = usize::from(width);
-                let dst_h = usize::from(height);
-                let src_w = usize::from(cw);
-                let src_h = usize::from(ch);
-                for dy in 0..dst_h {
-                    let sy = (dy * src_h) / dst_h;
-                    for dx in 0..dst_w {
-                        let sx = (dx * src_w) / dst_w;
-                        let sp = (sy * src_w + sx) * 4;
-                        let dp = (dy * dst_w + dx) * 4;
-                        let px = order.pack_rgb(img[sp], img[sp + 1], img[sp + 2]);
-                        pixels[dp..dp + 4].copy_from_slice(&px);
-                    }
+        if let Some((cw, ch, ref img)) = self.custom_rgba
+            && cw > 0
+            && ch > 0
+            && width > 0
+            && height > 0
+        {
+            let dst_w = usize::from(width);
+            let dst_h = usize::from(height);
+            let src_w = usize::from(cw);
+            let src_h = usize::from(ch);
+            for dy in 0..dst_h {
+                let sy = (dy * src_h) / dst_h;
+                for dx in 0..dst_w {
+                    let sx = (dx * src_w) / dst_w;
+                    let sp = (sy * src_w + sx) * 4;
+                    let dp = (dy * dst_w + dx) * 4;
+                    let px = order.pack_rgb(img[sp], img[sp + 1], img[sp + 2]);
+                    pixels[dp..dp + 4].copy_from_slice(&px);
                 }
-                return CapturedFrame {
-                    width,
-                    height,
-                    order,
-                    pixels,
-                    move_rects: Vec::new(),
-                    dirty_rects: vec![Rect::new(0, 0, width, height)],
-                };
             }
+            return CapturedFrame {
+                width,
+                height,
+                order,
+                pixels,
+                move_rects: Vec::new(),
+                dirty_rects: vec![Rect::new(0, 0, width, height)],
+            };
         }
 
         let fill = order.pack_rgb(self.blank_rgb[0], self.blank_rgb[1], self.blank_rgb[2]);
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&fill);
         }
         CapturedFrame {
@@ -194,7 +197,7 @@ pub fn decode_privacy_jpeg_rgba(jpeg_bytes: &[u8]) -> Result<(u16, u16, Vec<u8>)
 
     let mut rgba = Vec::with_capacity(pixel_count.saturating_mul(4));
     if pixels.len() >= pixel_count.saturating_mul(3) {
-        for px in pixels.chunks_exact(3).take(pixel_count) {
+        for px in pixels.as_chunks::<3>().0.iter().take(pixel_count) {
             rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
         }
     } else if pixels.len() == pixel_count {
@@ -301,7 +304,7 @@ impl PrivacyController {
                 match load_privacy_jpeg_file_rgba(p) {
                     Ok((w, h, rgba)) => {
                         let mut bgra = Vec::with_capacity(rgba.len());
-                        for px in rgba.chunks_exact(4) {
+                        for px in rgba.as_chunks::<4>().0 {
                             bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
                         }
                         Some((i32::from(w), i32::from(h), bgra))
@@ -317,10 +320,10 @@ impl PrivacyController {
                 .spawn(move || {
                     run_windows_privacy_curtain(&stop, curtain_rgb, decoded_bgra);
                 });
-        } else if let Ok(mut guard) = self.curtain_stop.lock() {
-            if let Some(prev) = guard.take() {
-                prev.store(true, Ordering::SeqCst);
-            }
+        } else if let Ok(mut guard) = self.curtain_stop.lock()
+            && let Some(prev) = guard.take()
+        {
+            prev.store(true, Ordering::SeqCst);
         }
     }
 

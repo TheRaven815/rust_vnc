@@ -64,10 +64,10 @@ impl LocalClipboard {
     /// Applies remote clipboard text to the OS clipboard and records it to suppress echo loops.
     pub fn apply_remote_text(&mut self, text: &str) {
         self.last_seen_text = Some(text.to_owned());
-        if let Some(cb) = self.inner.as_mut() {
-            if let Err(err) = cb.set_text(text.to_owned()) {
-                tracing::debug!(target: "Clipboard", %err, "Failed to update local OS clipboard");
-            }
+        if let Some(cb) = self.inner.as_mut()
+            && let Err(err) = cb.set_text(text.to_owned())
+        {
+            tracing::debug!(target: "Clipboard", %err, "Failed to update local OS clipboard");
         }
     }
 }

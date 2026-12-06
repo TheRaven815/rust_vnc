@@ -212,10 +212,10 @@ pub fn write_redacted_diagnostics_zip(
     input: &DiagnosticsBundleInput,
 ) -> Result<usize, ConfigError> {
     let bytes = build_redacted_diagnostics_zip(input)?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
     }
     std::fs::write(path, &bytes)?;
     Ok(bytes.len())

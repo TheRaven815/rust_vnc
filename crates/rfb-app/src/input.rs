@@ -118,17 +118,17 @@ impl KeyboardState {
         // 2. NumLock-affected Numpad keys (`0..=9`, `.`, `,`):
         //    Resolve using local OS logical_key so behavior ALWAYS matches local NumLock LED,
         //    never inverting when remote NumLock differs (WayVNC/Linux vs Windows).
-        if is_numlock_numpad_key(physical, location) {
-            if let Some((keysym, keycode)) = resolve_numlock_numpad(physical, logical) {
-                if down {
-                    self.pressed.insert(physical, (keysym, keycode));
-                }
-                return vec![TranslatedKey {
-                    down,
-                    keysym,
-                    keycode,
-                }];
+        if is_numlock_numpad_key(physical, location)
+            && let Some((keysym, keycode)) = resolve_numlock_numpad(physical, logical)
+        {
+            if down {
+                self.pressed.insert(physical, (keysym, keycode));
             }
+            return vec![TranslatedKey {
+                down,
+                keysym,
+                keycode,
+            }];
         }
 
         // 3. Standard logical key resolution (named keys, ASCII, Turkish/Unicode).
@@ -568,10 +568,10 @@ fn logical_key_to_keysym(key: &Key, location: KeyLocation) -> Option<u32> {
             if chars.next().is_some() {
                 return None;
             }
-            if location == KeyLocation::Numpad {
-                if let Some(kp) = map_numpad_char(ch) {
-                    return named_key_to_keysym(kp);
-                }
+            if location == KeyLocation::Numpad
+                && let Some(kp) = map_numpad_char(ch)
+            {
+                return named_key_to_keysym(kp);
             }
             char_to_keysym(ch)
         }

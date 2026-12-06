@@ -154,10 +154,8 @@ pub fn format_vnc_file(file: &VncConnectionFile, include_obfuscated_password: bo
     if let Some(user) = &file.username {
         let _ = writeln!(out, "UserName={user}");
     }
-    if include_obfuscated_password {
-        if let Some(pw) = &file.password {
-            let _ = writeln!(out, "Password={}", obfuscate_vnc_password_hex(pw.as_str()));
-        }
+    if include_obfuscated_password && let Some(pw) = &file.password {
+        let _ = writeln!(out, "Password={}", obfuscate_vnc_password_hex(pw.as_str()));
     }
 
     out.push_str("\n[Options]\n");

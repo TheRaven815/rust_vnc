@@ -222,6 +222,16 @@ impl ConfigRegistry {
                 ConfigValue::Bool(true),
             ),
             (
+                "CheckUpdatesOnStartup",
+                ParamSpec {
+                    kind: ConfigKind::Bool,
+                    description: "Automatically check GitHub Releases for newer versions on startup",
+                    int_range: None,
+                    allowed_strings: None,
+                },
+                ConfigValue::Bool(true),
+            ),
+            (
                 "SecurityTypes",
                 ParamSpec {
                     kind: ConfigKind::StringList,
@@ -280,17 +290,17 @@ impl ConfigRegistry {
             .ok_or_else(|| ConfigError::UnknownParameter(key.to_owned()))?;
         validate_value(key, spec, &value)?;
 
-        if let Some(existing) = self.entries.get(key) {
-            if priority < existing.priority {
-                tracing::debug!(
-                    target: "ConfigRegistry",
-                    %key,
-                    attempted = ?priority,
-                    current = ?existing.priority,
-                    "Ignoring lower-priority config override"
-                );
-                return Ok(false);
-            }
+        if let Some(existing) = self.entries.get(key)
+            && priority < existing.priority
+        {
+            tracing::debug!(
+                target: "ConfigRegistry",
+                %key,
+                attempted = ?priority,
+                current = ?existing.priority,
+                "Ignoring lower-priority config override"
+            );
+            return Ok(false);
         }
 
         self.entries.insert(
@@ -395,21 +405,21 @@ fn validate_value(key: &str, spec: &ParamSpec, val: &ConfigValue) -> Result<(), 
             reason: format!("expected {:?}, got {:?}", spec.kind, val.kind()),
         });
     }
-    if let (Some((min, max)), ConfigValue::Int(n)) = (spec.int_range, val) {
-        if *n < min || *n > max {
-            return Err(ConfigError::InvalidValue {
-                key: key.to_owned(),
-                reason: format!("{n} is outside allowed range {min}..={max}"),
-            });
-        }
+    if let (Some((min, max)), ConfigValue::Int(n)) = (spec.int_range, val)
+        && (*n < min || *n > max)
+    {
+        return Err(ConfigError::InvalidValue {
+            key: key.to_owned(),
+            reason: format!("{n} is outside allowed range {min}..={max}"),
+        });
     }
-    if let (Some(allowed), ConfigValue::String(s)) = (spec.allowed_strings, val) {
-        if !allowed.iter().any(|opt| opt.eq_ignore_ascii_case(s)) {
-            return Err(ConfigError::InvalidValue {
-                key: key.to_owned(),
-                reason: format!("'{s}' is not one of {allowed:?}"),
-            });
-        }
+    if let (Some(allowed), ConfigValue::String(s)) = (spec.allowed_strings, val)
+        && !allowed.iter().any(|opt| opt.eq_ignore_ascii_case(s))
+    {
+        return Err(ConfigError::InvalidValue {
+            key: key.to_owned(),
+            reason: format!("'{s}' is not one of {allowed:?}"),
+        });
     }
     Ok(())
 }

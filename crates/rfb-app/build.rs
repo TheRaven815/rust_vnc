@@ -36,55 +36,97 @@ fn main() {
         println!("cargo:rustc-link-arg-bin=rustvnc=/MANIFESTINPUT:{clean}");
     }
 
-    // 2. Compile and link Windows `.rc` resource (multi-size `.ico` + `VS_VERSION_INFO`).
-    let rc_path = win_pkg_dir.join("rustvnc.rc");
+    // 2. Compile and link Windows `.rc` resource (multi-size `.ico` + dynamic `VS_VERSION_INFO`).
     let ico_path = win_pkg_dir.join("rustvnc.ico");
-    if rc_path.exists() && ico_path.exists() {
-        if let Ok(out_dir) = std::env::var("OUT_DIR") {
-            let res_path = PathBuf::from(out_dir).join("rustvnc.res");
-            let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-            if let Some(rc_exe) = find_windows_rc(&target_arch) {
-                let mut cmd = Command::new(&rc_exe);
-                cmd.current_dir(&win_pkg_dir)
-                    .arg("/nologo")
-                    .arg("/c")
-                    .arg("65001");
-                if let Some(inc_dir) = find_windows_sdk_um_include(&rc_exe) {
-                    cmd.arg("/I").arg(inc_dir);
-                }
-                if let Some(shared_dir) = find_windows_sdk_shared_include(&rc_exe) {
-                    cmd.arg("/I").arg(shared_dir);
-                }
-                // `rc.exe` requires `/fo <out>` and all flags before the input `.rc` file.
-                cmd.arg("/fo").arg(&res_path).arg(&rc_path);
-                match cmd.output() {
-                    Ok(output) if output.status.success() => {
-                        let clean_res = strip_verbatim_prefix(&res_path);
-                        println!("cargo:rustc-link-arg-bin=rustvnc={clean_res}");
-                    }
-                    Ok(output) => {
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        let stdout = String::from_utf8_lossy(&output.stdout);
-                        println!(
-                            "cargo:warning=rc.exe exited with {}: {} {}",
-                            output.status,
-                            stdout.trim(),
-                            stderr.trim()
-                        );
-                    }
-                    Err(err) => {
-                        println!(
-                            "cargo:warning=failed to run rc.exe ({err}); rustvnc.exe icon resource was not embedded"
-                        );
-                    }
-                }
-            } else {
-                println!(
-                    "cargo:warning=Windows SDK rc.exe not found; rustvnc.exe icon resource was not embedded"
-                );
+    if ico_path.exists()
+        && let Ok(out_dir) = std::env::var("OUT_DIR")
+    {
+        let out_dir_path = PathBuf::from(&out_dir);
+        let gen_rc_path = out_dir_path.join("rustvnc_generated.rc");
+        let res_path = out_dir_path.join("rustvnc.res");
+        let _ = std::fs::write(&gen_rc_path, render_windows_rc_source());
+        let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+        if let Some(rc_exe) = find_windows_rc(&target_arch) {
+            let mut cmd = Command::new(&rc_exe);
+            cmd.current_dir(&win_pkg_dir)
+                .arg("/nologo")
+                .arg("/c")
+                .arg("65001");
+            if let Some(inc_dir) = find_windows_sdk_um_include(&rc_exe) {
+                cmd.arg("/I").arg(inc_dir);
             }
+            if let Some(shared_dir) = find_windows_sdk_shared_include(&rc_exe) {
+                cmd.arg("/I").arg(shared_dir);
+            }
+            // `rc.exe` requires `/fo <out>` and all flags before the input `.rc` file.
+            cmd.arg("/fo").arg(&res_path).arg(&gen_rc_path);
+            match cmd.output() {
+                Ok(output) if output.status.success() => {
+                    let clean_res = strip_verbatim_prefix(&res_path);
+                    println!("cargo:rustc-link-arg-bin=rustvnc={clean_res}");
+                }
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    println!(
+                        "cargo:warning=rc.exe exited with {}: {} {}",
+                        output.status,
+                        stdout.trim(),
+                        stderr.trim()
+                    );
+                }
+                Err(err) => {
+                    println!(
+                        "cargo:warning=failed to run rc.exe ({err}); rustvnc.exe icon resource was not embedded"
+                    );
+                }
+            }
+        } else {
+            println!(
+                "cargo:warning=Windows SDK rc.exe not found; rustvnc.exe icon resource was not embedded"
+            );
         }
     }
+}
+
+fn render_windows_rc_source() -> String {
+    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_owned());
+    let major = std::env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "0".to_owned());
+    let minor = std::env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "1".to_owned());
+    let patch = std::env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_else(|_| "0".to_owned());
+    format!(
+        r#"1 ICON "rustvnc.ico"
+
+1 VERSIONINFO
+FILEVERSION     {major},{minor},{patch},0
+PRODUCTVERSION  {major},{minor},{patch},0
+FILEFLAGSMASK   0x3FL
+FILEFLAGS       0x0L
+FILEOS          0x40004L
+FILETYPE        0x1L
+FILESUBTYPE     0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "RustVNC Contributors\0"
+            VALUE "FileDescription",  "RustVNC Viewer - Pure-Rust VNC Client\0"
+            VALUE "FileVersion",      "{major}.{minor}.{patch}.0\0"
+            VALUE "InternalName",     "rustvnc\0"
+            VALUE "LegalCopyright",   "MIT OR Apache-2.0\0"
+            VALUE "OriginalFilename", "rustvnc.exe\0"
+            VALUE "ProductName",      "RustVNC Viewer\0"
+            VALUE "ProductVersion",   "{pkg_ver}\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+"#
+    )
 }
 
 fn strip_verbatim_prefix(path: &Path) -> String {

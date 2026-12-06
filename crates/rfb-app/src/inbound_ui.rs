@@ -866,13 +866,13 @@ pub fn render_inbound_approval_modal(
         chosen = Some(ApprovalDecision::Deny);
     }
 
-    if let Some(decision) = chosen {
-        if let Some(pending) = state.pending_approvals.pop_front() {
-            state.push_log(format!(
-                "Connection from {} -> {:?}",
-                pending.request.peer_display, decision
-            ));
-            let _ = pending.respond.send(decision);
-        }
+    if let Some(decision) = chosen
+        && let Some(pending) = state.pending_approvals.pop_front()
+    {
+        state.push_log(format!(
+            "Connection from {} -> {:?}",
+            pending.request.peer_display, decision
+        ));
+        let _ = pending.respond.send(decision);
     }
 }

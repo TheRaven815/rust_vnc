@@ -1,11 +1,14 @@
 //! Compact modal dialogs for connection progress, interactive authentication credentials,
 //! and `SecVerifier` host signature (TOFU / MITM / Unencrypted) verification (P4.1.3).
 
+use rfb_config::UpdateInstallKind;
+use rfb_core::branding;
 use rfb_crypto::{HostIdentityKind, TrustDecision, VerificationPrompt};
 use rfb_ipc::ConnectStage;
 
 use crate::i18n::{Locale, t};
 use crate::theme::{AppPalette, badge_pill, danger_button, primary_button, secondary_button};
+use crate::updater::{AvailableUpdate, StagedUpdate, format_bytes};
 
 /// Interactive credentials prompt shown when connecting to a server/bookmark without stored
 /// credentials or when retrying after `AuthenticationFailed`.
@@ -1101,6 +1104,676 @@ fn render_unencrypted_body(
     });
 
     decision
+}
+
+/// Interactive state for the Software Update modal dialog.
+#[derive(Debug, Clone)]
+pub enum UpdateDialogState {
+    /// Actively querying GitHub Releases over HTTPS.
+    Checking,
+    /// Already running the latest version (or no release published yet).
+    UpToDate {
+        /// Installed application version.
+        current_version: String,
+        /// Latest GitHub release version, if any.
+        latest_version: Option<String>,
+        /// Releases web page URL.
+        release_url: String,
+    },
+    /// A newer version is available for download.
+    Available(Box<AvailableUpdate>),
+    /// Streaming the verified update artifact from GitHub Releases.
+    Downloading {
+        /// Target release info.
+        update: Box<AvailableUpdate>,
+        /// Bytes received so far.
+        downloaded: u64,
+        /// Expected total byte count, if known.
+        total: Option<u64>,
+    },
+    /// Artifact downloaded and verified (SHA-256); ready to apply & restart.
+    ReadyToInstall {
+        /// Target release info.
+        update: Box<AvailableUpdate>,
+        /// Verified local staged artifact.
+        staged: StagedUpdate,
+    },
+    /// Network, HTTP, or integrity verification failure.
+    Error {
+        /// Human-readable error message.
+        message: String,
+        /// Optional release URL fallback.
+        release_url: String,
+    },
+}
+
+/// User action emitted by [`render_update_dialog`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateDialogAction {
+    /// Dialog still open, no button pressed.
+    None,
+    /// Re-run the GitHub Releases check.
+    CheckAgain,
+    /// Start downloading & verifying the available update artifact.
+    Download,
+    /// Apply the verified staged update (launch MSI or Windows portable swap & restart).
+    ApplyAndRestart,
+    /// Open the GitHub release page in the default browser.
+    OpenReleasePage(String),
+    /// Dismiss the update modal.
+    Close,
+}
+
+/// Renders the compact bilingual Software Update modal dialog.
+#[allow(clippy::too_many_lines)]
+pub fn render_update_dialog(
+    ctx: &egui::Context,
+    state: &UpdateDialogState,
+    locale: Locale,
+    palette: &AppPalette,
+) -> UpdateDialogAction {
+    let border_stroke = match state {
+        UpdateDialogState::Error { .. } => egui::Stroke::new(1.2_f32, palette.danger),
+        UpdateDialogState::ReadyToInstall { .. } => egui::Stroke::new(1.2_f32, palette.success),
+        _ => egui::Stroke::new(1.0_f32, palette.card_stroke),
+    };
+
+    if matches!(
+        state,
+        UpdateDialogState::Checking | UpdateDialogState::Downloading { .. }
+    ) {
+        ctx.request_repaint();
+    }
+
+    let (mut action, escape) = show_compact_modal(
+        ctx,
+        "software_update_modal",
+        460.0,
+        border_stroke,
+        palette,
+        |ui| match state {
+            UpdateDialogState::Checking => render_update_checking_body(ui, locale, palette),
+            UpdateDialogState::UpToDate {
+                current_version,
+                latest_version,
+                release_url,
+            } => render_update_uptodate_body(
+                ui,
+                current_version,
+                latest_version.as_deref(),
+                release_url,
+                locale,
+                palette,
+            ),
+            UpdateDialogState::Available(update) => {
+                render_update_available_body(ui, update, locale, palette)
+            }
+            UpdateDialogState::Downloading {
+                update,
+                downloaded,
+                total,
+            } => render_update_downloading_body(ui, update, *downloaded, *total, locale, palette),
+            UpdateDialogState::ReadyToInstall { update, staged } => {
+                render_update_ready_body(ui, update, staged, locale, palette)
+            }
+            UpdateDialogState::Error {
+                message,
+                release_url,
+            } => render_update_error_body(ui, message, release_url, locale, palette),
+        },
+    );
+
+    if action == UpdateDialogAction::None
+        && escape
+        && !matches!(state, UpdateDialogState::Downloading { .. })
+    {
+        action = UpdateDialogAction::Close;
+    }
+    action
+}
+
+fn render_update_header(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    badge_kind: ModalBadgeKind,
+    fill_color: egui::Color32,
+    icon_color: egui::Color32,
+    palette: &AppPalette,
+) {
+    ui.horizontal(|ui| {
+        paint_modal_badge(ui, fill_color, icon_color, badge_kind);
+        ui.add_space(4.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(
+                egui::RichText::new(title)
+                    .size(14.5)
+                    .strong()
+                    .color(palette.text_primary),
+            );
+            ui.label(
+                egui::RichText::new(subtitle)
+                    .size(12.0)
+                    .color(palette.text_secondary),
+            );
+        });
+    });
+}
+
+fn render_update_checking_body(
+    ui: &mut egui::Ui,
+    locale: Locale,
+    palette: &AppPalette,
+) -> UpdateDialogAction {
+    let mut act = UpdateDialogAction::None;
+    let subtitle = format!("{} v{}", branding::APP_DISPLAY_NAME, branding::APP_VERSION);
+    render_update_header(
+        ui,
+        t(
+            locale,
+            "Güncellemeler Kontrol Ediliyor",
+            "Checking for Updates",
+        ),
+        &subtitle,
+        ModalBadgeKind::ShieldCheck,
+        palette.accent_soft,
+        palette.accent,
+        palette,
+    );
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        ui.add(egui::Spinner::new().size(16.0).color(palette.accent));
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(t(
+                locale,
+                "GitHub Releases üzerinden en güncel sürüm sorgulanıyor...",
+                "Querying GitHub Releases for the latest version...",
+            ))
+            .size(12.5)
+            .color(palette.text_secondary),
+        );
+    });
+    ui.add_space(14.0);
+    paint_hairline(ui, palette.border_subtle);
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(
+                    secondary_button(palette, t(locale, "Kapat", "Close"))
+                        .min_size(egui::vec2(82.0, 30.0)),
+                )
+                .clicked()
+            {
+                act = UpdateDialogAction::Close;
+            }
+        });
+    });
+    act
+}
+
+fn render_update_uptodate_body(
+    ui: &mut egui::Ui,
+    current_version: &str,
+    latest_version: Option<&str>,
+    release_url: &str,
+    locale: Locale,
+    palette: &AppPalette,
+) -> UpdateDialogAction {
+    let mut act = UpdateDialogAction::None;
+    let subtitle = format!("v{current_version}");
+    render_update_header(
+        ui,
+        t(locale, "Uygulamanız Güncel", "You're Up to Date"),
+        &subtitle,
+        ModalBadgeKind::ShieldCheck,
+        palette.success_soft,
+        palette.success,
+        palette,
+    );
+    ui.add_space(12.0);
+    let body = match latest_version {
+        Some(latest) => {
+            if locale == Locale::Tr {
+                format!(
+                    "{} v{current_version} kurulu. Yayınlanan son sürüm (v{latest}) ile güncelsiniz.",
+                    branding::APP_DISPLAY_NAME
+                )
+            } else {
+                format!(
+                    "{} v{current_version} is installed. You are running the latest release (v{latest}).",
+                    branding::APP_DISPLAY_NAME
+                )
+            }
+        }
+        None => {
+            if locale == Locale::Tr {
+                format!(
+                    "{} v{current_version} kurulu. GitHub üzerinde henüz yeni bir sürüm paketi yayınlanmadı.",
+                    branding::APP_DISPLAY_NAME
+                )
+            } else {
+                format!(
+                    "{} v{current_version} is installed. No newer release is published on GitHub yet.",
+                    branding::APP_DISPLAY_NAME
+                )
+            }
+        }
+    };
+    ui.label(
+        egui::RichText::new(body)
+            .size(12.5)
+            .color(palette.text_secondary),
+    );
+    ui.add_space(14.0);
+    paint_hairline(ui, palette.border_subtle);
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        if ui
+            .add(
+                secondary_button(palette, t(locale, "GitHub Sürümleri", "GitHub Releases"))
+                    .min_size(egui::vec2(118.0, 30.0)),
+            )
+            .clicked()
+        {
+            act = UpdateDialogAction::OpenReleasePage(release_url.to_owned());
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(
+                    primary_button(palette, t(locale, "Tamam", "Done"))
+                        .min_size(egui::vec2(82.0, 30.0)),
+                )
+                .clicked()
+            {
+                act = UpdateDialogAction::Close;
+            }
+            if ui
+                .add(
+                    secondary_button(palette, t(locale, "Tekrar Kontrol Et", "Check Again"))
+                        .min_size(egui::vec2(116.0, 30.0)),
+                )
+                .clicked()
+            {
+                act = UpdateDialogAction::CheckAgain;
+            }
+        });
+    });
+    act
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_update_available_body(
+    ui: &mut egui::Ui,
+    update: &AvailableUpdate,
+    locale: Locale,
+    palette: &AppPalette,
+) -> UpdateDialogAction {
+    let mut act = UpdateDialogAction::None;
+    let subtitle = format!("v{} → v{}", update.current_version, update.latest_version);
+    render_update_header(
+        ui,
+        t(locale, "Yeni Güncelleme Mevcut", "Update Available"),
+        &subtitle,
+        ModalBadgeKind::ShieldCheck,
+        palette.accent_soft,
+        palette.accent,
+        palette,
+    );
+    ui.add_space(10.0);
+
+    ui.horizontal_wrapped(|ui| {
+        badge_pill(
+            ui,
+            palette.accent_soft,
+            palette.accent_soft_text,
+            &update.tag_name,
+        );
+        if let Some(ref asset) = update.asset {
+            let mode_lbl = match update.install_kind {
+                Some(UpdateInstallKind::WindowsMsi) => "Windows MSI",
+                Some(UpdateInstallKind::WindowsPortableExe) => "Windows Portable",
+                _ => "Release Archive",
+            };
+            badge_pill(
+                ui,
+                palette.control_bg,
+                palette.text_secondary,
+                &format!("{mode_lbl} • {}", format_bytes(asset.size_bytes)),
+            );
+        }
+        if update.expected_sha256.is_some() {
+            badge_pill(
+                ui,
+                palette.success_soft,
+                palette.success,
+                t(locale, "SHA-256 Doğrulamalı", "SHA-256 Verified"),
+            );
+        }
+        if let Some(date) = update
+            .published_at
+            .as_deref()
+            .and_then(|ts| ts.split('T').next())
+            .filter(|d| !d.is_empty())
+        {
+            badge_pill(ui, palette.control_bg, palette.text_muted, date);
+        }
+    });
+
+    if !update.release_notes.trim().is_empty() {
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new(t(locale, "SÜRÜM NOTLARI", "RELEASE NOTES"))
+                .size(10.5)
+                .strong()
+                .color(palette.text_muted),
+        );
+        ui.add_space(4.0);
+        egui::Frame::NONE
+            .fill(palette.input_bg)
+            .stroke(egui::Stroke::new(1.0_f32, palette.border_subtle))
+            .corner_radius(egui::CornerRadius::same(5))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .max_height(150.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(update.release_notes.trim())
+                                .size(12.0)
+                                .color(palette.text_secondary),
+                        );
+                    });
+            });
+    }
+
+    ui.add_space(14.0);
+    paint_hairline(ui, palette.border_subtle);
+    ui.add_space(10.0);
+
+    ui.horizontal(|ui| {
+        if ui
+            .add(
+                secondary_button(palette, t(locale, "GitHub'da Aç", "Open on GitHub"))
+                    .min_size(egui::vec2(104.0, 30.0)),
+            )
+            .clicked()
+        {
+            act = UpdateDialogAction::OpenReleasePage(update.html_url.clone());
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if update.asset.is_some()
+                && ui
+                    .add(
+                        primary_button(
+                            palette,
+                            t(locale, "İndir ve Güncelle", "Download & Update"),
+                        )
+                        .min_size(egui::vec2(132.0, 30.0)),
+                    )
+                    .clicked()
+            {
+                act = UpdateDialogAction::Download;
+            }
+            if ui
+                .add(
+                    secondary_button(palette, t(locale, "Sonra", "Later"))
+                        .min_size(egui::vec2(72.0, 30.0)),
+                )
+                .clicked()
+            {
+                act = UpdateDialogAction::Close;
+            }
+        });
+    });
+    act
+}
+
+fn render_update_downloading_body(
+    ui: &mut egui::Ui,
+    update: &AvailableUpdate,
+    downloaded: u64,
+    total: Option<u64>,
+    locale: Locale,
+    palette: &AppPalette,
+) -> UpdateDialogAction {
+    let subtitle = format!("v{} — {}", update.latest_version, update.release_name);
+    render_update_header(
+        ui,
+        t(locale, "Güncelleme İndiriliyor", "Downloading Update"),
+        &subtitle,
+        ModalBadgeKind::ShieldCheck,
+        palette.accent_soft,
+        palette.accent,
+        palette,
+    );
+    ui.add_space(14.0);
+
+    #[allow(clippy::cast_precision_loss)]
+    let fraction = total.filter(|&tot| tot > 0).map_or(0.25_f32, |tot| {
+        (downloaded as f32 / tot as f32).clamp(0.0, 1.0)
+    });
+
+    let bar_w = ui.available_width().max(120.0);
+    let (track_rect, _) = ui.allocate_exact_size(egui::vec2(bar_w, 8.0), egui::Sense::hover());
+    if ui.is_rect_visible(track_rect) {
+        let painter = ui.painter();
+        painter.rect(
+            track_rect,
+            4.0,
+            palette.input_bg,
+            egui::Stroke::new(1.0_f32, palette.border_subtle),
+            egui::StrokeKind::Inside,
+        );
+        let fill_w = (track_rect.width() * fraction).max(8.0);
+        let fill_rect =
+            egui::Rect::from_min_size(track_rect.min, egui::vec2(fill_w, track_rect.height()));
+        painter.rect_filled(fill_rect, 4.0, palette.accent_solid);
+    }
+
+    ui.add_space(8.0);
+    let progress_text = match total {
+        Some(tot) if tot > 0 => {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let pct = (fraction * 100.0).round() as u32;
+            format!(
+                "{} / {} ({pct}%)",
+                format_bytes(downloaded),
+                format_bytes(tot)
+            )
+        }
+        _ => format_bytes(downloaded),
+    };
+    ui.horizontal(|ui| {
+        ui.add(egui::Spinner::new().size(13.0).color(palette.accent));
+        ui.label(
+            egui::RichText::new(progress_text)
+                .monospace()
+                .size(12.0)
+                .color(palette.text_secondary),
+        );
+    });
+    UpdateDialogAction::None
+}
+
+fn render_update_ready_body(
+    ui: &mut egui::Ui,
+    update: &AvailableUpdate,
+    staged: &StagedUpdate,
+    locale: Locale,
+    palette: &AppPalette,
+) -> UpdateDialogAction {
+    let mut act = UpdateDialogAction::None;
+    let subtitle = format!("v{} → v{}", update.current_version, staged.version);
+    render_update_header(
+        ui,
+        t(locale, "Güncelleme Hazır", "Update Ready to Install"),
+        &subtitle,
+        ModalBadgeKind::ShieldCheck,
+        palette.success_soft,
+        palette.success,
+        palette,
+    );
+    ui.add_space(12.0);
+
+    let summary = match staged.install_kind {
+        UpdateInstallKind::WindowsMsi => t(
+            locale,
+            "Kurulum paketi indirildi ve doğrulandı. Windows Installer başlatılacak ve uygulama güncellenmek üzere kapanacaktır.",
+            "The installer package has been downloaded and verified. Windows Installer will launch and the app will close to complete the upgrade.",
+        ),
+        UpdateInstallKind::WindowsPortableExe => t(
+            locale,
+            "Yeni sürüm indirildi ve doğrulandı. Uygulama kapanıp yeni sürümle otomatik olarak yeniden başlayacaktır.",
+            "The new release has been downloaded and verified. The app will close, swap the executable, and restart automatically.",
+        ),
+        UpdateInstallKind::ManualArchive => t(
+            locale,
+            "Güncelleme paketi indirildi ve doğrulandı. Yerel önbellek klasöründen kurabilirsiniz.",
+            "The update package has been downloaded and verified. You can install it from the local cache folder.",
+        ),
+    };
+    ui.label(
+        egui::RichText::new(summary)
+            .size(12.5)
+            .color(palette.text_secondary),
+    );
+    ui.add_space(10.0);
+
+    egui::Frame::NONE
+        .fill(palette.input_bg)
+        .stroke(egui::Stroke::new(1.0_f32, palette.border_subtle))
+        .corner_radius(egui::CornerRadius::same(5))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let sha_lbl = if staged.checksum_matched {
+                t(locale, "SHA-256 DOĞRULANDI", "SHA-256 VERIFIED")
+            } else {
+                t(locale, "SHA-256 ÖZETİ", "SHA-256 DIGEST")
+            };
+            ui.label(egui::RichText::new(sha_lbl).size(10.5).strong().color(
+                if staged.checksum_matched {
+                    palette.success
+                } else {
+                    palette.text_muted
+                },
+            ));
+            ui.add_space(3.0);
+            ui.label(
+                egui::RichText::new(&staged.verified_sha256)
+                    .monospace()
+                    .size(10.5)
+                    .color(palette.text_secondary),
+            );
+        });
+
+    ui.add_space(14.0);
+    paint_hairline(ui, palette.border_subtle);
+    ui.add_space(10.0);
+
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let apply_lbl = match staged.install_kind {
+                UpdateInstallKind::WindowsMsi => t(locale, "Kurulumu Başlat", "Launch Installer"),
+                UpdateInstallKind::WindowsPortableExe => {
+                    t(locale, "Yeniden Başlat ve Güncelle", "Restart & Update")
+                }
+                UpdateInstallKind::ManualArchive => t(locale, "Tamam", "Done"),
+            };
+            if ui
+                .add(primary_button(palette, apply_lbl).min_size(egui::vec2(148.0, 30.0)))
+                .clicked()
+            {
+                act = if staged.install_kind == UpdateInstallKind::ManualArchive {
+                    UpdateDialogAction::Close
+                } else {
+                    UpdateDialogAction::ApplyAndRestart
+                };
+            }
+            if ui
+                .add(
+                    secondary_button(palette, t(locale, "İptal", "Cancel"))
+                        .min_size(egui::vec2(76.0, 30.0)),
+                )
+                .clicked()
+            {
+                act = UpdateDialogAction::Close;
+            }
+        });
+    });
+    act
+}
+
+fn render_update_error_body(
+    ui: &mut egui::Ui,
+    message: &str,
+    release_url: &str,
+    locale: Locale,
+    palette: &AppPalette,
+) -> UpdateDialogAction {
+    let mut act = UpdateDialogAction::None;
+    render_update_header(
+        ui,
+        t(locale, "Güncelleme Hatası", "Update Failed"),
+        branding::GITHUB_REPO,
+        ModalBadgeKind::ShieldAlert,
+        palette.danger_soft,
+        palette.danger,
+        palette,
+    );
+    ui.add_space(12.0);
+    egui::Frame::NONE
+        .fill(palette.danger_soft)
+        .stroke(egui::Stroke::new(1.0_f32, palette.danger))
+        .corner_radius(egui::CornerRadius::same(5))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new(message)
+                    .size(12.0)
+                    .color(palette.danger),
+            );
+        });
+    ui.add_space(14.0);
+    paint_hairline(ui, palette.border_subtle);
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        if ui
+            .add(
+                secondary_button(palette, t(locale, "GitHub'da Aç", "Open on GitHub"))
+                    .min_size(egui::vec2(104.0, 30.0)),
+            )
+            .clicked()
+        {
+            act = UpdateDialogAction::OpenReleasePage(release_url.to_owned());
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(
+                    primary_button(palette, t(locale, "Tekrar Dene", "Retry"))
+                        .min_size(egui::vec2(94.0, 30.0)),
+                )
+                .clicked()
+            {
+                act = UpdateDialogAction::CheckAgain;
+            }
+            if ui
+                .add(
+                    secondary_button(palette, t(locale, "Kapat", "Close"))
+                        .min_size(egui::vec2(76.0, 30.0)),
+                )
+                .clicked()
+            {
+                act = UpdateDialogAction::Close;
+            }
+        });
+    });
+    act
 }
 
 #[cfg(test)]

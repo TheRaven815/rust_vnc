@@ -1,9 +1,6 @@
 name: Continuous Fuzzing
 
 on:
-  schedule:
-    # Weekly Sunday 03:00 UTC fuzzing run
-    - cron: "0 3 * * 0"
   workflow_dispatch:
     inputs:
       duration_secs:

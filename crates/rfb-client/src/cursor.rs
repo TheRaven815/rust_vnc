@@ -220,7 +220,7 @@ pub async fn decode_cursor_with_alpha_rect<R: AsyncRead + Unpin>(
 
     // Clamp RGB channels to alpha in case a server sends non-premultiplied or noisy values,
     // ensuring valid premultiplied RGBA for GPU blending.
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         let a = px[3];
         if a == 0 {
             px[0] = 0;

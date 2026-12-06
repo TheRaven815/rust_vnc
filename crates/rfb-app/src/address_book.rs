@@ -275,6 +275,10 @@ pub struct AddressBookActions {
     pub export_uri_registration: bool,
     /// Export a secret-redacted diagnostics ZIP bundle (`P7.6`).
     pub export_diagnostics_zip: bool,
+    /// Check GitHub Releases for a newer version (or open the update dialog).
+    pub check_updates: bool,
+    /// Open the update modal directly for an already-discovered newer version.
+    pub open_update_modal: bool,
     /// Actions emitted by the embedded Inbound Server panel ("This Device").
     pub inbound: InboundPanelActions,
 }
@@ -291,6 +295,10 @@ pub struct AddressBookView<'a> {
     pub thumbnails: &'a HashMap<String, egui::TextureHandle>,
     /// Whether mDNS scan is currently in progress.
     pub mdns_scanning: bool,
+    /// Whether a GitHub Releases update check is currently in flight.
+    pub update_checking: bool,
+    /// Latest available version string (without leading `v`) when an update is ready.
+    pub update_available_version: Option<&'a str>,
     /// Reverse VNC listening bind address, if active.
     pub listening_addr: Option<&'a str>,
     /// Last error banner.
@@ -360,6 +368,12 @@ pub fn render_address_book(
             }
             if let Some(err) = view.last_error {
                 render_banner(ui, err, view.palette.danger, view.palette.danger_soft);
+                ui.add_space(10.0);
+            }
+            if let Some(new_ver) = view.update_available_version {
+                if render_update_banner(ui, new_ver, loc, view.palette) {
+                    actions.open_update_modal = true;
+                }
                 ui.add_space(10.0);
             }
             if let Some(note) = view.info_note {
@@ -927,7 +941,112 @@ fn render_sidebar(
         {
             actions.export_diagnostics_zip = true;
         }
+        ui.add_space(4.0);
+        if view.update_checking {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(13.0).color(pal.accent));
+                ui.label(
+                    egui::RichText::new(t(
+                        loc,
+                        "Güncelleme kontrol ediliyor...",
+                        "Checking for updates...",
+                    ))
+                    .size(12.0)
+                    .color(pal.text_secondary),
+                );
+            });
+        } else {
+            let upd_label = if let Some(new_ver) = view.update_available_version {
+                if loc == Locale::Tr {
+                    format!("Güncelleme Mevcut (v{new_ver})")
+                } else {
+                    format!("Update Available (v{new_ver})")
+                }
+            } else {
+                t(loc, "Güncellemeleri Kontrol Et", "Check for Updates").to_owned()
+            };
+            let upd_btn = if view.update_available_version.is_some() {
+                primary_button(pal, upd_label).min_size(egui::vec2(full_w, 28.0))
+            } else {
+                ghost_button(pal, upd_label).min_size(egui::vec2(full_w, 28.0))
+            };
+            if ui
+                .add(upd_btn)
+                .on_hover_text(t(
+                    loc,
+                    "GitHub Releases üzerinden yeni sürüm kontrolü yap ve güncelle",
+                    "Check GitHub Releases for a newer version and update",
+                ))
+                .clicked()
+            {
+                if view.update_available_version.is_some() {
+                    actions.open_update_modal = true;
+                } else {
+                    actions.check_updates = true;
+                }
+            }
+        }
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "{} v{}",
+                branding::APP_DISPLAY_NAME,
+                branding::APP_VERSION
+            ))
+            .size(11.0)
+            .color(pal.text_muted),
+        );
     });
+}
+
+fn render_update_banner(
+    ui: &mut egui::Ui,
+    new_version: &str,
+    locale: Locale,
+    pal: &AppPalette,
+) -> bool {
+    let mut clicked = false;
+    egui::Frame::NONE
+        .fill(pal.accent_soft)
+        .stroke(egui::Stroke::new(1.0_f32, pal.accent))
+        .corner_radius(egui::CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let msg = if locale == Locale::Tr {
+                    format!(
+                        "Yeni sürüm mevcut: v{new_version} (kurulu: v{})",
+                        branding::APP_VERSION
+                    )
+                } else {
+                    format!(
+                        "New version available: v{new_version} (installed: v{})",
+                        branding::APP_VERSION
+                    )
+                };
+                ui.label(
+                    egui::RichText::new(msg)
+                        .strong()
+                        .color(pal.accent_soft_text),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            primary_button(
+                                pal,
+                                t(locale, "İndir ve Güncelle", "Download & Update"),
+                            )
+                            .min_size(egui::vec2(126.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        clicked = true;
+                    }
+                });
+            });
+        });
+    clicked
 }
 
 fn render_content_toolbar(
@@ -1336,10 +1455,11 @@ fn render_bookmark_card(
         })
         .response;
 
-    if resp.contains_pointer() && ui.input(|i| i.pointer.secondary_clicked()) {
-        if let Some(pos) = ui.ctx().pointer_interact_pos() {
-            ab.context_menu_target = Some((bm.id.clone(), pos));
-        }
+    if resp.contains_pointer()
+        && ui.input(|i| i.pointer.secondary_clicked())
+        && let Some(pos) = ui.ctx().pointer_interact_pos()
+    {
+        ab.context_menu_target = Some((bm.id.clone(), pos));
     }
 }
 
@@ -1433,10 +1553,11 @@ fn render_bookmark_row(
         })
         .response;
 
-    if resp.contains_pointer() && ui.input(|i| i.pointer.secondary_clicked()) {
-        if let Some(pos) = ui.ctx().pointer_interact_pos() {
-            ab.context_menu_target = Some((bm.id.clone(), pos));
-        }
+    if resp.contains_pointer()
+        && ui.input(|i| i.pointer.secondary_clicked())
+        && let Some(pos) = ui.ctx().pointer_interact_pos()
+    {
+        ab.context_menu_target = Some((bm.id.clone(), pos));
     }
 }
 
@@ -1884,10 +2005,10 @@ fn split_host_port_loose(raw: &str) -> (String, u16) {
     if s.is_empty() {
         return (String::new(), branding::DEFAULT_RFB_PORT);
     }
-    if let Some((h, p)) = s.rsplit_once(':') {
-        if let Ok(port) = p.parse::<u16>() {
-            return (h.trim_matches(['[', ']']).to_owned(), port);
-        }
+    if let Some((h, p)) = s.rsplit_once(':')
+        && let Ok(port) = p.parse::<u16>()
+    {
+        return (h.trim_matches(['[', ']']).to_owned(), port);
     }
     (s.to_owned(), branding::DEFAULT_RFB_PORT)
 }

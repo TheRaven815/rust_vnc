@@ -138,10 +138,10 @@ fn split_host_port(hp: &str) -> Option<(String, u16)> {
         let port = port_str.parse::<u16>().ok()?;
         return Some((addr.to_owned(), port));
     }
-    if let Some((h, p)) = hp.rsplit_once(':') {
-        if let Ok(port) = p.parse::<u16>() {
-            return Some((h.to_owned(), port));
-        }
+    if let Some((h, p)) = hp.rsplit_once(':')
+        && let Ok(port) = p.parse::<u16>()
+    {
+        return Some((h.to_owned(), port));
     }
     Some((hp.to_owned(), branding::DEFAULT_RFB_PORT))
 }
@@ -159,14 +159,14 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(pair) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(pair, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(pair) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(pair, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;

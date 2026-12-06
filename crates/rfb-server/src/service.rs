@@ -216,16 +216,15 @@ pub fn run_windows_service_dispatcher(
                 if let Some(tok) = STOP_TOKEN.get() {
                     tok.cancel();
                 }
-                if let Some(m) = STATUS_HANDLE.get() {
-                    if let Ok(g) = m.lock() {
-                        if let Some(raw) = *g {
-                            report_status(
-                                SERVICE_STATUS_HANDLE(raw as *mut std::ffi::c_void),
-                                SERVICE_STOP_PENDING,
-                                3000,
-                            );
-                        }
-                    }
+                if let Some(m) = STATUS_HANDLE.get()
+                    && let Ok(g) = m.lock()
+                    && let Some(raw) = *g
+                {
+                    report_status(
+                        SERVICE_STATUS_HANDLE(raw as *mut std::ffi::c_void),
+                        SERVICE_STOP_PENDING,
+                        3000,
+                    );
                 }
                 0
             }

@@ -19,6 +19,7 @@ mod session_state;
 mod session_ui;
 mod theme;
 mod tray;
+mod updater;
 mod viewer;
 
 use std::path::PathBuf;
@@ -189,6 +190,12 @@ enum Command {
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
     },
+    /// Check GitHub Releases for a newer version and optionally download & install it.
+    Update {
+        /// Download, verify SHA-256, and apply the update if a newer release is available.
+        #[arg(long)]
+        install: bool,
+    },
     /// Verify an Ed25519-signed update manifest JSON and (optionally) a downloaded artifact SHA-256.
     VerifyUpdate {
         /// Path to the signed update manifest JSON file.
@@ -209,6 +216,7 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    updater::cleanup_previous_update_backup();
     let cli = Cli::parse();
     let log_buf = init_logging(&cli.log_level, 256);
 
@@ -248,11 +256,11 @@ fn main() -> ExitCode {
                 ..LaunchOptions::default()
             };
 
-            if let Some(path) = vnc_file {
-                if let Err(err) = apply_vnc_file(&path, &mut opts) {
-                    eprintln!("Failed to load .vnc file '{}': {err}", path.display());
-                    return ExitCode::FAILURE;
-                }
+            if let Some(path) = vnc_file
+                && let Err(err) = apply_vnc_file(&path, &mut opts)
+            {
+                eprintln!("Failed to load .vnc file '{}': {err}", path.display());
+                return ExitCode::FAILURE;
             }
 
             if opts.target.is_empty() {
@@ -282,6 +290,7 @@ fn main() -> ExitCode {
         ),
         Command::Discover { timeout_secs } => run_discover(timeout_secs),
         Command::Diagnostics { output } => run_diagnostics(output, &log_buf, &hardening_report),
+        Command::Update { install } => run_update(install),
         Command::VerifyUpdate {
             manifest,
             pubkey_hex,
@@ -518,6 +527,82 @@ fn run_verify_update(
     ExitCode::SUCCESS
 }
 
+fn run_update(install: bool) -> ExitCode {
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    else {
+        eprintln!("Failed to start Tokio runtime");
+        return ExitCode::FAILURE;
+    };
+
+    println!(
+        "Checking GitHub Releases ({}) for updates (current: v{})...",
+        branding::GITHUB_REPO,
+        branding::APP_VERSION
+    );
+
+    match rt.block_on(updater::check_for_updates(branding::GITHUB_REPO)) {
+        Ok(updater::UpdateCheckResult::UpToDate {
+            current_version,
+            latest_version,
+            ..
+        }) => {
+            if let Some(latest) = latest_version {
+                println!("RustVNC v{current_version} is up to date (latest: v{latest}).");
+            } else {
+                println!(
+                    "RustVNC v{current_version} is installed; no release published on GitHub yet."
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(updater::UpdateCheckResult::UpdateAvailable(update)) => {
+            println!(
+                "Update available: v{} -> v{} ({})",
+                update.current_version, update.latest_version, update.html_url
+            );
+            if !install {
+                println!("Run `rustvnc update --install` to download, verify, and apply it.");
+                return ExitCode::SUCCESS;
+            }
+            println!("Downloading release artifact...");
+            match rt.block_on(updater::download_update(&update, |_, _| {})) {
+                Ok(staged) => {
+                    println!(
+                        "Verified artifact (SHA-256: {}, matched={}): {}",
+                        staged.verified_sha256,
+                        staged.checksum_matched,
+                        staged.file_path.display()
+                    );
+                    match updater::apply_staged_update(&staged) {
+                        Ok(updater::ApplyOutcome::Restarting) => {
+                            println!("Update installer launched; exiting to apply update...");
+                            ExitCode::SUCCESS
+                        }
+                        Ok(updater::ApplyOutcome::SavedOnly(path)) => {
+                            println!("Saved verified update package to {}", path.display());
+                            ExitCode::SUCCESS
+                        }
+                        Err(err) => {
+                            eprintln!("Failed to apply update: {err}");
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("Update download failed: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("Update check failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 const fn default_host_target() -> &'static str {
     if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         "x86_64-pc-windows-msvc"
@@ -590,20 +675,20 @@ fn apply_vnc_file(path: &std::path::Path, opts: &mut LaunchOptions) -> Result<()
     if opts.target.is_empty() {
         opts.target = vnc.effective_target();
     }
-    if opts.username.is_empty() {
-        if let Some(u) = vnc.username {
-            opts.username = u;
-        }
+    if opts.username.is_empty()
+        && let Some(u) = vnc.username
+    {
+        opts.username = u;
     }
-    if opts.password.is_empty() {
-        if let Some(pw) = vnc.password {
-            pw.as_str().clone_into(&mut opts.password);
-        }
+    if opts.password.is_empty()
+        && let Some(pw) = vnc.password
+    {
+        pw.as_str().clone_into(&mut opts.password);
     }
-    if let Some(enc_str) = vnc.encryption.as_deref() {
-        if let Some(parsed) = EncryptionLevel::parse(enc_str) {
-            opts.encryption = parsed;
-        }
+    if let Some(enc_str) = vnc.encryption.as_deref()
+        && let Some(parsed) = EncryptionLevel::parse(enc_str)
+    {
+        opts.encryption = parsed;
     }
     if let Some(vo) = vnc.view_only {
         opts.view_only = vo;

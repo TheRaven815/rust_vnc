@@ -323,10 +323,10 @@ async fn handle_client_msg(
             *pending_fbur = Some((next_inc, rect));
         }
         ClientMessage::KeyEvent { down, key } => {
-            if principal.permissions.keyevents {
-                if let Ok(mut inj) = ctx.injector.lock() {
-                    let _ = inj.inject_key(down, key, None);
-                }
+            if principal.permissions.keyevents
+                && let Ok(mut inj) = ctx.injector.lock()
+            {
+                let _ = inj.inject_key(down, key, None);
             }
         }
         ClientMessage::QemuExtendedKeyEvent {
@@ -334,10 +334,10 @@ async fn handle_client_msg(
             keysym,
             keycode,
         } => {
-            if principal.permissions.keyevents {
-                if let Ok(mut inj) = ctx.injector.lock() {
-                    let _ = inj.inject_key(down, keysym, Some(keycode));
-                }
+            if principal.permissions.keyevents
+                && let Ok(mut inj) = ctx.injector.lock()
+            {
+                let _ = inj.inject_key(down, keysym, Some(keycode));
             }
         }
         ClientMessage::PointerEvent { button_mask, x, y } => {

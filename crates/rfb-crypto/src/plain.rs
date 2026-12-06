@@ -194,7 +194,7 @@ pub fn encrypt_ard_credentials(aes_key: &[u8; 16], username: &str, password: &st
         .unwrap_or_else(|_| unreachable!("AES-128 key is statically 16 bytes"));
 
     let mut out = *block;
-    for chunk in out.chunks_exact_mut(16) {
+    for chunk in out.as_chunks_mut::<16>().0 {
         cipher.encrypt_block(GenericArray::from_mut_slice(chunk));
     }
     out

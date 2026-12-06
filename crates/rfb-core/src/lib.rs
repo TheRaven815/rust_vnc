@@ -38,6 +38,10 @@ pub mod branding {
     pub const URI_SCHEME: &str = "rustvnc";
     /// Workspace package version.
     pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+    /// Official GitHub `owner/repo` slug used for release checks and updates.
+    pub const GITHUB_REPO: &str = "TheRaven815/rust_vnc";
+    /// Official GitHub Releases web URL.
+    pub const GITHUB_RELEASES_URL: &str = "https://github.com/TheRaven815/rust_vnc/releases";
     /// Standard RFB / VNC TCP port (display `:0`).
     pub const DEFAULT_RFB_PORT: u16 = 5900;
     /// Standard Reverse VNC (Listening Viewer) TCP port.

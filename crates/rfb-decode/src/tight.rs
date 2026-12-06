@@ -151,9 +151,9 @@ impl TightDecoder {
         let ctrl = ctrl_byte[0];
 
         // Low 4 bits reset zlib streams 0..4 independently before decoding.
-        for i in 0..4usize {
+        for (i, stream) in self.streams.iter_mut().enumerate() {
             if (ctrl & (1u8 << i)) != 0 {
-                self.streams[i].reset(true);
+                stream.reset(true);
             }
         }
 
@@ -304,9 +304,9 @@ impl TightDecoder {
                 let cmap = fb.colour_map();
                 for (src_px, dst_px) in src_row
                     .chunks_exact(tlen)
-                    .zip(self.row_out.chunks_exact_mut(4))
+                    .zip(self.row_out.as_chunks_mut::<4>().0.iter_mut())
                 {
-                    dst_px.copy_from_slice(&convert_tpixel(src_px, conv, cmap));
+                    *dst_px = convert_tpixel(src_px, conv, cmap);
                 }
             }
             fb.write_converted_row(rect.x, rect.y + dy, &self.row_out)?;
