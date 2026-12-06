@@ -383,5 +383,5 @@ fn windows_default_capturer_initializes_and_enumerates_monitors() {
     let cap = rfb_server::create_default_capturer().expect("Windows capturer should initialize");
     let (w, h) = cap.dimensions();
     assert!(w > 0 && h > 0);
-    assert!(!cap.monitors().is_empty());
+    assert_ne!(cap.monitors(), []);
 }

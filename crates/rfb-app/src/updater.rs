@@ -505,6 +505,7 @@ fn apply_windows_msi(msi_path: &Path) -> Result<ApplyOutcome, String> {
 }
 
 #[cfg(not(target_os = "windows"))]
+#[allow(clippy::unnecessary_wraps)]
 fn apply_windows_msi(msi_path: &Path) -> Result<ApplyOutcome, String> {
     Ok(ApplyOutcome::SavedOnly(msi_path.to_path_buf()))
 }
@@ -546,6 +547,7 @@ fn apply_windows_portable(new_exe: &Path) -> Result<ApplyOutcome, String> {
 }
 
 #[cfg(not(target_os = "windows"))]
+#[allow(clippy::unnecessary_wraps)]
 fn apply_windows_portable(new_exe: &Path) -> Result<ApplyOutcome, String> {
     Ok(ApplyOutcome::SavedOnly(new_exe.to_path_buf()))
 }

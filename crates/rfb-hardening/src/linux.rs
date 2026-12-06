@@ -52,12 +52,12 @@ struct LandlockPathBeneathAttr {
 }
 
 pub fn apply(config: &HardeningConfig) -> Vec<PolicyOutcome> {
-    let mut out = Vec::with_capacity(4);
-    out.push(disable_dumpable());
-    out.push(enable_no_new_privs());
-    out.push(apply_landlock(config));
-    out.push(apply_seccomp_denylist());
-    out
+    vec![
+        disable_dumpable(),
+        enable_no_new_privs(),
+        apply_landlock(config),
+        apply_seccomp_denylist(),
+    ]
 }
 
 #[allow(unsafe_code)]

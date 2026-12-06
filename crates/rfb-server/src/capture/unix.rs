@@ -71,10 +71,10 @@ impl UnixScreenCapturer {
             UnixCaptureTool::WaylandGrim => {
                 let mut cmd = Command::new("grim");
                 cmd.args(["-t", "ppm", "-"]);
-                if let Some(idx) = self.selected_monitor {
-                    if let Some(m) = self.monitors.get(idx) {
-                        cmd.args(["-o", &m.name]);
-                    }
+                if let Some(idx) = self.selected_monitor
+                    && let Some(m) = self.monitors.get(idx)
+                {
+                    cmd.args(["-o", &m.name]);
                 }
                 let out = cmd.output().ok()?;
                 if !out.status.success() {
@@ -129,13 +129,13 @@ impl ScreenCapturer for UnixScreenCapturer {
     }
 
     fn select_monitor(&mut self, index: Option<usize>) -> Result<(), ServerError> {
-        if let Some(i) = index {
-            if i >= self.monitors.len() {
-                return Err(ServerError::Capture(format!(
-                    "monitor index {i} out of range ({} displays)",
-                    self.monitors.len()
-                )));
-            }
+        if let Some(i) = index
+            && i >= self.monitors.len()
+        {
+            return Err(ServerError::Capture(format!(
+                "monitor index {i} out of range ({} displays)",
+                self.monitors.len()
+            )));
         }
         self.selected_monitor = index;
         Ok(())
@@ -270,7 +270,8 @@ pub(crate) fn parse_p6_ppm_to_rgba(data: &[u8]) -> Option<(u16, u16, Vec<u8>)> {
     let pixel_count = usize::from(w) * usize::from(h);
     let rgb = data.get(pos..pos + pixel_count * 3)?;
     let mut rgba = Vec::with_capacity(pixel_count * 4);
-    for px in rgb.chunks_exact(3) {
+    let (pixels, _) = rgb.as_chunks::<3>();
+    for px in pixels {
         rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
     }
     Some((w, h, rgba))
