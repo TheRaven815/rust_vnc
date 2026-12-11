@@ -8,12 +8,12 @@ use rfb_decode::QualityMode;
 
 use crate::dialogs::{paint_hairline, show_compact_modal};
 use crate::i18n::{
-    Locale, TextKey, encryption_label, quality_label, scaling_label, theme_label, tr,
+    Locale, TextKey, encryption_label, quality_label, scaling_label, t, theme_label, tr,
 };
 use crate::session_state::ScalingMode;
 use crate::theme::{
-    AppPalette, ThemePreference, ToolbarIcon, badge_pill, ghost_button, paint_monitor_glyph,
-    paint_toolbar_icon, pill_toggle, primary_button, secondary_button, tiny_icon_button,
+    AppPalette, ThemePreference, ToolbarIcon, badge_pill, danger_button, ghost_button,
+    paint_monitor_glyph, primary_button, secondary_button, tiny_icon_button, toolbar_toggle,
 };
 use crate::viewer::{EncodingPreset, LaunchOptions};
 
@@ -24,7 +24,7 @@ const DEVELOPER_NAME: &str = "Enes Eliağır";
 const GITHUB_REPO_URL: &str = "https://github.com/TheRaven815/rust_vnc";
 
 /// Active category tab inside the Settings popup dialog.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SettingsTab {
     /// Language and appearance theme.
     #[default]
@@ -33,6 +33,18 @@ pub enum SettingsTab {
     Connection,
     /// Startup update check, URI registration, diagnostics export, cache cleanup.
     System,
+}
+
+impl SettingsTab {
+    const ALL: [Self; 3] = [Self::General, Self::Connection, Self::System];
+
+    const fn label(self) -> TextKey {
+        match self {
+            Self::General => TextKey::SettingsTabGeneral,
+            Self::Connection => TextKey::SettingsTabConnection,
+            Self::System => TextKey::SettingsTabSystem,
+        }
+    }
 }
 
 /// Interactive state for the Settings popup window.
@@ -94,7 +106,6 @@ pub struct SettingsView<'a> {
 }
 
 /// Renders the standalone Settings popup modal window.
-#[allow(clippy::too_many_lines)]
 pub fn render_settings_modal(
     ctx: &egui::Context,
     state: &mut SettingsDialogState,
@@ -109,103 +120,31 @@ pub fn render_settings_modal(
     let loc = view.locale;
     let pal = view.palette;
     let mut should_close = false;
+    let viewport = ctx.content_rect().size();
+    let width = (viewport.x - 56.0).clamp(1.0, 700.0);
+    let body_height = (viewport.y - 154.0).clamp(1.0, 440.0);
 
     let ((), escape) = show_compact_modal(
         ctx,
         "app_settings_modal",
-        504.0,
+        width,
         egui::Stroke::new(1.0_f32, pal.card_stroke),
         pal,
         |ui| {
-            // Header: gear badge + title/subtitle + close button
-            ui.horizontal(|ui| {
-                paint_settings_badge(ui, pal);
-                ui.add_space(4.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(
-                        egui::RichText::new(tr(loc, TextKey::SettingsTitle))
-                            .size(15.0)
-                            .strong()
-                            .color(pal.text_primary),
-                    );
-                    ui.label(
-                        egui::RichText::new(tr(loc, TextKey::SettingsSubtitle))
-                            .size(11.5)
-                            .color(pal.text_muted),
-                    );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if tiny_icon_button(
-                        ui,
-                        pal,
-                        ToolbarIcon::Disconnect,
-                        false,
-                        tr(loc, TextKey::Close),
-                    )
-                    .clicked()
-                    {
-                        should_close = true;
-                    }
-                });
-            });
-
-            ui.add_space(10.0);
-
-            // Segmented tab bar
-            egui::Frame::NONE
-                .fill(pal.sidebar_bg)
-                .stroke(egui::Stroke::new(1.0_f32, pal.border_subtle))
-                .corner_radius(egui::CornerRadius::same(5))
-                .inner_margin(egui::Margin::same(3))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let tab_w = ((ui.available_width() - 8.0) / 3.0).max(90.0);
-                        for (tab, key) in [
-                            (SettingsTab::General, TextKey::SettingsTabGeneral),
-                            (SettingsTab::Connection, TextKey::SettingsTabConnection),
-                            (SettingsTab::System, TextKey::SettingsTabSystem),
-                        ] {
-                            if ui
-                                .add(
-                                    pill_toggle(pal, state.tab == tab, tr(loc, key))
-                                        .min_size(egui::vec2(tab_w, 26.0)),
-                                )
-                                .clicked()
-                            {
-                                state.tab = tab;
-                            }
-                        }
-                    });
-                });
-
-            ui.add_space(12.0);
-
-            // Active tab body
-            match state.tab {
-                SettingsTab::General => {
-                    render_general_tab(ui, view, &mut actions);
-                }
-                SettingsTab::Connection => {
-                    render_connection_tab(ui, defaults, loc, pal, &mut actions);
-                }
-                SettingsTab::System => {
-                    render_system_tab(ui, view, &mut actions);
-                }
-            }
-
-            ui.add_space(14.0);
+            heading(ui, pal, tr(loc, TextKey::SettingsTitle), 24.0);
+            ui.add_space(8.0);
             paint_hairline(ui, pal.border_subtle);
-            ui.add_space(10.0);
-
-            // Footer
+            ui.add_space(8.0);
+            render_settings_body(ui, state, defaults, view, &mut actions, body_height);
+            ui.add_space(8.0);
+            paint_hairline(ui, pal.border_subtle);
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if ui
                     .add(
                         ghost_button(pal, tr(loc, TextKey::SettingsOpenAbout))
-                            .with_icon(ToolbarIcon::Info),
+                            .with_icon(ToolbarIcon::Info)
+                            .min_size(egui::vec2(0.0, 32.0)),
                     )
                     .clicked()
                 {
@@ -215,8 +154,8 @@ pub fn render_settings_modal(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add(
-                            primary_button(pal, tr(loc, TextKey::Close))
-                                .min_size(egui::vec2(78.0, 28.0)),
+                            secondary_button(pal, tr(loc, TextKey::Close))
+                                .min_size(egui::vec2(78.0, 32.0)),
                         )
                         .clicked()
                     {
@@ -234,447 +173,444 @@ pub fn render_settings_modal(
     actions
 }
 
+fn render_settings_body(
+    ui: &mut egui::Ui,
+    state: &mut SettingsDialogState,
+    defaults: &mut LaunchOptions,
+    view: &SettingsView<'_>,
+    actions: &mut SettingsActions,
+    height: f32,
+) {
+    if ui.available_width() >= 580.0 && height >= 144.0 {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 20.0;
+            egui::Frame::NONE
+                .fill(view.palette.sidebar_bg)
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(132.0);
+                        ui.set_min_height(height - 16.0);
+                        render_category_buttons(ui, state, view, true);
+                    });
+                });
+            render_category(ui, state.tab, defaults, view, actions, height);
+        });
+    } else {
+        let nav = ui.horizontal_wrapped(|ui| render_category_buttons(ui, state, view, false));
+        ui.add_space(6.0);
+        let height = (height - nav.response.rect.height() - 10.0).max(1.0);
+        render_category(ui, state.tab, defaults, view, actions, height);
+    }
+}
+
+fn render_category_buttons(
+    ui: &mut egui::Ui,
+    state: &mut SettingsDialogState,
+    view: &SettingsView<'_>,
+    sidebar: bool,
+) {
+    let width = if sidebar { ui.available_width() } else { 0.0 };
+    for tab in SettingsTab::ALL {
+        let selected = state.tab == tab;
+        let mut label = egui::RichText::new(tr(view.locale, tab.label())).size(13.0);
+        if selected {
+            label = label.strong().color(view.palette.accent_soft_text);
+        }
+        if ui
+            .add(
+                egui::Button::selectable(selected, label)
+                    .frame_when_inactive(selected)
+                    .min_size(egui::vec2(width, 34.0)),
+            )
+            .clicked()
+        {
+            state.tab = tab;
+        }
+    }
+}
+
+fn render_category(
+    ui: &mut egui::Ui,
+    tab: SettingsTab,
+    defaults: &mut LaunchOptions,
+    view: &SettingsView<'_>,
+    actions: &mut SettingsActions,
+    height: f32,
+) {
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(tab)
+                .max_height(height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().interact_size.y = 32.0;
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add_space(4.0);
+                    heading(ui, view.palette, tr(view.locale, tab.label()), 18.0);
+                    ui.add_space(8.0);
+                    match tab {
+                        SettingsTab::General => render_general_tab(ui, view, actions),
+                        SettingsTab::Connection => {
+                            render_connection_tab(ui, defaults, view, actions);
+                        }
+                        SettingsTab::System => render_system_tab(ui, view, actions),
+                    }
+                });
+        },
+    );
+}
+
+fn heading(ui: &mut egui::Ui, pal: &AppPalette, title: &str, size: f32) -> egui::Response {
+    ui.label(
+        egui::RichText::new(title)
+            .size(size)
+            .strong()
+            .color(pal.text_primary),
+    )
+}
+
+fn description(ui: &mut egui::Ui, pal: &AppPalette, text: &str) {
+    ui.label(
+        egui::RichText::new(text)
+            .size(13.0)
+            .color(pal.text_secondary),
+    );
+}
+
+fn row_divider(ui: &mut egui::Ui, pal: &AppPalette) {
+    ui.add_space(5.0);
+    paint_hairline(ui, pal.border_subtle);
+    ui.add_space(5.0);
+}
+
 fn render_general_tab(ui: &mut egui::Ui, view: &SettingsView<'_>, actions: &mut SettingsActions) {
     let loc = view.locale;
     let pal = view.palette;
 
-    // Language card
-    egui::Frame::NONE
-        .fill(pal.input_bg)
-        .stroke(egui::Stroke::new(1.0_f32, pal.border_subtle))
-        .corner_radius(egui::CornerRadius::same(5))
-        .inner_margin(egui::Margin::same(12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(
-                        egui::RichText::new(tr(loc, TextKey::SettingsLanguageLabel))
-                            .size(13.0)
-                            .strong()
-                            .color(pal.text_primary),
-                    );
-                    ui.label(
-                        egui::RichText::new(tr(loc, TextKey::SettingsLanguageHint))
-                            .size(11.5)
-                            .color(pal.text_muted),
-                    );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mut selected = loc;
-                    let selected_lbl = format!("{} ({})", loc.native_name(), loc.code());
-                    egui::ComboBox::from_id_salt("settings_language_picker")
-                        .width(156.0)
-                        .selected_text(selected_lbl)
-                        .show_ui(ui, |ui| {
-                            for &candidate in Locale::ALL {
-                                let label =
-                                    format!("{} ({})", candidate.native_name(), candidate.code());
-                                if ui
-                                    .selectable_value(&mut selected, candidate, label)
-                                    .clicked()
-                                    && selected != loc
-                                {
-                                    actions.set_locale = Some(selected);
-                                }
-                            }
-                        });
-                });
-            });
-        });
+    let mut selected = loc;
+    setting_row(
+        ui,
+        162.0,
+        |ui| {
+            let label = heading(ui, pal, tr(loc, TextKey::SettingsLanguageLabel), 14.0);
+            description(ui, pal, tr(loc, TextKey::SettingsLanguageHint));
+            label
+        },
+        |ui, width| {
+            pick_setting(
+                ui,
+                "settings_language_picker",
+                width,
+                &mut selected,
+                Locale::ALL,
+                Locale::native_name,
+            )
+        },
+    );
+    if selected != loc {
+        actions.set_locale = Some(selected);
+    }
 
-    ui.add_space(10.0);
-
-    // Theme card
-    egui::Frame::NONE
-        .fill(pal.input_bg)
-        .stroke(egui::Stroke::new(1.0_f32, pal.border_subtle))
-        .corner_radius(egui::CornerRadius::same(5))
-        .inner_margin(egui::Margin::same(12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                egui::RichText::new(tr(loc, TextKey::SettingsThemeLabel))
-                    .size(13.0)
-                    .strong()
-                    .color(pal.text_primary),
+    ui.add_space(6.0);
+    row_divider(ui, pal);
+    heading(ui, pal, tr(loc, TextKey::SettingsThemeLabel), 14.0);
+    description(ui, pal, tr(loc, TextKey::SettingsThemeHint));
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        for &pref in ThemePreference::ALL {
+            let icon = match pref {
+                ThemePreference::System => ToolbarIcon::ThemeAuto,
+                ThemePreference::Light => ToolbarIcon::Sun,
+                ThemePreference::Dark => ToolbarIcon::Moon,
+            };
+            let selected = view.theme_pref == pref;
+            let label = theme_label(loc, pref);
+            let response = ui.add(
+                toolbar_toggle(pal, selected, label)
+                    .with_icon(icon)
+                    .min_size(egui::vec2(96.0, 34.0)),
             );
-            ui.label(
-                egui::RichText::new(tr(loc, TextKey::SettingsThemeHint))
-                    .size(11.5)
-                    .color(pal.text_muted),
-            );
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let btn_w = ((ui.available_width() - 12.0) / 3.0).max(96.0);
-                for &pref in ThemePreference::ALL {
-                    let icon = match pref {
-                        ThemePreference::System => ToolbarIcon::ThemeAuto,
-                        ThemePreference::Light => ToolbarIcon::Sun,
-                        ThemePreference::Dark => ToolbarIcon::Moon,
-                    };
-                    if ui
-                        .add(
-                            pill_toggle(pal, view.theme_pref == pref, theme_label(loc, pref))
-                                .with_icon(icon)
-                                .min_size(egui::vec2(btn_w, 28.0)),
-                        )
-                        .clicked()
-                        && view.theme_pref != pref
-                    {
-                        actions.set_theme = Some(pref);
-                    }
-                }
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::Button, true, selected, label)
             });
-        });
+            if response.clicked() && !selected {
+                actions.set_theme = Some(pref);
+            }
+        }
+    });
 }
 
-#[allow(clippy::too_many_lines)]
-fn render_connection_tab(
+fn setting_row(
     ui: &mut egui::Ui,
-    defaults: &mut LaunchOptions,
-    loc: Locale,
-    pal: &AppPalette,
-    actions: &mut SettingsActions,
-) {
-    ui.label(
-        egui::RichText::new(tr(loc, TextKey::SettingsDefaultsHint))
-            .size(11.5)
-            .color(pal.text_muted),
-    );
-    ui.add_space(8.0);
-
-    let mut changed = false;
-    egui::Frame::NONE
-        .fill(pal.input_bg)
-        .stroke(egui::Stroke::new(1.0_f32, pal.border_subtle))
-        .corner_radius(egui::CornerRadius::same(5))
-        .inner_margin(egui::Margin::same(12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            egui::Grid::new("settings_conn_grid")
-                .num_columns(2)
-                .spacing([14.0, 8.0])
-                .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new(tr(loc, TextKey::SettingsEncryptionLabel))
-                            .size(12.5)
-                            .color(pal.text_secondary),
-                    );
-                    egui::ComboBox::from_id_salt("settings_def_enc")
-                        .width(248.0)
-                        .selected_text(encryption_label(loc, defaults.encryption))
-                        .show_ui(ui, |ui| {
-                            for level in [
-                                EncryptionLevel::PreferOn,
-                                EncryptionLevel::AlwaysMaximum,
-                                EncryptionLevel::PreferOff,
-                                EncryptionLevel::AlwaysOff,
-                            ] {
-                                if ui
-                                    .selectable_value(
-                                        &mut defaults.encryption,
-                                        level,
-                                        encryption_label(loc, level),
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                            }
-                        });
-                    ui.end_row();
-
-                    ui.label(
-                        egui::RichText::new(tr(loc, TextKey::SettingsEncodingLabel))
-                            .size(12.5)
-                            .color(pal.text_secondary),
-                    );
-                    egui::ComboBox::from_id_salt("settings_def_preset")
-                        .width(248.0)
-                        .selected_text(defaults.encoding.label(loc))
-                        .show_ui(ui, |ui| {
-                            for preset in [
-                                EncodingPreset::Auto,
-                                EncodingPreset::Tight,
-                                EncodingPreset::Zrle,
-                                EncodingPreset::Zlib,
-                                EncodingPreset::Trle,
-                                EncodingPreset::Hextile,
-                                EncodingPreset::Raw,
-                            ] {
-                                if ui
-                                    .selectable_value(
-                                        &mut defaults.encoding,
-                                        preset,
-                                        preset.label(loc),
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                            }
-                        });
-                    ui.end_row();
-
-                    ui.label(
-                        egui::RichText::new(tr(loc, TextKey::SettingsQualityLabel))
-                            .size(12.5)
-                            .color(pal.text_secondary),
-                    );
-                    egui::ComboBox::from_id_salt("settings_def_quality")
-                        .width(248.0)
-                        .selected_text(quality_label(loc, defaults.quality_mode))
-                        .show_ui(ui, |ui| {
-                            for mode in [
-                                QualityMode::Auto,
-                                QualityMode::High,
-                                QualityMode::Medium,
-                                QualityMode::Low,
-                            ] {
-                                if ui
-                                    .selectable_value(
-                                        &mut defaults.quality_mode,
-                                        mode,
-                                        quality_label(loc, mode),
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                            }
-                        });
-                    ui.end_row();
-
-                    ui.label(
-                        egui::RichText::new(tr(loc, TextKey::SettingsScalingLabel))
-                            .size(12.5)
-                            .color(pal.text_secondary),
-                    );
-                    egui::ComboBox::from_id_salt("settings_def_scaling")
-                        .width(248.0)
-                        .selected_text(scaling_label(loc, defaults.scaling))
-                        .show_ui(ui, |ui| {
-                            for mode in [
-                                ScalingMode::Fit,
-                                ScalingMode::Actual100,
-                                ScalingMode::AspectFill,
-                            ] {
-                                if ui
-                                    .selectable_value(
-                                        &mut defaults.scaling,
-                                        mode,
-                                        scaling_label(loc, mode),
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                            }
-                        });
-                    ui.end_row();
-
-                    ui.label(
-                        egui::RichText::new(tr(loc, TextKey::SettingsProxyLabel))
-                            .size(12.5)
-                            .color(pal.text_secondary),
-                    );
-                    let proxy_resp = ui.add_sized(
-                        [248.0, 26.0],
-                        egui::TextEdit::singleline(&mut defaults.proxy_setting)
-                            .align(egui::Align2::LEFT_CENTER)
-                            .margin(egui::Margin::symmetric(8, 3))
-                            .hint_text("direct | system | socks5://..."),
-                    );
-                    if proxy_resp.changed() {
-                        changed = true;
-                    }
-                    ui.end_row();
-                });
-
-            ui.add_space(10.0);
-            paint_hairline(ui, pal.border_subtle);
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .checkbox(&mut defaults.shared, tr(loc, TextKey::SettingsSharedLabel))
-                    .changed()
-                {
-                    changed = true;
-                }
-                ui.add_space(10.0);
-                if ui
-                    .checkbox(
-                        &mut defaults.view_only,
-                        tr(loc, TextKey::SettingsViewOnlyLabel),
-                    )
-                    .changed()
-                {
-                    changed = true;
-                }
-            });
-        });
-
-    if changed {
-        actions.connection_defaults_changed = true;
+    control_width: f32,
+    label: impl FnOnce(&mut egui::Ui) -> egui::Response,
+    control: impl FnOnce(&mut egui::Ui, f32) -> egui::Response,
+) -> egui::Response {
+    let width = ui.available_width();
+    if width >= control_width + 156.0 {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            let label = ui
+                .vertical(|ui| {
+                    ui.set_width(width - control_width - 16.0);
+                    label(ui)
+                })
+                .inner;
+            ui.vertical(|ui| {
+                ui.set_width(control_width);
+                control(ui, control_width).labelled_by(label.id)
+            })
+            .inner
+        })
+        .inner
+    } else {
+        let label = label(ui);
+        control(ui, control_width.min(width)).labelled_by(label.id)
     }
 }
 
-#[allow(clippy::too_many_lines)]
+fn pick_setting<T: Copy + PartialEq, Label: Into<egui::WidgetText>>(
+    ui: &mut egui::Ui,
+    id: &str,
+    width: f32,
+    value: &mut T,
+    options: &[T],
+    label: impl Fn(T) -> Label,
+) -> egui::Response {
+    let before = *value;
+    let mut response = egui::ComboBox::from_id_salt(id)
+        .width(width)
+        .selected_text(label(*value))
+        .wrap()
+        .show_ui(ui, |ui| {
+            for &option in options {
+                ui.selectable_value(value, option, label(option));
+            }
+        })
+        .response;
+    if *value != before {
+        response.mark_changed();
+    }
+    response
+}
+
+fn render_connection_tab(
+    ui: &mut egui::Ui,
+    defaults: &mut LaunchOptions,
+    view: &SettingsView<'_>,
+    actions: &mut SettingsActions,
+) {
+    let loc = view.locale;
+    let pal = view.palette;
+    description(ui, pal, tr(loc, TextKey::SettingsDefaultsHint));
+    ui.add_space(8.0);
+
+    let mut changed = connection_picker(
+        ui,
+        view,
+        (TextKey::SettingsEncryptionLabel, "settings_def_enc"),
+        &mut defaults.encryption,
+        &[
+            EncryptionLevel::PreferOn,
+            EncryptionLevel::AlwaysMaximum,
+            EncryptionLevel::PreferOff,
+            EncryptionLevel::AlwaysOff,
+        ],
+        |value| encryption_label(loc, value),
+    );
+    changed |= connection_picker(
+        ui,
+        view,
+        (TextKey::SettingsEncodingLabel, "settings_def_preset"),
+        &mut defaults.encoding,
+        &[
+            EncodingPreset::Auto,
+            EncodingPreset::Tight,
+            EncodingPreset::Zrle,
+            EncodingPreset::Zlib,
+            EncodingPreset::Trle,
+            EncodingPreset::Hextile,
+            EncodingPreset::Raw,
+        ],
+        |value| value.label(loc),
+    );
+    changed |= connection_picker(
+        ui,
+        view,
+        (TextKey::SettingsQualityLabel, "settings_def_quality"),
+        &mut defaults.quality_mode,
+        &[
+            QualityMode::Auto,
+            QualityMode::High,
+            QualityMode::Medium,
+            QualityMode::Low,
+        ],
+        |value| quality_label(loc, value),
+    );
+    changed |= connection_picker(
+        ui,
+        view,
+        (TextKey::SettingsScalingLabel, "settings_def_scaling"),
+        &mut defaults.scaling,
+        &[
+            ScalingMode::Fit,
+            ScalingMode::Actual100,
+            ScalingMode::AspectFill,
+        ],
+        |value| scaling_label(loc, value),
+    );
+    changed |= connection_field(
+        ui,
+        pal,
+        tr(loc, TextKey::SettingsProxyLabel),
+        |ui, width| {
+            ui.add_sized(
+                [width, 32.0],
+                egui::TextEdit::singleline(&mut defaults.proxy_setting)
+                    .align(egui::Align2::LEFT_CENTER)
+                    .margin(egui::Margin::symmetric(8, 3))
+                    .hint_text("direct | system | socks5://…"),
+            )
+        },
+    );
+
+    for (value, key) in [
+        (&mut defaults.shared, TextKey::SettingsSharedLabel),
+        (&mut defaults.view_only, TextKey::SettingsViewOnlyLabel),
+    ] {
+        changed |= ui.checkbox(value, tr(loc, key)).changed();
+    }
+    actions.connection_defaults_changed = changed;
+}
+
+fn connection_picker<T: Copy + PartialEq, Label: Into<egui::WidgetText>>(
+    ui: &mut egui::Ui,
+    view: &SettingsView<'_>,
+    (key, id): (TextKey, &str),
+    value: &mut T,
+    options: &[T],
+    label: impl Fn(T) -> Label,
+) -> bool {
+    connection_field(ui, view.palette, tr(view.locale, key), |ui, width| {
+        pick_setting(ui, id, width, value, options, label)
+    })
+}
+
+fn connection_field(
+    ui: &mut egui::Ui,
+    pal: &AppPalette,
+    label: &str,
+    control: impl FnOnce(&mut egui::Ui, f32) -> egui::Response,
+) -> bool {
+    let changed = setting_row(ui, 224.0, |ui| heading(ui, pal, label, 13.0), control).changed();
+    row_divider(ui, pal);
+    changed
+}
+
 fn render_system_tab(ui: &mut egui::Ui, view: &SettingsView<'_>, actions: &mut SettingsActions) {
     let loc = view.locale;
     let pal = view.palette;
 
-    // Updates card
-    egui::Frame::NONE
-        .fill(pal.input_bg)
-        .stroke(egui::Stroke::new(1.0_f32, pal.border_subtle))
-        .corner_radius(egui::CornerRadius::same(5))
-        .inner_margin(egui::Margin::same(12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(tr(loc, TextKey::SettingsUpdatesSection))
-                        .size(12.5)
-                        .strong()
-                        .color(pal.text_primary),
-                );
-                if let Some(new_ver) = view.update_available_version {
-                    badge_pill(
-                        ui,
-                        pal.accent_soft,
-                        pal.accent_soft_text,
-                        &format!("v{new_ver}"),
-                    );
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if view.update_checking {
-                        ui.horizontal(|ui| {
-                            ui.add(egui::Spinner::new().size(13.0).color(pal.accent));
-                            ui.label(
-                                egui::RichText::new(tr(loc, TextKey::SettingsCheckingUpdates))
-                                    .size(11.5)
-                                    .color(pal.text_secondary),
-                            );
-                        });
-                    } else if ui
-                        .add(secondary_button(
-                            pal,
-                            tr(loc, TextKey::SettingsCheckUpdatesNow),
-                        ))
-                        .clicked()
-                    {
-                        actions.check_updates = true;
-                    }
-                });
-            });
-            ui.add_space(6.0);
-            let mut startup = view.startup_update_check;
-            if ui
-                .checkbox(&mut startup, tr(loc, TextKey::SettingsStartupUpdateCheck))
-                .changed()
-            {
-                actions.set_startup_update_check = Some(startup);
-            }
-        });
+    ui.horizontal_wrapped(|ui| {
+        heading(ui, pal, tr(loc, TextKey::SettingsUpdatesSection), 14.0);
+        if let Some(version) = view.update_available_version {
+            badge_pill(
+                ui,
+                pal.accent_soft,
+                pal.accent_soft_text,
+                &format!("v{version}"),
+            );
+        }
+    });
+    let mut startup = view.startup_update_check;
+    if ui
+        .checkbox(&mut startup, tr(loc, TextKey::SettingsStartupUpdateCheck))
+        .changed()
+    {
+        actions.set_startup_update_check = Some(startup);
+    }
+    ui.horizontal_wrapped(|ui| {
+        actions.check_updates = ui
+            .add_enabled(
+                !view.update_checking,
+                secondary_button(pal, tr(loc, TextKey::SettingsCheckUpdatesNow))
+                    .min_size(egui::vec2(0.0, 32.0)),
+            )
+            .clicked();
+        if view.update_checking {
+            ui.add(egui::Spinner::new().size(14.0).color(pal.accent));
+            description(ui, pal, tr(loc, TextKey::SettingsCheckingUpdates));
+        }
+    });
 
     ui.add_space(10.0);
+    row_divider(ui, pal);
+    heading(ui, pal, tr(loc, TextKey::SettingsUtilitiesSection), 14.0);
+    ui.add_space(4.0);
 
-    // Utilities card
-    egui::Frame::NONE
-        .fill(pal.input_bg)
-        .stroke(egui::Stroke::new(1.0_f32, pal.border_subtle))
-        .corner_radius(egui::CornerRadius::same(5))
-        .inner_margin(egui::Margin::same(12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                egui::RichText::new(tr(loc, TextKey::SettingsUtilitiesSection))
-                    .size(12.5)
-                    .strong()
-                    .color(pal.text_primary),
-            );
-            ui.add_space(8.0);
-
-            if render_tool_action_row(
-                ui,
-                pal,
-                tr(loc, TextKey::SettingsUriRegistration),
-                tr(loc, TextKey::SettingsUriRegistrationHint),
-            ) {
-                actions.export_uri_registration = true;
-            }
-            ui.add_space(6.0);
-            paint_hairline(ui, pal.border_subtle);
-            ui.add_space(6.0);
-            if render_tool_action_row(
-                ui,
-                pal,
-                tr(loc, TextKey::SettingsDiagnosticsBundle),
-                tr(loc, TextKey::SettingsDiagnosticsBundleHint),
-            ) {
-                actions.export_diagnostics_zip = true;
-            }
-            ui.add_space(6.0);
-            paint_hairline(ui, pal.border_subtle);
-            ui.add_space(6.0);
-            if render_tool_action_row(
-                ui,
-                pal,
-                tr(loc, TextKey::SettingsClearThumbnails),
-                tr(loc, TextKey::SettingsClearThumbnailsHint),
-            ) {
-                actions.clear_thumbnails = true;
-            }
-        });
+    for (title, hint, action, button, destructive) in [
+        (
+            TextKey::SettingsUriRegistration,
+            TextKey::SettingsUriRegistrationHint,
+            &mut actions.export_uri_registration,
+            t(loc, "REG dosyası oluştur", "Create REG file"),
+            false,
+        ),
+        (
+            TextKey::SettingsDiagnosticsBundle,
+            TextKey::SettingsDiagnosticsBundleHint,
+            &mut actions.export_diagnostics_zip,
+            t(loc, "ZIP dışa aktar", "Export ZIP"),
+            false,
+        ),
+        (
+            TextKey::SettingsClearThumbnails,
+            TextKey::SettingsClearThumbnailsHint,
+            &mut actions.clear_thumbnails,
+            t(loc, "Önbelleği temizle", "Clear cache"),
+            true,
+        ),
+    ] {
+        *action = setting_row(
+            ui,
+            150.0,
+            |ui| {
+                let label = heading(ui, pal, tr(loc, title), 13.0);
+                description(ui, pal, tr(loc, hint));
+                label
+            },
+            |ui, width| {
+                let button = if destructive {
+                    danger_button(pal, button)
+                } else {
+                    secondary_button(pal, button)
+                };
+                ui.add(button.min_size(egui::vec2(width, 32.0)))
+            },
+        )
+        .clicked();
+        row_divider(ui, pal);
+    }
 
     if let Ok(paths) = AppPaths::resolve_default() {
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new(format!("{}:", tr(loc, TextKey::SettingsStorageSection)))
-                    .size(11.0)
-                    .color(pal.text_muted),
-            );
-            ui.label(
+        heading(ui, pal, tr(loc, TextKey::SettingsStorageSection), 13.0);
+        ui.add(
+            egui::Label::new(
                 egui::RichText::new(paths.data_dir.display().to_string())
                     .monospace()
-                    .size(11.0)
+                    .size(12.0)
                     .color(pal.text_secondary),
-            );
-        });
+            )
+            .wrap()
+            .selectable(true),
+        );
     }
-}
-
-fn render_tool_action_row(
-    ui: &mut egui::Ui,
-    pal: &AppPalette,
-    action_label: &str,
-    description: &str,
-) -> bool {
-    let mut clicked = false;
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.set_max_width(292.0);
-            ui.label(
-                egui::RichText::new(description)
-                    .size(11.5)
-                    .color(pal.text_secondary),
-            );
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add(secondary_button(pal, action_label).min_size(egui::vec2(144.0, 26.0)))
-                .clicked()
-            {
-                clicked = true;
-            }
-        });
-    });
-    clicked
 }
 
 /// Renders the standalone About popup window with app details and developer attribution.
@@ -905,24 +841,4 @@ pub fn render_about_modal(
     }
 
     actions
-}
-
-fn paint_settings_badge(ui: &mut egui::Ui, pal: &AppPalette) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-    ui.painter().rect(
-        rect,
-        6.0,
-        pal.accent_soft,
-        egui::Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.45)),
-        egui::StrokeKind::Inside,
-    );
-    paint_toolbar_icon(
-        ui.painter(),
-        rect.center(),
-        ToolbarIcon::Settings,
-        pal.accent,
-    );
 }

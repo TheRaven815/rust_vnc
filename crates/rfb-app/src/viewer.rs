@@ -69,7 +69,7 @@ use crate::session_state::{
     ChatMessage, MonitorSelection, PendingRedirect, ReconnectState, ScalingMode, SessionTab,
     ViewportLayout, apply_bump_scroll, current_hms_string, layout_viewport_to_framebuffer,
 };
-use crate::session_ui::{SessionUiActions, render_session_view};
+use crate::session_ui::{SessionUiActions, paint_session_cursor, render_session_view};
 use crate::settings_ui::{
     AboutActions, SettingsActions, SettingsDialogState, SettingsView, render_about_modal,
     render_settings_modal,
@@ -222,7 +222,7 @@ impl EncodingPreset {
 /// Remote cursor rendering preference in the active session viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorMode {
-    /// Draw the remote cursor (hide duplicate OS arrow inside canvas).
+    /// Draw the remote cursor shape at the local pointer, with the OS arrow as fallback.
     Remote,
     /// Draw a RealVNC-style local dot cursor plus the server-confirmed remote cursor.
     Dot,
@@ -346,7 +346,6 @@ struct WindowSurface {
     app_icon_tex: Option<egui::TextureHandle>,
     role: WindowRole,
     modifiers: Modifiers,
-    last_cursor: Option<egui::Pos2>,
     multi_pan: egui::Vec2,
 }
 
@@ -460,7 +459,6 @@ impl WindowSurface {
             app_icon_tex,
             role,
             modifiers: Modifiers::default(),
-            last_cursor: None,
             multi_pan: egui::Vec2::ZERO,
         })
     }
@@ -1704,6 +1702,9 @@ impl ViewerApp {
             tab.session_password = session_pw;
             tab.connected_at = Instant::now();
             tab.thumbnail_saved = false;
+            tab.remote_cursor_pos = None;
+            tab.server_cursor_pos = None;
+            tab.remote_cursor_shape = None;
             tab.cursor_texture = None;
             return;
         }
@@ -2719,12 +2720,19 @@ impl ViewerApp {
                         &palette,
                     );
                 }
+                if let Some((sid, _)) = &session_actions
+                    && close_tab_id != Some(*sid)
+                    && let Some(tab) = self.sessions.iter_mut().find(|s| s.id == *sid)
+                {
+                    apply_session_cursor(ctx, &surf.window, tab);
+                }
             }
             WindowRole::DetachedSession { session_id } => {
                 if let Some(tab) = self.sessions.iter_mut().find(|s| s.id == session_id) {
                     let act =
                         render_session_view(root_ui, tab, active_fb_tex, true, locale, &palette);
                     session_actions = Some((session_id, act));
+                    apply_session_cursor(ctx, &surf.window, tab);
                 }
             }
             WindowRole::MultiSurfaceMonitor {
@@ -2768,50 +2776,6 @@ impl ViewerApp {
             });
         surf.egui_state
             .handle_platform_output(&surf.window, full_output.platform_output);
-
-        // Hide duplicate OS cursor arrow ONLY when pointer is directly over the remote desktop
-        // (never hide over tab bar, docked toolbar, popups, or floating drawers!).
-        let hide_os_cursor = match role {
-            WindowRole::Main => match self.active_tab {
-                MainTab::Session(sid) => {
-                    self.sessions.iter().find(|s| s.id == sid).is_some_and(|s| {
-                        !s.annotation.is_active()
-                            && matches!(s.cursor_mode, CursorMode::Remote | CursorMode::Dot)
-                            && surf.last_cursor.is_some_and(|p| {
-                                s.last_layout.is_some_and(|l| {
-                                    is_pointer_on_remote_viewport(
-                                        &surf.egui_ctx,
-                                        s.viewport_layer_id,
-                                        &l,
-                                        p,
-                                    )
-                                })
-                            })
-                    })
-                }
-                MainTab::AddressBook => false,
-            },
-            WindowRole::DetachedSession { session_id } => self
-                .sessions
-                .iter()
-                .find(|s| s.id == session_id)
-                .is_some_and(|s| {
-                    !s.annotation.is_active()
-                        && matches!(s.cursor_mode, CursorMode::Remote | CursorMode::Dot)
-                        && surf.last_cursor.is_some_and(|p| {
-                            s.last_layout.is_some_and(|l| {
-                                is_pointer_on_remote_viewport(
-                                    &surf.egui_ctx,
-                                    s.viewport_layer_id,
-                                    &l,
-                                    p,
-                                )
-                            })
-                        })
-                }),
-            WindowRole::MultiSurfaceMonitor { .. } => false,
-        };
-        surf.window.set_cursor_visible(!hide_os_cursor);
 
         // Render egui pass to wgpu surface
         let tris = surf
@@ -2993,9 +2957,6 @@ impl ViewerApp {
             WindowEvent::CursorMoved { position, .. } => {
                 #[allow(clippy::cast_possible_truncation)]
                 let pos = egui::pos2((position.x / scale) as f32, (position.y / scale) as f32);
-                if let Some(surf) = self.windows.get_mut(&window_id) {
-                    surf.last_cursor = Some(pos);
-                }
                 s.last_cursor_logical = Some(pos);
 
                 // Edge bump-scrolling when zoomed in
@@ -3486,12 +3447,19 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session_id) {
                     match event {
                         SessionEvent::CursorShapeUpdated(shape) => {
-                            s.remote_cursor_shape = Some(shape);
+                            // A hidden cursor can have dimensions but no visible pixels.
+                            s.remote_cursor_shape = (!shape.is_empty()
+                                && shape
+                                    .rgba_premultiplied
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .any(|pixel| pixel[3] != 0))
+                            .then_some(shape);
                             s.cursor_texture = None;
                         }
                         SessionEvent::CursorPositionUpdated { x, y } => {
                             s.server_cursor_pos = Some((x, y));
-                            s.remote_cursor_pos = Some((x, y));
                         }
                         SessionEvent::DesktopNameChanged(new_name) => {
                             s.info.desktop_name = new_name;
@@ -3577,6 +3545,24 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                         SessionEvent::Closed { reason, detail } => {
                             s.closed_reason = Some(reason);
                             s.status_note = detail;
+                            // Restore immediately even if the next GPU frame is skipped.
+                            for surf in self.windows.values_mut() {
+                                let shows_session = match surf.role {
+                                    WindowRole::Main => {
+                                        self.active_tab == MainTab::Session(session_id)
+                                    }
+                                    WindowRole::DetachedSession { session_id: id } => {
+                                        id == session_id
+                                    }
+                                    WindowRole::MultiSurfaceMonitor { .. } => false,
+                                };
+                                if shows_session {
+                                    surf.egui_state.handle_platform_output(
+                                        &surf.window,
+                                        egui::PlatformOutput::default(),
+                                    );
+                                }
+                            }
                             if matches!(
                                 reason,
                                 CloseReason::NetworkError | CloseReason::RemoteDisconnect
@@ -3833,7 +3819,20 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                     surf.window.request_redraw();
                 }
             }
+            WindowEvent::CursorLeft { .. } => {
+                if let Some(surf) = self.windows.get_mut(&window_id) {
+                    // Restore the OS cursor before it enters another window. Processing
+                    // platform output also clears egui-winit's cursor cache on leave.
+                    surf.egui_state
+                        .handle_platform_output(&surf.window, egui::PlatformOutput::default());
+                    surf.window.set_cursor_visible(true);
+                }
+            }
             WindowEvent::Focused(false) => {
+                if let Some(surf) = self.windows.get_mut(&window_id) {
+                    surf.egui_state
+                        .handle_platform_output(&surf.window, egui::PlatformOutput::default());
+                }
                 if let Some((sid, _)) = self.session_id_for_window(window_id)
                     && let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid)
                 {
@@ -3871,6 +3870,18 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
             }
             _ => {}
         }
+    }
+}
+
+fn apply_session_cursor(ctx: &egui::Context, window: &Window, tab: &mut SessionTab) {
+    let local_pos = ctx.pointer_hover_pos().filter(|&pos| {
+        window.has_focus()
+            && tab.last_layout.is_some_and(|layout| {
+                is_pointer_on_remote_viewport(ctx, tab.viewport_layer_id, &layout, pos)
+            })
+    });
+    if paint_session_cursor(ctx, tab, local_pos) {
+        ctx.set_cursor_icon(egui::CursorIcon::None);
     }
 }
 

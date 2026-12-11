@@ -201,9 +201,6 @@ pub fn render_session_view(
                     egui::Color32::WHITE,
                 );
 
-                // Draw remote cursor overlay
-                draw_remote_cursor_overlay(ctx, &painter, session, &layout);
-
                 // Draw on-screen annotations aligned to framebuffer coordinates
                 session.annotation.paint(
                     &painter,
@@ -455,7 +452,7 @@ fn render_toolbar_row(
     palette: &AppPalette,
     actions: &mut SessionUiActions,
 ) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
 
         // Pin (fullscreen floating) or Collapse (windowed docked)
@@ -2551,77 +2548,81 @@ fn render_redirect_confirm_modal(
     }
 }
 
-fn draw_remote_cursor_overlay(
+/// Draws the session cursor after the toolbar, menus and dialogs have been laid out.
+/// Returns whether the painted cursor can replace the local system cursor.
+pub fn paint_session_cursor(
     ctx: &egui::Context,
-    painter: &egui::Painter,
     session: &mut SessionTab,
-    layout: &crate::session_state::ViewportLayout,
-) {
-    let Some((fb_x, fb_y)) = session.remote_cursor_pos.or(session.server_cursor_pos) else {
-        return;
+    local_pos: Option<egui::Pos2>,
+) -> bool {
+    if session.closed_reason.is_some() || session.annotation.is_active() {
+        return false;
+    }
+    let (Some(layout), Some(layer)) = (session.last_layout, session.viewport_layer_id) else {
+        return false;
     };
-    let Some(cursor_pos) = layout_framebuffer_to_viewport(fb_x, fb_y, layout) else {
-        return;
+    let painter = ctx.layer_painter(layer).with_clip_rect(layout.image_rect);
+    let bitmap_pos = match session.cursor_mode {
+        CursorMode::Remote => local_pos,
+        CursorMode::Dot | CursorMode::Local => session
+            .server_cursor_pos
+            .or(session.remote_cursor_pos)
+            .and_then(|(x, y)| layout_framebuffer_to_viewport(x, y, &layout)),
     };
 
-    if session.cursor_mode == CursorMode::Dot {
+    let mut drew_bitmap = false;
+    if let Some(cursor_pos) = bitmap_pos
+        && let Some(shape) = session.remote_cursor_shape.as_ref()
+    {
+        let scale = egui::vec2(
+            layout.image_rect.width() / layout.crop_size.0,
+            layout.image_rect.height() / layout.crop_size.1,
+        );
+        let size = egui::vec2(
+            f32::from(shape.width) * scale.x,
+            f32::from(shape.height) * scale.y,
+        );
+        let hotspot = egui::vec2(
+            f32::from(shape.hotspot_x) * scale.x,
+            f32::from(shape.hotspot_y) * scale.y,
+        );
+        let rect = egui::Rect::from_min_size(cursor_pos - hotspot, size);
+        // At a viewport edge, clipping can hide every visible pixel of the bitmap.
+        if size.x >= 2.0
+            && size.y >= 2.0
+            && (session.cursor_mode != CursorMode::Remote || layout.image_rect.contains_rect(rect))
+        {
+            let texture = session.cursor_texture.get_or_insert_with(|| {
+                let image = egui::ColorImage::from_rgba_premultiplied(
+                    [usize::from(shape.width), usize::from(shape.height)],
+                    &shape.rgba_premultiplied,
+                );
+                ctx.load_texture(
+                    format!("remote_cursor_{}", session.id),
+                    image,
+                    egui::TextureOptions::NEAREST,
+                )
+            });
+            painter.image(
+                texture.id(),
+                rect,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+            drew_bitmap = true;
+        }
+    }
+
+    if session.cursor_mode == CursorMode::Dot
+        && let Some(cursor_pos) = local_pos
+    {
         painter.circle_filled(cursor_pos, 3.5, egui::Color32::WHITE);
         painter.circle_stroke(
             cursor_pos,
             4.0,
             egui::Stroke::new(1.5_f32, egui::Color32::BLACK),
         );
+        return true;
     }
-
-    if let Some(shape) = session.remote_cursor_shape.as_ref()
-        && !shape.is_empty()
-    {
-        if session.cursor_texture.is_none() {
-            let image = egui::ColorImage::from_rgba_premultiplied(
-                [usize::from(shape.width), usize::from(shape.height)],
-                &shape.rgba_premultiplied,
-            );
-            session.cursor_texture = Some(ctx.load_texture(
-                format!("remote_cursor_{}", session.id),
-                image,
-                egui::TextureOptions::NEAREST,
-            ));
-        }
-        if let Some(tex) = session.cursor_texture.as_ref() {
-            let scale_x = layout.image_rect.width() / layout.crop_size.0.max(1.0);
-            let scale_y = layout.image_rect.height() / layout.crop_size.1.max(1.0);
-            let draw_w = f32::from(shape.width) * scale_x;
-            let draw_h = f32::from(shape.height) * scale_y;
-            let top_left = egui::pos2(
-                cursor_pos.x - f32::from(shape.hotspot_x) * scale_x,
-                cursor_pos.y - f32::from(shape.hotspot_y) * scale_y,
-            );
-            let cursor_rect = egui::Rect::from_min_size(top_left, egui::vec2(draw_w, draw_h));
-            painter.image(
-                tex.id(),
-                cursor_rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
-            );
-            return;
-        }
-    }
-
-    // Crisp fallback remote arrow if server hasn't sent a custom cursor bitmap yet
-    if session.cursor_mode == CursorMode::Remote {
-        let arrow = [
-            cursor_pos,
-            cursor_pos + egui::vec2(0.0, 15.0),
-            cursor_pos + egui::vec2(4.0, 11.5),
-            cursor_pos + egui::vec2(7.5, 17.5),
-            cursor_pos + egui::vec2(10.0, 16.0),
-            cursor_pos + egui::vec2(6.5, 10.0),
-            cursor_pos + egui::vec2(11.5, 10.0),
-        ];
-        painter.add(egui::Shape::convex_polygon(
-            arrow.to_vec(),
-            egui::Color32::WHITE,
-            egui::Stroke::new(1.5_f32, egui::Color32::BLACK),
-        ));
-    }
+    session.cursor_mode == CursorMode::Remote && drew_bitmap
 }

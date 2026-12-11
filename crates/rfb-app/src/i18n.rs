@@ -132,7 +132,6 @@ pub enum TextKey {
     StopListening,
 
     // Settings popup tabs & sections
-    SettingsSubtitle,
     SettingsTabGeneral,
     SettingsTabConnection,
     SettingsTabSystem,
@@ -316,46 +315,43 @@ const fn lookup_tr(key: TextKey) -> Option<&'static str> {
         TextKey::StartListening => "Dinlemeyi Başlat",
         TextKey::StopListening => "Dinlemeyi Durdur",
 
-        TextKey::SettingsSubtitle => "Dil, görünüm, varsayılan bağlantı ve sistem tercihleri",
         TextKey::SettingsTabGeneral => "Genel",
         TextKey::SettingsTabConnection => "Bağlantı",
-        TextKey::SettingsTabSystem => "Sistem & Araçlar",
-        TextKey::SettingsLanguageLabel => "Uygulama Dili",
-        TextKey::SettingsLanguageHint => "Arayüz dili anında güncellenir ve kaydedilir.",
-        TextKey::SettingsThemeLabel => "Görünüm Teması",
-        TextKey::SettingsThemeHint => {
-            "Uygulama yüzeyi ve pencere başlık çubuğu eşzamanlı güncellenir."
-        }
+        TextKey::SettingsTabSystem => "Sistem ve araçlar",
+        TextKey::SettingsLanguageLabel => "Uygulama dili",
+        TextKey::SettingsLanguageHint => "Seçtiğin dil hemen uygulanır.",
+        TextKey::SettingsThemeLabel => "Görünüm",
+        TextKey::SettingsThemeHint => "Açık veya koyu temayı seç ya da sistem ayarını kullan.",
         TextKey::SettingsDefaultsHint => {
-            "Doğrudan bağlantı çubuğu ve yeni oturumlar için varsayılan değerler."
+            "Bu tercihler doğrudan bağlantılarda ve yeni oturumlarda kullanılır."
         }
-        TextKey::SettingsEncryptionLabel => "Varsayılan Güvenlik:",
-        TextKey::SettingsEncodingLabel => "Kodlama (Encoding):",
-        TextKey::SettingsQualityLabel => "Görüntü Kalitesi:",
-        TextKey::SettingsScalingLabel => "Ölçekleme:",
-        TextKey::SettingsProxyLabel => "Proxy:",
-        TextKey::SettingsSharedLabel => "Paylaşımlı oturum (Shared)",
-        TextKey::SettingsViewOnlyLabel => "Sadece izleme modu (View Only)",
+        TextKey::SettingsEncryptionLabel => "Şifreleme",
+        TextKey::SettingsEncodingLabel => "Kodlama",
+        TextKey::SettingsQualityLabel => "Görüntü kalitesi",
+        TextKey::SettingsScalingLabel => "Ölçekleme",
+        TextKey::SettingsProxyLabel => "Proxy",
+        TextKey::SettingsSharedLabel => "Paylaşımlı oturum",
+        TextKey::SettingsViewOnlyLabel => "Yalnızca görüntüle",
         TextKey::SettingsUpdatesSection => "Güncellemeler",
         TextKey::SettingsStartupUpdateCheck => "Başlangıçta güncellemeleri otomatik kontrol et",
-        TextKey::SettingsCheckUpdatesNow => "Güncellemeleri Kontrol Et",
+        TextKey::SettingsCheckUpdatesNow => "Güncellemeleri kontrol et",
         TextKey::SettingsCheckingUpdates => "Kontrol ediliyor...",
-        TextKey::SettingsUtilitiesSection => "Sistem ve Bakım Araçları",
-        TextKey::SettingsUriRegistration => "Protokol Kaydı (.reg)",
+        TextKey::SettingsUtilitiesSection => "Bakım",
+        TextKey::SettingsUriRegistration => "Protokol kaydı (.reg)",
         TextKey::SettingsUriRegistrationHint => {
             "rustvnc:// bağlantıları ve .vnc dosyaları için Windows kayıt dosyası oluştur"
         }
-        TextKey::SettingsDiagnosticsBundle => "Tanılama Paketi (.zip)",
+        TextKey::SettingsDiagnosticsBundle => "Tanılama paketi (.zip)",
         TextKey::SettingsDiagnosticsBundleHint => {
             "Parolalardan arındırılmış log, yapılandırma ve sistem raporu dışa aktar"
         }
-        TextKey::SettingsClearThumbnails => "Önizleme Önbelleğini Temizle",
+        TextKey::SettingsClearThumbnails => "Önizleme önbelleği",
         TextKey::SettingsClearThumbnailsHint => {
             "Kayıtlı bilgisayar kartlarının masaüstü küçük resimlerini temizle"
         }
         TextKey::SettingsThumbnailsCleared => "Önizleme önbelleği temizlendi.",
-        TextKey::SettingsStorageSection => "Veri Klasörü",
-        TextKey::SettingsOpenAbout => "Hakkında...",
+        TextKey::SettingsStorageSection => "Veri klasörü",
+        TextKey::SettingsOpenAbout => "Hakkında",
 
         TextKey::AboutDescription => {
             "Tamamen Rust ile geliştirilmiş, GPU hızlandırmalı, güvenli ve çoklu oturum destekli çapraz platform VNC istemcisi ve yerleşik sunucusu."
@@ -438,48 +434,43 @@ const fn lookup_en(key: TextKey) -> &'static str {
         TextKey::StartListening => "Start Listening",
         TextKey::StopListening => "Stop Listening",
 
-        TextKey::SettingsSubtitle => {
-            "Language, appearance, default connection, and system preferences"
-        }
         TextKey::SettingsTabGeneral => "General",
         TextKey::SettingsTabConnection => "Connection",
-        TextKey::SettingsTabSystem => "System & Tools",
-        TextKey::SettingsLanguageLabel => "Application Language",
-        TextKey::SettingsLanguageHint => {
-            "UI language updates immediately and is saved automatically."
-        }
-        TextKey::SettingsThemeLabel => "Appearance Theme",
-        TextKey::SettingsThemeHint => "Application surfaces and OS window title bar stay in sync.",
+        TextKey::SettingsTabSystem => "System & tools",
+        TextKey::SettingsLanguageLabel => "Application language",
+        TextKey::SettingsLanguageHint => "Language changes take effect immediately.",
+        TextKey::SettingsThemeLabel => "Appearance",
+        TextKey::SettingsThemeHint => "Choose light or dark, or follow your system setting.",
         TextKey::SettingsDefaultsHint => {
-            "Default parameters applied to the direct connection bar and new sessions."
+            "These preferences apply to direct connections and new sessions."
         }
-        TextKey::SettingsEncryptionLabel => "Default Security:",
-        TextKey::SettingsEncodingLabel => "Encoding:",
-        TextKey::SettingsQualityLabel => "Image Quality:",
-        TextKey::SettingsScalingLabel => "Scaling:",
-        TextKey::SettingsProxyLabel => "Proxy:",
+        TextKey::SettingsEncryptionLabel => "Encryption",
+        TextKey::SettingsEncodingLabel => "Encoding",
+        TextKey::SettingsQualityLabel => "Image quality",
+        TextKey::SettingsScalingLabel => "Scaling",
+        TextKey::SettingsProxyLabel => "Proxy",
         TextKey::SettingsSharedLabel => "Shared session",
         TextKey::SettingsViewOnlyLabel => "View-only mode",
         TextKey::SettingsUpdatesSection => "Updates",
         TextKey::SettingsStartupUpdateCheck => "Automatically check for updates on startup",
-        TextKey::SettingsCheckUpdatesNow => "Check for Updates",
+        TextKey::SettingsCheckUpdatesNow => "Check for updates",
         TextKey::SettingsCheckingUpdates => "Checking...",
-        TextKey::SettingsUtilitiesSection => "System & Maintenance Tools",
-        TextKey::SettingsUriRegistration => "URI Registration (.reg)",
+        TextKey::SettingsUtilitiesSection => "Maintenance",
+        TextKey::SettingsUriRegistration => "URI registration (.reg)",
         TextKey::SettingsUriRegistrationHint => {
             "Export Windows registry file for rustvnc:// links and .vnc files"
         }
-        TextKey::SettingsDiagnosticsBundle => "Diagnostics Bundle (.zip)",
+        TextKey::SettingsDiagnosticsBundle => "Diagnostics bundle (.zip)",
         TextKey::SettingsDiagnosticsBundleHint => {
             "Export a secret-redacted archive of logs, config, and system info"
         }
-        TextKey::SettingsClearThumbnails => "Clear Thumbnail Cache",
+        TextKey::SettingsClearThumbnails => "Thumbnail cache",
         TextKey::SettingsClearThumbnailsHint => {
             "Remove cached desktop preview thumbnails from saved cards"
         }
         TextKey::SettingsThumbnailsCleared => "Thumbnail cache cleared.",
-        TextKey::SettingsStorageSection => "Data Directory",
-        TextKey::SettingsOpenAbout => "About...",
+        TextKey::SettingsStorageSection => "Data directory",
+        TextKey::SettingsOpenAbout => "About",
 
         TextKey::AboutDescription => {
             "Pure-Rust, GPU-accelerated, secure multi-session cross-platform VNC Viewer with an integrated inbound VNC server."

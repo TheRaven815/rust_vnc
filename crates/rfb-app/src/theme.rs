@@ -619,44 +619,7 @@ pub fn header_icon_button(
     badge_dot: Option<egui::Color32>,
     tooltip: &str,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if ui.is_rect_visible(rect) {
-        let hovered = resp.hovered();
-        let pressed = resp.is_pointer_button_down_on();
-        let (bg, stroke, fg) = if pressed {
-            (
-                palette.control_active_bg,
-                egui::Stroke::new(1.0_f32, palette.accent),
-                palette.text_primary,
-            )
-        } else if active {
-            (
-                palette.control_hover_bg,
-                egui::Stroke::new(1.0_f32, palette.accent),
-                palette.text_primary,
-            )
-        } else if hovered {
-            (
-                palette.control_hover_bg,
-                egui::Stroke::new(1.0_f32, palette.border_hover),
-                palette.text_primary,
-            )
-        } else {
-            (
-                egui::Color32::TRANSPARENT,
-                egui::Stroke::NONE,
-                palette.text_secondary,
-            )
-        };
-        let painter = ui.painter();
-        painter.rect(rect, 4.0, bg, stroke, egui::StrokeKind::Inside);
-        paint_toolbar_icon(painter, rect.center(), icon, fg);
-        if let Some(dot) = badge_dot {
-            painter.circle_filled(egui::pos2(rect.right() - 4.5, rect.top() + 4.5), 3.0, dot);
-        }
-    }
-    resp.on_hover_text(tooltip)
+    icon_toolbar_button(ui, palette, icon, active, false, badge_dot, tooltip)
 }
 
 /// Renders a clean, understated full-width sidebar navigation row (`4px` radius, neutral active
@@ -925,233 +888,250 @@ pub fn paint_toolbar_icon(
     icon: ToolbarIcon,
     color: egui::Color32,
 ) {
-    let s = egui::Stroke::new(1.5_f32, color);
-    let thin = egui::Stroke::new(1.25_f32, color);
+    let stroke = egui::Stroke::new(1.5, color);
     let p = |dx: f32, dy: f32| egui::pos2(center.x + dx, center.y + dy);
+    let line = |[x1, y1]: [f32; 2], [x2, y2]: [f32; 2]| {
+        painter.line_segment([p(x1, y1), p(x2, y2)], stroke)
+    };
+    let path = |points: &[[f32; 2]]| {
+        painter.add(egui::Shape::line(
+            points.iter().map(|&[x, y]| p(x, y)).collect(),
+            stroke,
+        ));
+    };
+    let outline = |points: &[[f32; 2]]| {
+        painter.add(egui::Shape::closed_line(
+            points.iter().map(|&[x, y]| p(x, y)).collect(),
+            stroke,
+        ));
+    };
+    let curve = |points: [[f32; 2]; 4]| {
+        painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+            points.map(|[x, y]| p(x, y)),
+            false,
+            egui::Color32::TRANSPARENT,
+            stroke,
+        ));
+    };
 
     match icon {
         ToolbarIcon::Pin => {
-            painter.line_segment([p(-4.0, -5.5), p(4.0, -5.5)], s);
-            painter.line_segment([p(-2.5, -5.5), p(-3.5, 0.5)], s);
-            painter.line_segment([p(2.5, -5.5), p(3.5, 0.5)], s);
-            painter.line_segment([p(-5.0, 0.5), p(5.0, 0.5)], s);
-            painter.line_segment([p(0.0, 0.5), p(0.0, 6.0)], s);
+            outline(&[
+                [-3.5, -6.0],
+                [3.5, -6.0],
+                [2.5, -2.0],
+                [4.5, 0.5],
+                [4.5, 1.5],
+                [-4.5, 1.5],
+                [-4.5, 0.5],
+                [-2.5, -2.0],
+            ]);
+            line([0.0, 1.5], [0.0, 6.5]);
         }
-        ToolbarIcon::ChevronUp => {
-            painter.line_segment([p(-4.0, 1.8), p(0.0, -2.2)], s);
-            painter.line_segment([p(0.0, -2.2), p(4.0, 1.8)], s);
-        }
-        ToolbarIcon::ChevronDown => {
-            painter.line_segment([p(-4.0, -1.8), p(0.0, 2.2)], s);
-            painter.line_segment([p(0.0, 2.2), p(4.0, -1.8)], s);
-        }
-        ToolbarIcon::ChevronRight => {
-            painter.line_segment([p(-1.8, -4.0), p(2.2, 0.0)], s);
-            painter.line_segment([p(2.2, 0.0), p(-1.8, 4.0)], s);
-        }
+        ToolbarIcon::ChevronUp => path(&[[-4.0, 2.0], [0.0, -2.0], [4.0, 2.0]]),
+        ToolbarIcon::ChevronDown => path(&[[-4.0, -2.0], [0.0, 2.0], [4.0, -2.0]]),
+        ToolbarIcon::ChevronRight => path(&[[-2.0, -4.0], [2.0, 0.0], [-2.0, 4.0]]),
         ToolbarIcon::Sun => {
-            painter.circle_stroke(center, 3.2, s);
+            painter.circle_stroke(center, 3.0, stroke);
             for i in 0_u8..8 {
                 let angle = f32::from(i) * std::f32::consts::FRAC_PI_4;
                 let (sin, cos) = angle.sin_cos();
-                painter.line_segment([p(cos * 5.0, sin * 5.0), p(cos * 6.8, sin * 6.8)], thin);
+                line([cos * 5.2, sin * 5.2], [cos * 6.7, sin * 6.7]);
             }
         }
         ToolbarIcon::Moon => {
-            // Crisp crescent moon polygon
-            let outer_r = 5.8_f32;
-            let mut pts = Vec::with_capacity(18);
-            // Outer arc from -55 deg to +155 deg
-            for step in 0_u8..=10 {
-                let t = f32::from(step) / 10.0;
-                let a = -0.95 + t * 3.65;
-                let (sin, cos) = a.sin_cos();
-                pts.push(p(cos * outer_r, sin * outer_r));
-            }
-            // Inner cutout arc returning back
-            let offset_x = 2.4_f32;
-            let offset_y = -1.6_f32;
-            let cut_r = 4.6_f32;
-            for step in (0_u8..=8).rev() {
-                let t = f32::from(step) / 8.0;
-                let a = -0.35 + t * 2.55;
-                let (sin, cos) = a.sin_cos();
-                pts.push(p(offset_x + cos * cut_r, offset_y + sin * cut_r));
-            }
-            painter.add(egui::Shape::closed_line(pts, s));
+            let top = [0.5, -6.0];
+            let bottom_left = [-4.0, 5.0];
+            let right = [6.0, 1.0];
+            curve([top, [-5.5, -6.5], [-8.5, 1.3], bottom_left]);
+            curve([bottom_left, [0.0, 8.0], [5.5, 5.7], right]);
+            curve([right, [1.6, 3.0], [-2.0, -1.6], top]);
         }
         ToolbarIcon::ThemeAuto => {
-            painter.circle_stroke(center, 5.6, s);
+            painter.circle_stroke(center, 6.0, stroke);
             // Fill left semicircle to represent Auto Light/Dark
             let mut semi = Vec::with_capacity(14);
             for step in 0_u8..=12 {
                 let t = f32::from(step) / 12.0;
                 let a = std::f32::consts::FRAC_PI_2 + t * std::f32::consts::PI;
                 let (sin, cos) = a.sin_cos();
-                semi.push(p(cos * 5.0, sin * 5.0));
+                semi.push(p(cos * 6.0, sin * 6.0));
             }
             painter.add(egui::Shape::convex_polygon(semi, color, egui::Stroke::NONE));
         }
         ToolbarIcon::Settings => {
-            painter.circle_stroke(center, 2.3, s);
-            painter.circle_stroke(center, 4.7, thin);
-            for i in 0_u8..8 {
-                let angle = f32::from(i) * std::f32::consts::FRAC_PI_4;
-                let (sin, cos) = angle.sin_cos();
-                painter.line_segment([p(cos * 4.8, sin * 4.8), p(cos * 6.8, sin * 6.8)], s);
+            painter.circle_stroke(center, 2.1, stroke);
+            let mut teeth = Vec::with_capacity(24);
+            for tooth in 0_u8..6 {
+                let angle = f32::from(tooth) * std::f32::consts::TAU / 6.0;
+                for (offset, radius) in [(-0.52, 5.1), (-0.21, 6.6), (0.21, 6.6), (0.52, 5.1)] {
+                    let (sin, cos) = (angle + offset).sin_cos();
+                    teeth.push(p(sin * radius, -cos * radius));
+                }
             }
+            painter.add(egui::Shape::closed_line(teeth, stroke));
         }
         ToolbarIcon::Fullscreen => {
-            painter.line_segment([p(-6.0, -2.5), p(-6.0, -6.0)], s);
-            painter.line_segment([p(-6.0, -6.0), p(-2.5, -6.0)], s);
-            painter.line_segment([p(2.5, -6.0), p(6.0, -6.0)], s);
-            painter.line_segment([p(6.0, -6.0), p(6.0, -2.5)], s);
-            painter.line_segment([p(-6.0, 2.5), p(-6.0, 6.0)], s);
-            painter.line_segment([p(-6.0, 6.0), p(-2.5, 6.0)], s);
-            painter.line_segment([p(2.5, 6.0), p(6.0, 6.0)], s);
-            painter.line_segment([p(6.0, 6.0), p(6.0, 2.5)], s);
+            for x in [-1.0, 1.0] {
+                for y in [-1.0, 1.0] {
+                    path(&[[x * 2.0, y * 6.5], [x * 6.5, y * 6.5], [x * 6.5, y * 2.0]]);
+                }
+            }
         }
         ToolbarIcon::KeyboardGrab => {
-            let r = egui::Rect::from_center_size(center, egui::vec2(14.0, 9.5));
-            painter.rect_stroke(r, 1.5, s, egui::StrokeKind::Inside);
-            for dx in [-4.0_f32, -1.3, 1.3, 4.0] {
-                painter.circle_filled(p(dx, -1.6), 0.9, color);
+            let r = egui::Rect::from_center_size(center, egui::vec2(15.0, 11.0));
+            painter.rect_stroke(r, 2.0, stroke, egui::StrokeKind::Inside);
+            for dx in [-3.5, 0.0, 3.5] {
+                painter.circle_filled(p(dx, -1.7), 0.8, color);
             }
-            painter.line_segment([p(-3.5, 1.8), p(3.5, 1.8)], thin);
+            line([-3.5, 1.7], [3.5, 1.7]);
         }
         ToolbarIcon::Scale => {
-            let c = p(-1.2, -1.2);
-            painter.circle_stroke(c, 4.4, s);
-            painter.line_segment([p(2.0, 2.0), p(5.8, 5.8)], s);
+            painter.circle_stroke(p(-1.7, -1.7), 4.6, stroke);
+            line([1.7, 1.7], [6.4, 6.4]);
         }
         ToolbarIcon::Quality => {
-            painter.line_segment([p(-4.5, 5.0), p(-4.5, 1.5)], s);
-            painter.line_segment([p(0.0, 5.0), p(0.0, -1.5)], s);
-            painter.line_segment([p(4.5, 5.0), p(4.5, -5.0)], s);
+            for (x, top) in [(-5.0, 2.0), (0.0, -1.5), (5.0, -5.5)] {
+                line([x, 5.5], [x, top]);
+            }
         }
         ToolbarIcon::SpecialKeys => {
-            let r = egui::Rect::from_center_size(center, egui::vec2(13.0, 12.0));
-            painter.rect_stroke(r, 2.0, s, egui::StrokeKind::Inside);
-            painter.line_segment([p(-3.0, -1.5), p(3.0, -1.5)], thin);
-            painter.line_segment([p(0.0, -4.0), p(0.0, 2.5)], thin);
-            painter.line_segment([p(-3.0, 3.0), p(3.0, 3.0)], thin);
+            let r = egui::Rect::from_center_size(center, egui::vec2(13.0, 13.0));
+            painter.rect_stroke(r, 2.5, stroke, egui::StrokeKind::Inside);
+            line([-2.5, 0.0], [2.5, 0.0]);
+            line([0.0, -2.5], [0.0, 2.5]);
         }
         ToolbarIcon::ViewOnly => {
-            painter.line_segment([p(-6.5, 0.0), p(-2.5, -3.8)], s);
-            painter.line_segment([p(-2.5, -3.8), p(2.5, -3.8)], s);
-            painter.line_segment([p(2.5, -3.8), p(6.5, 0.0)], s);
-            painter.line_segment([p(-6.5, 0.0), p(-2.5, 3.8)], s);
-            painter.line_segment([p(-2.5, 3.8), p(2.5, 3.8)], s);
-            painter.line_segment([p(2.5, 3.8), p(6.5, 0.0)], s);
-            painter.circle_filled(center, 2.1, color);
+            curve([[-6.7, 0.0], [-2.9, -5.8], [2.9, -5.8], [6.7, 0.0]]);
+            curve([[6.7, 0.0], [2.9, 5.8], [-2.9, 5.8], [-6.7, 0.0]]);
+            painter.circle_filled(center, 1.6, color);
         }
         ToolbarIcon::Monitors => {
-            let r1 = egui::Rect::from_min_max(p(-6.5, -5.0), p(2.0, 2.0));
-            let r2 = egui::Rect::from_min_max(p(-1.5, -2.0), p(6.5, 4.5));
-            painter.rect_stroke(r1, 1.5, thin, egui::StrokeKind::Inside);
-            painter.rect_stroke(r2, 1.5, s, egui::StrokeKind::Inside);
+            let front = egui::Rect::from_min_max(p(-3.0, -2.5), p(7.0, 4.5));
+            path(&[
+                [-5.4, 1.0],
+                [-6.7, 1.0],
+                [-6.7, -5.5],
+                [2.7, -5.5],
+                [2.7, -4.5],
+            ]);
+            painter.rect_stroke(front, 1.5, stroke, egui::StrokeKind::Middle);
+            line([2.0, 4.5], [2.0, 6.5]);
+            line([0.0, 6.5], [4.0, 6.5]);
         }
         ToolbarIcon::Clipboard => {
-            let body = egui::Rect::from_min_max(p(-5.0, -4.0), p(5.0, 6.2));
-            painter.rect_stroke(body, 1.5, s, egui::StrokeKind::Inside);
-            let clip = egui::Rect::from_min_max(p(-2.5, -6.2), p(2.5, -2.6));
-            painter.rect_stroke(clip, 1.0, thin, egui::StrokeKind::Inside);
-            painter.line_segment([p(-2.5, 0.5), p(2.5, 0.5)], thin);
-            painter.line_segment([p(-2.5, 3.2), p(1.8, 3.2)], thin);
+            path(&[
+                [-2.5, -4.5],
+                [-4.5, -4.5],
+                [-5.5, -3.5],
+                [-5.5, 5.5],
+                [-4.5, 6.5],
+                [4.5, 6.5],
+                [5.5, 5.5],
+                [5.5, -3.5],
+                [4.5, -4.5],
+                [2.5, -4.5],
+            ]);
+            let clip = egui::Rect::from_min_max(p(-2.5, -6.5), p(2.5, -3.0));
+            painter.rect_stroke(clip, 1.0, stroke, egui::StrokeKind::Middle);
+            line([-2.5, 0.5], [2.5, 0.5]);
+            line([-2.5, 3.3], [1.0, 3.3]);
         }
-        ToolbarIcon::Cursor => {
-            let pts = [
-                p(-3.5, -6.0),
-                p(-3.5, 4.5),
-                p(-0.5, 2.0),
-                p(2.0, 6.0),
-                p(3.8, 5.0),
-                p(1.4, 1.0),
-                p(4.8, 1.0),
-            ];
-            painter.add(egui::Shape::closed_line(pts.to_vec(), thin));
-        }
+        ToolbarIcon::Cursor => outline(&[
+            [-4.5, -6.5],
+            [5.5, 1.5],
+            [1.7, 2.0],
+            [3.4, 5.5],
+            [1.2, 6.6],
+            [-0.8, 3.0],
+            [-4.0, 5.4],
+        ]),
         ToolbarIcon::Annotate => {
-            painter.line_segment([p(-5.0, 5.0), p(3.0, -5.0)], s);
-            painter.line_segment([p(3.0, -5.0), p(5.5, -2.5)], s);
-            painter.line_segment([p(5.5, -2.5), p(-2.5, 5.5)], s);
-            painter.line_segment([p(-5.0, 5.0), p(-2.5, 5.5)], s);
+            outline(&[
+                [-6.0, 6.0],
+                [-5.0, 2.0],
+                [3.5, -6.5],
+                [6.5, -3.5],
+                [-2.0, 5.0],
+            ]);
+            line([1.4, -4.4], [4.4, -1.4]);
         }
         ToolbarIcon::Record => {
-            painter.circle_stroke(center, 5.6, s);
-            painter.circle_filled(center, 2.8, color);
+            painter.circle_stroke(center, 6.0, stroke);
+            painter.circle_filled(center, 2.6, color);
         }
-        ToolbarIcon::Files => {
-            let pts = [
-                p(-6.0, -4.5),
-                p(-1.5, -4.5),
-                p(0.0, -2.5),
-                p(6.0, -2.5),
-                p(6.0, 5.0),
-                p(-6.0, 5.0),
-            ];
-            painter.add(egui::Shape::closed_line(pts.to_vec(), s));
-        }
-        ToolbarIcon::Chat => {
-            let r = egui::Rect::from_min_max(p(-6.0, -5.0), p(6.0, 2.8));
-            painter.rect_stroke(r, 2.0, s, egui::StrokeKind::Inside);
-            painter.line_segment([p(-3.0, 2.8), p(-4.5, 6.0)], s);
-            painter.line_segment([p(-4.5, 6.0), p(0.5, 2.8)], s);
-        }
-        ToolbarIcon::AudioOn => {
-            let cone = [
-                p(-5.8, -2.2),
-                p(-2.8, -2.2),
-                p(0.8, -5.2),
-                p(0.8, 5.2),
-                p(-2.8, 2.2),
-                p(-5.8, 2.2),
-            ];
-            painter.add(egui::Shape::closed_line(cone.to_vec(), thin));
-            painter.line_segment([p(3.2, -2.5), p(4.4, 0.0)], s);
-            painter.line_segment([p(4.4, 0.0), p(3.2, 2.5)], s);
-            painter.line_segment([p(5.2, -4.2), p(6.5, 0.0)], thin);
-            painter.line_segment([p(6.5, 0.0), p(5.2, 4.2)], thin);
-        }
-        ToolbarIcon::AudioOff => {
-            let cone = [
-                p(-5.8, -2.2),
-                p(-2.8, -2.2),
-                p(0.8, -5.2),
-                p(0.8, 5.2),
-                p(-2.8, 2.2),
-                p(-5.8, 2.2),
-            ];
-            painter.add(egui::Shape::closed_line(cone.to_vec(), thin));
-            painter.line_segment([p(2.6, -2.6), p(6.2, 2.6)], s);
-            painter.line_segment([p(6.2, -2.6), p(2.6, 2.6)], s);
+        ToolbarIcon::Files => outline(&[
+            [-6.5, -4.5],
+            [-5.5, -5.5],
+            [-1.8, -5.5],
+            [0.0, -3.3],
+            [5.5, -3.3],
+            [6.5, -2.3],
+            [6.5, 4.5],
+            [5.5, 5.5],
+            [-5.5, 5.5],
+            [-6.5, 4.5],
+        ]),
+        ToolbarIcon::Chat => outline(&[
+            [-6.0, -4.2],
+            [-4.8, -5.4],
+            [4.8, -5.4],
+            [6.0, -4.2],
+            [6.0, 2.1],
+            [4.8, 3.3],
+            [-0.7, 3.3],
+            [-4.5, 6.2],
+            [-4.5, 3.3],
+            [-6.0, 2.1],
+        ]),
+        ToolbarIcon::AudioOn | ToolbarIcon::AudioOff => {
+            outline(&[
+                [-6.5, -2.1],
+                [-3.5, -2.1],
+                [0.0, -5.3],
+                [0.0, 5.3],
+                [-3.5, 2.1],
+                [-6.5, 2.1],
+            ]);
+            if matches!(icon, ToolbarIcon::AudioOn) {
+                curve([[2.7, -2.8], [4.4, -1.3], [4.4, 1.3], [2.7, 2.8]]);
+                curve([[4.9, -4.8], [7.6, -2.1], [7.6, 2.1], [4.9, 4.8]]);
+            } else {
+                line([2.7, -2.0], [6.7, 2.0]);
+                line([6.7, -2.0], [2.7, 2.0]);
+            }
         }
         ToolbarIcon::Power => {
-            painter.circle_stroke(p(0.0, 1.0), 4.8, s);
-            painter.line_segment([p(0.0, -6.0), p(0.0, 0.5)], s);
+            curve([[-3.7, -4.1], [-8.0, -1.2], [-5.9, 6.3], [0.0, 6.3]]);
+            curve([[0.0, 6.3], [5.9, 6.3], [8.0, -1.2], [3.7, -4.1]]);
+            line([0.0, -6.7], [0.0, -0.4]);
         }
         ToolbarIcon::Info => {
-            painter.circle_stroke(center, 5.8, s);
-            painter.circle_filled(p(0.0, -2.4), 1.0, color);
-            painter.line_segment([p(0.0, -0.2), p(0.0, 3.4)], s);
+            painter.circle_stroke(center, 6.2, stroke);
+            painter.circle_filled(p(0.0, -2.6), 0.9, color);
+            line([0.0, 0.0], [0.0, 3.3]);
         }
-        ToolbarIcon::Detach => {
-            let box_r = egui::Rect::from_min_max(p(-5.5, -2.5), p(2.5, 5.5));
-            painter.rect_stroke(box_r, 1.5, thin, egui::StrokeKind::Inside);
-            painter.line_segment([p(0.0, 0.0), p(5.5, -5.5)], s);
-            painter.line_segment([p(1.5, -5.5), p(5.5, -5.5)], s);
-            painter.line_segment([p(5.5, -5.5), p(5.5, -1.5)], s);
-        }
-        ToolbarIcon::Attach => {
-            let box_r = egui::Rect::from_min_max(p(-5.5, -2.5), p(2.5, 5.5));
-            painter.rect_stroke(box_r, 1.5, thin, egui::StrokeKind::Inside);
-            painter.line_segment([p(5.5, -5.5), p(0.0, 0.0)], s);
-            painter.line_segment([p(0.0, -3.5), p(0.0, 0.0)], s);
-            painter.line_segment([p(0.0, 0.0), p(3.5, 0.0)], s);
+        ToolbarIcon::Detach | ToolbarIcon::Attach => {
+            path(&[
+                [-1.9, -3.0],
+                [-5.2, -3.0],
+                [-6.2, -2.0],
+                [-6.2, 5.2],
+                [-5.2, 6.2],
+                [2.0, 6.2],
+                [3.0, 5.2],
+                [3.0, 2.3],
+            ]);
+            line([6.2, -6.2], [-0.6, 0.6]);
+            if matches!(icon, ToolbarIcon::Detach) {
+                path(&[[1.5, -6.2], [6.2, -6.2], [6.2, -1.5]]);
+            } else {
+                path(&[[-0.6, -3.5], [-0.6, 0.6], [3.5, 0.6]]);
+            }
         }
         ToolbarIcon::Disconnect => {
-            painter.line_segment([p(-4.5, -4.5), p(4.5, 4.5)], s);
-            painter.line_segment([p(4.5, -4.5), p(-4.5, 4.5)], s);
+            line([-4.8, -4.8], [4.8, 4.8]);
+            line([4.8, -4.8], [-4.8, 4.8]);
         }
     }
 }
@@ -1167,7 +1147,7 @@ pub fn paint_status_dot(ui: &mut egui::Ui, color: egui::Color32, tooltip: &str) 
     }
 }
 
-/// Compact vector icon toggle button for the session toolbar (`28×26`, `4px` radius).
+/// Compact square vector icon button for the session toolbar and application header.
 pub fn icon_toolbar_button(
     ui: &mut egui::Ui,
     palette: &AppPalette,
@@ -1224,9 +1204,10 @@ fn icon_toolbar_button_inner(
     badge_dot: Option<egui::Color32>,
     tooltip: &str,
 ) -> egui::Response {
-    let w = if has_caret { 34.0 } else { 27.0 };
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 25.0), egui::Sense::click());
+    let width = if has_caret { 38.0 } else { 28.0 };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tooltip));
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered();
         let pressed = resp.is_pointer_button_down_on();
@@ -1252,9 +1233,9 @@ fn icon_toolbar_button_inner(
             )
         } else if active {
             (
-                palette.control_hover_bg,
+                palette.accent_soft,
                 egui::Stroke::new(1.0_f32, palette.accent),
-                palette.text_primary,
+                palette.accent_soft_text,
             )
         } else if hovered {
             (
@@ -1271,27 +1252,38 @@ fn icon_toolbar_button_inner(
         };
 
         let painter = ui.painter();
+        let stroke = if resp.has_focus() {
+            egui::Stroke::new(
+                1.5,
+                if danger {
+                    palette.danger
+                } else {
+                    palette.accent
+                },
+            )
+        } else {
+            stroke
+        };
         painter.rect(rect, 4.0, bg, stroke, egui::StrokeKind::Inside);
 
         let icon_center = if has_caret {
-            egui::pos2(rect.center().x - 4.0, rect.center().y)
+            egui::pos2(rect.left() + 13.0, rect.center().y)
         } else {
             rect.center()
         };
         paint_toolbar_icon(painter, icon_center, icon, fg);
 
         if has_caret {
-            let cx = rect.right() - 7.0;
-            let cy = rect.center().y + 1.0;
-            let cs = egui::Stroke::new(1.25_f32, fg);
-            painter.line_segment(
-                [egui::pos2(cx - 2.6, cy - 1.4), egui::pos2(cx, cy + 1.4)],
-                cs,
-            );
-            painter.line_segment(
-                [egui::pos2(cx, cy + 1.4), egui::pos2(cx + 2.6, cy - 1.4)],
-                cs,
-            );
+            let cx = rect.right() - 9.0;
+            let cy = rect.center().y;
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(cx - 2.6, cy - 1.3),
+                    egui::pos2(cx, cy + 1.3),
+                    egui::pos2(cx + 2.6, cy - 1.3),
+                ],
+                egui::Stroke::new(1.25, fg),
+            ));
         }
 
         if let Some(dot_col) = badge_dot {
@@ -1313,8 +1305,9 @@ pub fn tiny_icon_button(
     danger_hover: bool,
     tooltip: &str,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(21.0, 21.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(23.0, 23.0), egui::Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tooltip));
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered();
         let (bg, fg) = if hovered && danger_hover {
@@ -1322,11 +1315,15 @@ pub fn tiny_icon_button(
         } else if hovered {
             (palette.control_hover_bg, palette.text_primary)
         } else {
-            (egui::Color32::TRANSPARENT, palette.text_muted)
+            (egui::Color32::TRANSPARENT, palette.text_secondary)
         };
-        if hovered {
-            ui.painter().rect_filled(rect, 3.0, bg);
-        }
+        let stroke = if resp.has_focus() {
+            egui::Stroke::new(1.5, palette.accent)
+        } else {
+            egui::Stroke::NONE
+        };
+        ui.painter()
+            .rect(rect, 4.0, bg, stroke, egui::StrokeKind::Inside);
         paint_toolbar_icon(ui.painter(), rect.center(), icon, fg);
     }
     resp.on_hover_text(tooltip)
