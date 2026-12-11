@@ -8,10 +8,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use ed25519_dalek::{Signature as Ed25519Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rsa::pss::{
-    BlindedSigningKey, Signature as RsaPssSignature, VerifyingKey as RsaPssVerifyingKey,
+    Signature as RsaPssSignature, SigningKey as RsaPssSigningKey,
+    VerifyingKey as RsaPssVerifyingKey,
 };
 use rsa::signature::{RandomizedSigner, SignatureEncoding};
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey, PublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use time::OffsetDateTime;
@@ -73,16 +74,16 @@ impl SignedConfigPackage {
         }
     }
 
-    /// Creates and signs a `.pkg` bundle using an `RSA-PSS-SHA256` [`RsaPrivateKey`].
+    /// Creates and signs a `.pkg` bundle using an `RSA-PSS-SHA256` [`PrivateKey`].
     pub fn sign_rsa_pss_sha256(
-        private_key: &RsaPrivateKey,
+        private_key: &PrivateKey,
         payload: impl Into<String>,
         expires_unix: i64,
     ) -> Result<Self, ConfigError> {
         let payload = payload.into();
         let msg = Self::canonical_signing_bytes(1, expires_unix, &payload);
-        let signer = BlindedSigningKey::<Sha256>::new(private_key.clone());
-        let mut rng = rand::thread_rng();
+        let signer = RsaPssSigningKey::<Sha256>::new(private_key.clone());
+        let mut rng = rand::rng();
         let sig = signer.sign_with_rng(&mut rng, &msg);
         Ok(Self {
             version: 1,
@@ -115,7 +116,7 @@ impl SignedConfigPackage {
     /// Verifies expiry against `now_unix` and authenticates the `RSA-PSS-SHA256` signature.
     pub fn verify_rsa_pss_sha256(
         &self,
-        public_key: &RsaPublicKey,
+        public_key: &PublicKey,
         now_unix: i64,
     ) -> Result<&str, ConfigError> {
         self.check_common(SignatureAlgorithm::RsaPssSha256, now_unix)?;

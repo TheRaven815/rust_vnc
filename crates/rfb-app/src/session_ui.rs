@@ -70,7 +70,7 @@ pub struct SessionUiActions {
 /// Renders one active session's viewport, floating toolbar, and auxiliary drawers/modals.
 #[allow(clippy::too_many_lines)]
 pub fn render_session_view(
-    ctx: &egui::Context,
+    root_ui: &mut egui::Ui,
     session: &mut SessionTab,
     fb_texture: Option<(egui::TextureId, u16, u16)>,
     is_detached: bool,
@@ -78,19 +78,21 @@ pub fn render_session_view(
     palette: &AppPalette,
 ) -> SessionUiActions {
     let mut actions = SessionUiActions::default();
+    let ctx = root_ui.ctx().clone();
+    let ctx = &ctx;
     session.annotation.prune_expired();
     session.audio.decay_meter();
 
     // 1. Auto-reconnect banner at top when disconnected unexpectedly
     if let Some(ref recon) = session.reconnect {
-        egui::TopBottomPanel::top(format!("recon_banner_{}", session.id))
+        egui::Panel::top(format!("recon_banner_{}", session.id))
             .frame(
                 egui::Frame::NONE
                     .fill(palette.warning_soft)
                     .stroke(egui::Stroke::new(1.0_f32, palette.warning))
                     .inner_margin(egui::Margin::symmetric(14, 8)),
             )
-            .show(ctx, |ui| {
+            .show(root_ui, |ui| {
                 ui.horizontal(|ui| {
                     let rem = recon.remaining_secs();
                     let msg = if locale == Locale::Tr {
@@ -138,13 +140,13 @@ pub fn render_session_view(
     //      covers the remote OS top taskbar (Linux / macOS panels remain 100% visible & clickable).
     //    - Fullscreen mode: auto-hiding floating pill revealed only at the very top 5px edge.
     if !session.fullscreen {
-        render_docked_toolbar(ctx, session, is_detached, locale, palette, &mut actions);
+        render_docked_toolbar(root_ui, session, is_detached, locale, palette, &mut actions);
     }
 
     // 3. Central Viewport Panel (Remote Framebuffer + Cursor + Annotations + Scrollbars)
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(10, 12, 16)))
-        .show(ctx, |ui| {
+        .show(root_ui, |ui| {
             session.viewport_layer_id = Some(ui.layer_id());
             let full_avail = ui.available_rect_before_wrap();
 
@@ -314,7 +316,7 @@ pub fn render_session_view(
 }
 
 fn render_docked_toolbar(
-    ctx: &egui::Context,
+    root_ui: &mut egui::Ui,
     session: &mut SessionTab,
     is_detached: bool,
     locale: Locale,
@@ -326,14 +328,14 @@ fn render_docked_toolbar(
     } else {
         egui::Margin::symmetric(12, 2)
     };
-    egui::TopBottomPanel::top(format!("docked_tb_{}", session.id))
+    egui::Panel::top(format!("docked_tb_{}", session.id))
         .frame(
             egui::Frame::NONE
                 .fill(palette.sidebar_bg)
                 .stroke(egui::Stroke::new(1.0_f32, palette.border_subtle))
                 .inner_margin(margin),
         )
-        .show(ctx, |ui| {
+        .show(root_ui, |ui| {
             if session.toolbar_pinned {
                 render_toolbar_row(ui, session, is_detached, false, locale, palette, actions);
             } else {
@@ -380,7 +382,7 @@ fn render_floating_toolbar(
     palette: &AppPalette,
     actions: &mut SessionUiActions,
 ) {
-    let area_resp = egui::Area::new(egui::Id::new(format!("floating_tb_{}", session.id)))
+    let area_resp = egui::Area::new(egui::Id::unique(("floating_tb", session.id)))
         .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 6.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
@@ -388,7 +390,7 @@ fn render_floating_toolbar(
                 .fill(palette.toolbar_bg)
                 .stroke(egui::Stroke::new(1.0_f32, palette.card_stroke))
                 .corner_radius(egui::CornerRadius::same(5))
-                .shadow(ctx.style().visuals.popup_shadow)
+                .shadow(ctx.global_style().visuals.popup_shadow)
                 .inner_margin(egui::Margin::symmetric(10, 5))
                 .show(ui, |ui| {
                     render_toolbar_row(ui, session, is_detached, true, locale, palette, actions);
@@ -568,7 +570,7 @@ fn render_toolbar_row(
                 {
                     session.scaling = ScalingMode::Fit;
                     session.pan = egui::Vec2::ZERO;
-                    ui.memory_mut(egui::Memory::close_popup);
+                    egui::Popup::close_all(ui.ctx());
                 }
                 if ui
                     .selectable_label(
@@ -578,7 +580,7 @@ fn render_toolbar_row(
                     .clicked()
                 {
                     session.scaling = ScalingMode::Actual100;
-                    ui.memory_mut(egui::Memory::close_popup);
+                    egui::Popup::close_all(ui.ctx());
                 }
                 if ui
                     .selectable_label(
@@ -588,7 +590,7 @@ fn render_toolbar_row(
                     .clicked()
                 {
                     session.scaling = ScalingMode::AspectFill;
-                    ui.memory_mut(egui::Memory::close_popup);
+                    egui::Popup::close_all(ui.ctx());
                 }
                 ui.separator();
                 let mut zoom_pct = match session.scaling {
@@ -623,7 +625,7 @@ fn render_toolbar_row(
                         .clicked()
                     {
                         actions.fit_remote_resolution = true;
-                        ui.memory_mut(egui::Memory::close_popup);
+                        egui::Popup::close_all(ui.ctx());
                     }
                     ui.checkbox(
                         &mut session.auto_resize,
@@ -656,7 +658,7 @@ fn render_toolbar_row(
                     {
                         session.quality_mode = m;
                         actions.quality_mode_changed = Some(m);
-                        ui.memory_mut(egui::Memory::close_popup);
+                        egui::Popup::close_all(ui.ctx());
                     }
                 }
             },
@@ -686,7 +688,7 @@ fn render_toolbar_row(
                 ] {
                     if ui.button(lbl).clicked() {
                         actions.send_special_keys = Some(combo);
-                        ui.memory_mut(egui::Memory::close_popup);
+                        egui::Popup::close_all(ui.ctx());
                     }
                 }
             },
@@ -736,7 +738,7 @@ fn render_toolbar_row(
                     {
                         session.monitor_selection = MonitorSelection::All;
                         session.pan = egui::Vec2::ZERO;
-                        ui.memory_mut(egui::Memory::close_popup);
+                        egui::Popup::close_all(ui.ctx());
                     }
                     for (i, scr) in session.screens.iter().enumerate() {
                         let lbl = format!(
@@ -755,7 +757,7 @@ fn render_toolbar_row(
                         {
                             session.monitor_selection = MonitorSelection::Single(i);
                             session.pan = egui::Vec2::ZERO;
-                            ui.memory_mut(egui::Memory::close_popup);
+                            egui::Popup::close_all(ui.ctx());
                         }
                     }
                     ui.separator();
@@ -768,7 +770,7 @@ fn render_toolbar_row(
                         .clicked()
                     {
                         actions.open_multi_surface = true;
-                        ui.memory_mut(egui::Memory::close_popup);
+                        egui::Popup::close_all(ui.ctx());
                     }
                 },
             );
@@ -814,7 +816,7 @@ fn render_toolbar_row(
                     .clicked()
                 {
                     actions.type_clipboard = true;
-                    ui.memory_mut(egui::Memory::close_popup);
+                    egui::Popup::close_all(ui.ctx());
                 }
                 if ui
                     .add_enabled(
@@ -828,7 +830,7 @@ fn render_toolbar_row(
                     .clicked()
                 {
                     actions.type_password = true;
-                    ui.memory_mut(egui::Memory::close_popup);
+                    egui::Popup::close_all(ui.ctx());
                 }
             },
         );
@@ -849,7 +851,7 @@ fn render_toolbar_row(
                         .clicked()
                     {
                         session.cursor_mode = mode;
-                        ui.memory_mut(egui::Memory::close_popup);
+                        egui::Popup::close_all(ui.ctx());
                     }
                 }
             },
@@ -951,21 +953,21 @@ fn render_toolbar_row(
                     .clicked()
                 {
                     session.pending_xvp_confirm = Some(XvpCode::Reboot);
-                    ui.memory_mut(egui::Memory::close_popup);
+                    egui::Popup::close_all(ui.ctx());
                 }
                 if ui
                     .button(t(locale, "Kapat (Shutdown)", "Shutdown"))
                     .clicked()
                 {
                     session.pending_xvp_confirm = Some(XvpCode::Shutdown);
-                    ui.memory_mut(egui::Memory::close_popup);
+                    egui::Popup::close_all(ui.ctx());
                 }
                 if ui
                     .button(t(locale, "Sert Sıfırla (Reset)", "Hard Reset"))
                     .clicked()
                 {
                     session.pending_xvp_confirm = Some(XvpCode::Reset);
-                    ui.memory_mut(egui::Memory::close_popup);
+                    egui::Popup::close_all(ui.ctx());
                 }
             },
         );
@@ -1089,7 +1091,7 @@ fn render_recorder_button(
                             done.output_path.display()
                         ));
                     }
-                    ui.memory_mut(egui::Memory::close_popup);
+                    egui::Popup::close_all(ui.ctx());
                 }
             } else {
                 ui.add(egui::Slider::new(&mut session.recorder_config.fps, 5..=30).text("FPS"));
@@ -1138,7 +1140,7 @@ fn render_recorder_button(
                             session.status_note = Some(err);
                         }
                     }
-                    ui.memory_mut(egui::Memory::close_popup);
+                    egui::Popup::close_all(ui.ctx());
                 }
             }
             ui.separator();
@@ -1149,7 +1151,7 @@ fn render_recorder_button(
                 if let Err(err) = open_folder_in_os(&session.recorder_config.output_dir) {
                     session.status_note = Some(err);
                 }
-                ui.memory_mut(egui::Memory::close_popup);
+                egui::Popup::close_all(ui.ctx());
             }
         },
     );
@@ -1259,7 +1261,7 @@ fn render_audio_menu(
                 .clicked()
             {
                 session.print_panel_open = true;
-                ui.memory_mut(egui::Memory::close_popup);
+                egui::Popup::close_all(ui.ctx());
             }
 
             if session.audio.enabled && session.audio.packets_received == 0 {
@@ -1356,7 +1358,7 @@ fn render_annotation_bar(
     locale: Locale,
     palette: &AppPalette,
 ) {
-    egui::Area::new(egui::Id::new(format!("annot_bar_{}", session.id)))
+    egui::Area::new(egui::Id::unique(("annot_bar", session.id)))
         .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -20.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
@@ -1364,7 +1366,7 @@ fn render_annotation_bar(
                 .fill(palette.toolbar_bg)
                 .stroke(egui::Stroke::new(1.0_f32, palette.card_stroke))
                 .corner_radius(egui::CornerRadius::same(5))
-                .shadow(ctx.style().visuals.popup_shadow)
+                .shadow(ctx.global_style().visuals.popup_shadow)
                 .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -1590,7 +1592,7 @@ fn render_session_info_window(
 ) {
     let mut open = session.info_panel_open;
     egui::Window::new(t(locale, "Oturum Bilgisi", "Session Information"))
-        .id(egui::Id::new(format!("session_info_win_{}", session.id)))
+        .id(egui::Id::unique(("session_info_win", session.id)))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -1598,7 +1600,7 @@ fn render_session_info_window(
         .auto_sized()
         .max_width(428.0)
         .frame(
-            egui::Frame::window(&ctx.style())
+            egui::Frame::window(&ctx.global_style())
                 .fill(palette.card_bg)
                 .stroke(egui::Stroke::new(1.0_f32, palette.card_stroke)),
         )
@@ -1790,7 +1792,7 @@ fn render_chat_window(
         .min_size([300.0, 240.0])
         .max_size([560.0, 560.0])
         .frame(
-            egui::Frame::window(&ctx.style())
+            egui::Frame::window(&ctx.global_style())
                 .fill(palette.card_bg)
                 .stroke(egui::Stroke::new(1.0_f32, palette.card_stroke)),
         )
@@ -1840,7 +1842,7 @@ fn render_chat_window(
                 let resp = ui.add_sized(
                     [input_w, 34.0],
                     egui::TextEdit::singleline(&mut session.chat_draft)
-                        .vertical_align(egui::Align::Center)
+                        .align(egui::Align2::LEFT_CENTER)
                         .margin(egui::Margin::symmetric(8, 5))
                         .hint_text(t(locale, "Mesaj yaz...", "Type a message...")),
                 );
@@ -1891,7 +1893,7 @@ fn render_file_manager_window(
     .min_size([540.0, 340.0])
     .max_size([1080.0, 720.0])
     .frame(
-        egui::Frame::window(&ctx.style())
+        egui::Frame::window(&ctx.global_style())
             .fill(palette.card_bg)
             .stroke(egui::Stroke::new(1.0_f32, palette.card_stroke)),
     )
@@ -2110,7 +2112,7 @@ fn render_file_manager_window(
                 ui.add_sized(
                     [130.0, 32.0],
                     egui::TextEdit::singleline(&mut session.file_manager.new_folder_name)
-                        .vertical_align(egui::Align::Center)
+                        .align(egui::Align2::LEFT_CENTER)
                         .margin(egui::Margin::symmetric(8, 5))
                         .hint_text(t(locale, "Yeni klasör", "New folder")),
                 );

@@ -12,7 +12,7 @@ pub mod verifier;
 use std::future::Future;
 
 use des::Des;
-use des::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
+use des::cipher::{BlockCipherEncrypt, KeyInit};
 use rfb_core::protocol::MAX_SECURITY_REASON_LEN;
 use rfb_core::{HandshakeMachine, ProtoHandler, RfbError, SecurityTypeId};
 use rfb_transport::{BoxedStream, BufferedStream};
@@ -101,9 +101,9 @@ impl SecTypeVncAuth {
             .unwrap_or_else(|_| unreachable!("DES key is always 8 bytes"));
 
         let mut response = *challenge;
-        let (first, second) = response.split_at_mut(8);
-        cipher.encrypt_block(GenericArray::from_mut_slice(first));
-        cipher.encrypt_block(GenericArray::from_mut_slice(second));
+        for block in response.as_chunks_mut::<8>().0 {
+            cipher.encrypt_block(block.into());
+        }
         response
     }
 }
@@ -156,13 +156,11 @@ mod tests {
     use std::sync::Arc;
 
     use aes::Aes128;
-    use aes::cipher::{
-        BlockDecrypt, KeyInit as AesKeyInit, generic_array::GenericArray as AesBlock,
-    };
+    use aes::cipher::{BlockCipherDecrypt, KeyInit as AesKeyInit};
     use md5::{Digest as _, Md5};
     use num_bigint_dig::BigUint;
     use rfb_core::{RfbState, RfbVersion};
-    use rsa::{Pkcs1v15Encrypt, RsaPrivateKey, RsaPublicKey};
+    use rsa::{Pkcs1v15Encrypt, PrivateKey, PublicKey};
     use rustls::pki_types::PrivateKeyDer;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_rustls::TlsAcceptor;
@@ -363,7 +361,7 @@ mod tests {
         let cipher = Aes128::new_from_slice(&key)
             .map_err(|_| RfbError::ProtocolViolation("bad aes key".to_owned()))?;
         for chunk in enc.as_chunks_mut::<16>().0 {
-            cipher.decrypt_block(AesBlock::from_mut_slice(chunk));
+            cipher.decrypt_block(chunk.into());
         }
 
         let user_end = enc[..64].iter().position(|&b| b == 0).unwrap_or(64);
@@ -378,7 +376,7 @@ mod tests {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
             .map_err(|e| RfbError::ProtocolViolation(format!("rcgen failed: {e}")))?;
         let cert_der = cert.cert.der().clone();
-        let key_der = PrivateKeyDer::try_from(cert.key_pair.serialize_der())
+        let key_der = PrivateKeyDer::try_from(cert.signing_key.serialize_der())
             .map_err(|e| RfbError::ProtocolViolation(format!("key der failed: {e}")))?;
 
         #[allow(deprecated)]
@@ -472,13 +470,13 @@ mod tests {
 
     #[tokio::test]
     async fn ra256_rsa_aes_eax_full_handshake_and_encrypted_session() -> Result<(), RfbError> {
-        let mut rng = rand::thread_rng();
-        let srv_priv = RsaPrivateKey::new(&mut rng, 1024)
+        let mut rng = rand::rng();
+        let srv_priv = PrivateKey::new(&mut rng, 1024)
             .map_err(|e| RfbError::ProtocolViolation(e.to_string()))?;
-        let cli_priv = RsaPrivateKey::new(&mut rng, 1024)
+        let cli_priv = PrivateKey::new(&mut rng, 1024)
             .map_err(|e| RfbError::ProtocolViolation(e.to_string()))?;
 
-        let srv_pub = RsaPublicKey::from(&srv_priv);
+        let srv_pub = PublicKey::from(&srv_priv);
         let srv_pub_wire = encode_rsa_public_key_wire(&srv_pub)?;
         let srv_pub_wire_clone = srv_pub_wire.clone();
 
@@ -492,7 +490,7 @@ mod tests {
             // 3. Send RSA-encrypted ServerRandom (32 bytes for RA256)
             let server_random = [0x5Au8; 32];
             let enc_srv_rnd = {
-                let mut r = rand::thread_rng();
+                let mut r = rand::rng();
                 cli_pub
                     .encrypt(&mut r, Pkcs1v15Encrypt, &server_random)
                     .map_err(|e| RfbError::ProtocolViolation(e.to_string()))?

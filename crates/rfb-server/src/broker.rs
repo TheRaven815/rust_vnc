@@ -9,7 +9,7 @@
 
 use std::fmt;
 
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -45,7 +45,7 @@ pub fn broker_endpoint_name(session_id: u32) -> String {
 #[must_use]
 pub fn generate_broker_token() -> Zeroizing<String> {
     let mut raw = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut raw);
+    rand::rng().fill_bytes(&mut raw);
     Zeroizing::new(hex::encode(raw))
 }
 

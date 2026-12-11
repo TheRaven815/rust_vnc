@@ -484,7 +484,7 @@ fn render_connection_tab(
                     let proxy_resp = ui.add_sized(
                         [248.0, 26.0],
                         egui::TextEdit::singleline(&mut defaults.proxy_setting)
-                            .vertical_align(egui::Align::Center)
+                            .align(egui::Align2::LEFT_CENTER)
                             .margin(egui::Margin::symmetric(8, 3))
                             .hint_text("direct | system | socks5://..."),
                     );

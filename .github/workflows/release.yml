@@ -78,7 +78,7 @@ jobs:
     needs: meta
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Sync workspace version with release tag
         shell: pwsh
@@ -133,9 +133,9 @@ jobs:
           Copy-Item README.md, README.tr.md, LICENSE-MIT, LICENSE-APACHE staging/
           Compress-Archive -Path staging/* -DestinationPath "dist/rustvnc-$tag-x86_64-windows-portable.zip" -Force
 
-          dotnet tool install --global wix --version 4.*
+          dotnet tool install --global wix --version 5.0.2
           $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
-          wix build packaging/windows/main.wxs `
+          wix build packaging/windows/main.wxs -arch x64 `
             -d "Version=$msiVer" `
             -d "BinaryPath=target/release/rustvnc.exe" `
             -d "ServerBinaryPath=target/release/rustvnc-server.exe" `
@@ -160,7 +160,7 @@ jobs:
             Remove-Item -Force -ErrorAction SilentlyContinue cert.pfx
           }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-windows
           path: dist/*
@@ -170,7 +170,7 @@ jobs:
     needs: meta
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Linux system build dependencies
         run: |
@@ -223,7 +223,7 @@ jobs:
           cp README.md README.tr.md LICENSE-MIT LICENSE-APACHE "${BUNDLE}/"
           tar -czf "dist/rustvnc-${TAG}-x86_64-linux.tar.gz" -C staging "rustvnc-${TAG}-x86_64-linux"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-linux
           path: dist/*
@@ -234,13 +234,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download Windows artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: dist-windows
           path: release-assets
 
       - name: Download Linux artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: dist-linux
           path: release-assets
@@ -304,7 +304,7 @@ jobs:
           cat release-assets/SHA256SUMS.txt
 
       - name: Upload combined release bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rustvnc-release-${{ needs.meta.outputs.tag }}
           path: release-assets/*

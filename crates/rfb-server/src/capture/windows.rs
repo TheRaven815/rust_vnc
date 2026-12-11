@@ -11,7 +11,7 @@ use std::ffi::c_void;
 
 use rfb_core::Rect;
 use rfb_framebuffer::OutputPixelOrder;
-use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
+use windows::Win32::Foundation::{HMODULE, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
@@ -32,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
-use windows::core::Interface;
+use windows::core::{BOOL, Interface};
 
 use super::{CaptureBackendKind, CapturedFrame, MonitorInfo, ScreenCapturer};
 use crate::encoder::{MoveRect, TileDiffer};
@@ -82,7 +82,7 @@ pub fn enumerate_windows_monitors() -> Vec<MonitorInfo> {
     // SAFETY: Callback pointer and `LPARAM` reference remain valid until `EnumDisplayMonitors` returns.
     unsafe {
         let _ = EnumDisplayMonitors(
-            HDC::default(),
+            None,
             None,
             Some(enum_proc),
             LPARAM((&raw mut monitors) as isize),
@@ -125,7 +125,7 @@ impl DxgiState {
             D3D11CreateDevice(
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
-                None,
+                HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 None,
                 D3D11_SDK_VERSION,
@@ -453,7 +453,7 @@ impl WindowsScreenCapturer {
             if screen_dc.is_invalid() {
                 return Err(ServerError::Capture("GetDC(NULL) failed".to_owned()));
             }
-            let mem_dc = CreateCompatibleDC(screen_dc);
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
             if mem_dc.is_invalid() {
                 let _ = ReleaseDC(None, screen_dc);
                 return Err(ServerError::Capture("CreateCompatibleDC failed".to_owned()));
@@ -466,14 +466,14 @@ impl WindowsScreenCapturer {
                     "CreateCompatibleBitmap failed".to_owned(),
                 ));
             }
-            let old_obj = SelectObject(mem_dc, bmp);
+            let old_obj = SelectObject(mem_dc, bmp.into());
             let blit_ok = BitBlt(
                 mem_dc,
                 0,
                 0,
                 i32::from(w),
                 i32::from(h),
-                screen_dc,
+                Some(screen_dc),
                 ox,
                 oy,
                 SRCCOPY,
@@ -508,7 +508,7 @@ impl WindowsScreenCapturer {
             };
 
             let _ = SelectObject(mem_dc, old_obj);
-            let _ = DeleteObject(bmp);
+            let _ = DeleteObject(bmp.into());
             let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(None, screen_dc);
 

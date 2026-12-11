@@ -6,12 +6,12 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use rand::RngCore;
+use rand::Rng;
 use rfb_core::branding;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -163,7 +163,7 @@ impl MasterPasswordVault {
     /// Initializes a brand-new encrypted vault with `master_password` and writes it to disk.
     pub fn initialize(&mut self, master_password: &str) -> Result<(), ConfigError> {
         let mut salt = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut salt);
+        rand::rng().fill_bytes(&mut salt);
         let key = derive_argon2id_key(master_password, &salt, 19_456, 2, 1)?;
         self.salt = Some(salt);
         self.derived_key = Some(key);
@@ -213,7 +213,7 @@ impl MasterPasswordVault {
             .map_err(|_| ConfigError::Secret("failed to initialize AES-256-GCM".to_owned()))?;
         let plaintext = Zeroizing::new(
             cipher
-                .decrypt(Nonce::from_slice(&nonce_bytes), ciphertext.as_slice())
+                .decrypt((&nonce_bytes).into(), ciphertext.as_slice())
                 .map_err(|_| {
                     ConfigError::Secret(
                         "master password incorrect or vault integrity check failed".to_owned(),
@@ -281,12 +281,12 @@ impl MasterPasswordVault {
         );
 
         let mut nonce_bytes = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut nonce_bytes);
+        rand::rng().fill_bytes(&mut nonce_bytes);
 
         let cipher = Aes256Gcm::new_from_slice(&**key)
             .map_err(|_| ConfigError::Secret("failed to initialize AES-256-GCM".to_owned()))?;
         let ciphertext = cipher
-            .encrypt(Nonce::from_slice(&nonce_bytes), plain_json.as_slice())
+            .encrypt((&nonce_bytes).into(), plain_json.as_slice())
             .map_err(|_| ConfigError::Secret("AES-256-GCM encryption failed".to_owned()))?;
 
         let vault_file = VaultFileFormat {

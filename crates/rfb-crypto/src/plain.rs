@@ -4,10 +4,10 @@
 use std::fmt;
 
 use aes::Aes128;
-use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
+use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use md5::{Digest as _, Md5};
 use num_bigint_dig::BigUint;
-use rand::RngCore;
+use rand::Rng;
 use rfb_core::{RfbError, SecurityTypeId};
 use rfb_transport::BufferedStream;
 use zeroize::Zeroizing;
@@ -151,7 +151,7 @@ impl SecTypeArd {
         }
 
         let mut priv_bytes = Zeroizing::new(vec![0u8; key_len]);
-        rand::thread_rng().fill_bytes(&mut priv_bytes);
+        rand::rng().fill_bytes(&mut priv_bytes);
         // Ensure private exponent is strictly in [2, p - 2].
         let two = BigUint::from(2u8);
         let range = &p - &two;
@@ -178,7 +178,7 @@ impl SecTypeArd {
 pub fn encrypt_ard_credentials(aes_key: &[u8; 16], username: &str, password: &str) -> [u8; 128] {
     let mut block = Zeroizing::new([0u8; 128]);
     // Fill with random padding per ARD spec, then write null-terminated username (0..64) & password (64..128).
-    rand::thread_rng().fill_bytes(&mut *block);
+    rand::rng().fill_bytes(&mut *block);
 
     let user_bytes = username.as_bytes();
     let user_copy = user_bytes.len().min(63);
@@ -195,7 +195,7 @@ pub fn encrypt_ard_credentials(aes_key: &[u8; 16], username: &str, password: &st
 
     let mut out = *block;
     for chunk in out.as_chunks_mut::<16>().0 {
-        cipher.encrypt_block(GenericArray::from_mut_slice(chunk));
+        cipher.encrypt_block(chunk.into());
     }
     out
 }

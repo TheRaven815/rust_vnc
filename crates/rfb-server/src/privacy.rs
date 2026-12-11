@@ -186,7 +186,7 @@ pub fn decode_privacy_jpeg_rgba(jpeg_bytes: &[u8]) -> Result<(u16, u16, Vec<u8>)
         return Err("Privacy curtain JPEG exceeds 16 MiB limit".to_owned());
     }
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
-    let mut jpg = ZuneJpeg::new_with_options(jpeg_bytes, options);
+    let mut jpg = ZuneJpeg::new_with_options(std::io::Cursor::new(jpeg_bytes), options);
     let pixels = jpg
         .decode()
         .map_err(|e| format!("invalid JPEG privacy curtain image: {e}"))?;
@@ -343,11 +343,10 @@ impl Drop for PrivacyController {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn apply_local_input_lock_os(lock: bool) -> bool {
-    use windows::Win32::Foundation::BOOL;
     use windows::Win32::UI::Input::KeyboardAndMouse::BlockInput;
     // Windows guarantees `Ctrl+Alt+Del` ALWAYS bypasses `BlockInput(TRUE)` as an emergency escape.
     // SAFETY: `BlockInput` takes a plain `BOOL`.
-    unsafe { BlockInput(BOOL::from(lock)).is_ok() }
+    unsafe { BlockInput(lock).is_ok() }
 }
 
 #[cfg(not(windows))]
@@ -482,10 +481,10 @@ fn run_windows_privacy_curtain(
             vh,
             None,
             None,
-            hinstance,
+            Some(hinstance.into()),
             None,
         ) else {
-            let _ = DeleteObject(brush);
+            let _ = DeleteObject(brush.into());
             return;
         };
 
@@ -495,7 +494,7 @@ fn run_windows_privacy_curtain(
 
         let mut msg = MSG::default();
         while !stop.load(Ordering::SeqCst) {
-            while PeekMessageW(&raw mut msg, hwnd, 0, 0, PM_REMOVE).as_bool() {
+            while PeekMessageW(&raw mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&raw const msg);
                 DispatchMessageW(&raw const msg);
             }
@@ -503,7 +502,7 @@ fn run_windows_privacy_curtain(
         }
 
         let _ = DestroyWindow(hwnd);
-        let _ = DeleteObject(brush);
+        let _ = DeleteObject(brush.into());
     }
 
     CURTAIN_IMG.with(|cell| {

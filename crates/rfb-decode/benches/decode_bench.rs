@@ -4,7 +4,9 @@
 
 #![forbid(unsafe_code)]
 
-use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
+use std::hint::black_box;
+
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use flate2::{Compress, Compression, FlushCompress};
 use rfb_core::{Encoding, EncodingId, PixelFormat, Rect, RectHeader};
 use rfb_decode::Dispatcher;

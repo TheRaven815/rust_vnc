@@ -24,7 +24,7 @@ pub(crate) fn decode_jpeg_into_rect(
     }
 
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
-    let mut decoder = ZuneJpeg::new_with_options(jpeg_bytes, options);
+    let mut decoder = ZuneJpeg::new_with_options(std::io::Cursor::new(jpeg_bytes), options);
     let pixels = decoder
         .decode()
         .map_err(|err| RfbError::ProtocolViolation(format!("JPEG decode failed: {err}")))?;

@@ -6,7 +6,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use rand::RngCore;
+use rand::Rng;
 use rfb_core::protocol::MAX_SECURITY_REASON_LEN;
 use rfb_core::{RfbError, RfbVersion, SecurityTypeId};
 use rfb_crypto::ra2::{encode_rsa_public_key_wire, read_rsa_public_key_wire};
@@ -15,7 +15,7 @@ use rfb_crypto::{
     VeNCryptSubtype,
 };
 use rfb_transport::{BoxedStream, BufferedStream};
-use rsa::{Pkcs1v15Encrypt, RsaPrivateKey, RsaPublicKey};
+use rsa::{Pkcs1v15Encrypt, PrivateKey, PublicKey};
 use rustls::ServerConfig as RustlsServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
@@ -187,7 +187,7 @@ pub struct ServerIdentity {
     /// SHA-256 fingerprint of the server X.509 certificate (hex).
     pub tls_cert_sha256: String,
     /// RSA private key for `RA256`/`RA2` handshakes.
-    pub rsa_private_key: RsaPrivateKey,
+    pub rsa_private_key: PrivateKey,
     /// Pre-encoded RFB `RA2` public key wire bytes (`u32(bits) || modulus || exponent`).
     pub rsa_public_wire: Vec<u8>,
 }
@@ -213,7 +213,8 @@ impl ServerIdentity {
             ServerError::Tls(format!("failed to generate self-signed X.509 cert: {e}"))
         })?;
         let cert_der = CertificateDer::from(cert.cert.der().to_vec());
-        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
+        let key_der =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
 
         let tls_cert_sha256 = hex::encode(Sha256::digest(cert_der.as_ref()));
 
@@ -229,10 +230,10 @@ impl ServerIdentity {
         let tls_acceptor = TlsAcceptor::from(Arc::new(rustls_cfg));
 
         let bits = rsa_bits.clamp(1024, 4096);
-        let mut rng = rand::thread_rng();
-        let rsa_private_key = RsaPrivateKey::new(&mut rng, bits)
+        let mut rng = rand::rng();
+        let rsa_private_key = PrivateKey::new(&mut rng, bits)
             .map_err(|e| ServerError::Tls(format!("RSA keygen failed: {e}")))?;
-        let rsa_public_wire = encode_rsa_public_key_wire(&RsaPublicKey::from(&rsa_private_key))?;
+        let rsa_public_wire = encode_rsa_public_key_wire(&PublicKey::from(&rsa_private_key))?;
 
         Ok(Self {
             tls_acceptor,
@@ -419,7 +420,7 @@ async fn negotiate_server_vnc_auth(
     auth: &AuthConfig,
 ) -> HandshakeStepResult {
     let mut challenge = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut challenge);
+    rand::rng().fill_bytes(&mut challenge);
     if let Err(e) = stream.write_and_flush(&challenge).await {
         return Err(Box::new((stream, format!("VncAuth write failed: {e}"))));
     }
@@ -538,7 +539,7 @@ async fn negotiate_server_vencrypt(
         )),
         VeNCryptSubtype::X509Vnc => {
             let mut challenge = [0u8; 16];
-            rand::thread_rng().fill_bytes(&mut challenge);
+            rand::rng().fill_bytes(&mut challenge);
             if let Err(e) = stream.write_and_flush(&challenge).await {
                 return Err(Box::new((stream, format!("X509Vnc write failed: {e}"))));
             }
@@ -643,9 +644,9 @@ async fn negotiate_server_ra2(
 
     // 3. Generate & send ServerRandom encrypted with client RSA public key
     let mut server_random = Zeroizing::new(vec![0u8; variant.key_len()]);
-    rand::thread_rng().fill_bytes(&mut server_random);
+    rand::rng().fill_bytes(&mut server_random);
     let enc_srv = {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         match cli_pub.encrypt(&mut rng, Pkcs1v15Encrypt, &server_random) {
             Ok(ct) => ct,
             Err(e) => {

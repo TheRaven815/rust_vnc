@@ -5,7 +5,9 @@
 
 #![forbid(unsafe_code)]
 
-use criterion::{BatchSize, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use std::hint::black_box;
+
+use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use rfb_core::{ColourMapEntry, PixelFormat, Rect};
 use rfb_framebuffer::{
     ColorConverter, ColourMap, FullFramePixelBuffer, OutputPixelOrder, Region, WritableFramebuffer,

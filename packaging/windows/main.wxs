@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  WiX v4 MSI installer definition for RustVNC Viewer & Inbound Server (P7.4).
+  WiX v5 MSI installer definition for RustVNC Viewer & Inbound Server (P7.4).
   Build with:
-    wix build packaging/windows/main.wxs \
+    wix build packaging/windows/main.wxs -arch x64 \
       -d Version=0.1.0 \
       -d BinaryPath=target/release/rustvnc.exe \
       -d ServerBinaryPath=target/release/rustvnc-server.exe \

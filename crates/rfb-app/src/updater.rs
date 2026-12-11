@@ -225,7 +225,21 @@ fn build_http_client() -> Result<reqwest::Client, String> {
         attempt.follow()
     });
 
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    // Keep the bundled Mozilla trust roots and the same TLS provider as the VNC stack.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider.into())
+        .with_safe_default_protocol_versions()
+        .map_err(|err| format!("failed to configure HTTPS protocol versions: {err}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+
     reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
         .https_only(true)
         .redirect(policy)
         .connect_timeout(Duration::from_secs(12))

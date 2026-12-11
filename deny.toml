@@ -7,12 +7,6 @@ targets = [
 
 [advisories]
 yanked = "warn"
-ignore = [
-    # rsa 0.9.x Marvin Attack timing side-channel (no upstream 0.9 fix; required for RealVNC RA2/RA256 interop).
-    "RUSTSEC-2023-0071",
-    # curve25519-dalek AVX-512 backend bug; RustVNC does not enable the unstable AVX-512 backend.
-    "RUSTSEC-2026-0620",
-]
 
 [licenses]
 confidence-threshold = 0.8

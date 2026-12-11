@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
 use des::Des;
-use des::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
+use des::cipher::{Block, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use rfb_core::branding;
 use zeroize::Zeroizing;
 
@@ -190,26 +190,26 @@ pub fn obfuscate_vnc_password_hex(password: &str) -> String {
 
     let cipher = Des::new_from_slice(&VNC_OBFUSCATION_KEY)
         .unwrap_or_else(|_| unreachable!("static 8-byte DES key"));
-    cipher.encrypt_block(GenericArray::from_mut_slice(&mut *block));
+    cipher.encrypt_block((&mut *block).into());
     hex::encode(*block)
 }
 
 /// Reverses the legacy `.vnc` 16-char DES-obfuscated hex password.
 pub fn deobfuscate_vnc_password_hex(hex_str: &str) -> Result<Zeroizing<String>, ConfigError> {
-    let mut bytes = hex::decode(hex_str.trim())
+    let bytes = hex::decode(hex_str.trim())
         .map_err(|err| ConfigError::Parse(format!("invalid hex in .vnc Password: {err}")))?;
-    if bytes.len() != 8 {
-        return Err(ConfigError::Parse(format!(
+    let mut block = Block::<Des>::try_from(bytes.as_slice()).map_err(|_| {
+        ConfigError::Parse(format!(
             ".vnc Password must decode to 8 bytes, got {}",
             bytes.len()
-        )));
-    }
+        ))
+    })?;
 
     let cipher = Des::new_from_slice(&VNC_OBFUSCATION_KEY)
         .unwrap_or_else(|_| unreachable!("static 8-byte DES key"));
-    cipher.decrypt_block(GenericArray::from_mut_slice(&mut bytes));
-    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    let text = String::from_utf8_lossy(&bytes[..end]).into_owned();
+    cipher.decrypt_block(&mut block);
+    let end = block.iter().position(|&b| b == 0).unwrap_or(block.len());
+    let text = String::from_utf8_lossy(&block[..end]).into_owned();
     Ok(Zeroizing::new(text))
 }
 

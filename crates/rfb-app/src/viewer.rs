@@ -86,6 +86,7 @@ use crate::updater::{
 
 /// Embedded 64×64 RGBA PNG application icon (filter-0) decoded at startup for OS windows.
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../packaging/assets/rustvnc-icon-64.png");
+const ANIMATION_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 /// Decodes the embedded `RustVNC` application icon into a `winit` window icon.
 fn load_app_window_icon() -> Option<WinitIcon> {
@@ -339,6 +340,7 @@ struct WindowSurface {
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
+    repaint_at: Option<Instant>,
     fb_textures: HashMap<u64, FbTexture>,
     thumbnails: HashMap<String, egui::TextureHandle>,
     app_icon_tex: Option<egui::TextureHandle>,
@@ -350,20 +352,21 @@ struct WindowSurface {
 
 impl WindowSurface {
     fn new(
+        event_loop: &ActiveEventLoop,
         rt_handle: &RuntimeHandle,
         shared: &mut Option<GpuShared>,
         window: Arc<Window>,
         role: WindowRole,
         dark_mode: bool,
     ) -> Result<Self, String> {
-        let (surface, adapter_ref, device_ref, queue_ref) = if let Some(gpu) = shared.as_ref() {
-            let surface = gpu
-                .instance
+        let surface = if let Some(gpu) = shared.as_ref() {
+            gpu.instance
                 .create_surface(Arc::clone(&window))
-                .map_err(|e| format!("failed to create wgpu surface: {e}"))?;
-            (surface, &gpu.adapter, &gpu.device, &gpu.queue)
+                .map_err(|e| format!("failed to create wgpu surface: {e}"))?
         } else {
-            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
+                Box::new(event_loop.owned_display_handle()),
+            ));
             let surface = instance
                 .create_surface(Arc::clone(&window))
                 .map_err(|e| format!("failed to create wgpu surface: {e}"))?;
@@ -372,10 +375,13 @@ impl WindowSurface {
                     power_preference: wgpu::PowerPreference::HighPerformance,
                     compatible_surface: Some(&surface),
                     force_fallback_adapter: false,
+                    apply_limit_buckets: false,
                 }))
-                .ok_or_else(|| "no compatible GPU adapter found".to_owned())?;
+                .map_err(|e| format!("no compatible GPU adapter found: {e}"))?;
+            let adapter_info = adapter.get_info();
+            tracing::debug!(target: "Viewer", adapter = %adapter_info.name, backend = ?adapter_info.backend, "Selected GPU adapter");
             let (device, queue) = rt_handle
-                .block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
+                .block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
                 .map_err(|e| format!("failed to request GPU device: {e}"))?;
             *shared = Some(GpuShared {
                 instance,
@@ -383,14 +389,14 @@ impl WindowSurface {
                 device,
                 queue,
             });
-            let gpu = shared
-                .as_ref()
-                .ok_or_else(|| "GPU shared state missing".to_owned())?;
-            (surface, &gpu.adapter, &gpu.device, &gpu.queue)
+            surface
         };
+        let gpu = shared
+            .as_ref()
+            .ok_or_else(|| "GPU shared state missing".to_owned())?;
 
         let phys = window.inner_size();
-        let caps = surface.get_capabilities(adapter_ref);
+        let caps = surface.get_capabilities(&gpu.adapter);
         let surface_format = caps
             .formats
             .iter()
@@ -402,6 +408,7 @@ impl WindowSurface {
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
             width: phys.width.max(1),
             height: phys.height.max(1),
             present_mode: wgpu::PresentMode::Fifo,
@@ -413,9 +420,7 @@ impl WindowSurface {
             view_formats: Vec::new(),
             desired_maximum_frame_latency: 2,
         };
-        surface.configure(device_ref, &surface_config);
-        let _ = queue_ref;
-
+        surface.configure(&gpu.device, &surface_config);
         let egui_ctx = egui::Context::default();
         let _ = apply_theme(&egui_ctx, dark_mode);
         #[allow(clippy::cast_possible_truncation)]
@@ -428,7 +433,14 @@ impl WindowSurface {
             None,
             None,
         );
-        let egui_renderer = egui_wgpu::Renderer::new(device_ref, surface_format, None, 1, false);
+        let egui_renderer = egui_wgpu::Renderer::new(
+            &gpu.device,
+            surface_format,
+            egui_wgpu::RendererOptions {
+                dithering: false,
+                ..Default::default()
+            },
+        );
 
         let app_icon_tex = decode_rgba_png(APP_ICON_PNG).ok().map(|(w, h, rgba)| {
             let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
@@ -442,6 +454,7 @@ impl WindowSurface {
             egui_ctx,
             egui_state,
             egui_renderer,
+            repaint_at: None,
             fb_textures: HashMap::new(),
             thumbnails: HashMap::new(),
             app_icon_tex,
@@ -453,7 +466,7 @@ impl WindowSurface {
     }
 
     fn resize_surface(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        if width == 0 || height == 0 {
+        if (width, height) == (self.surface_config.width, self.surface_config.height) {
             return;
         }
         self.surface_config.width = width;
@@ -812,6 +825,7 @@ pub fn run_app_window(
         settings_dialog: SettingsDialogState::default(),
         about_open: false,
         placement_dirty_at: None,
+        next_animation_frame_at: Instant::now(),
         address_book: ab,
         inbound_server: InboundServerState::default(),
         tray: None,
@@ -904,6 +918,7 @@ struct ViewerApp {
     settings_dialog: SettingsDialogState,
     about_open: bool,
     placement_dirty_at: Option<Instant>,
+    next_animation_frame_at: Instant,
     address_book: AddressBookState,
     inbound_server: InboundServerState,
     tray: Option<AppTray>,
@@ -1940,6 +1955,7 @@ impl ViewerApp {
             && let Some(main) = self.windows.get_mut(&main_id)
         {
             main.reload_thumbnails(&self.store);
+            main.window.request_redraw();
         }
 
         for (sid, opts) in trigger_reconnects {
@@ -1971,6 +1987,7 @@ impl ViewerApp {
                 let wid = win.id();
                 let dark = self.is_dark();
                 if let Ok(surf) = WindowSurface::new(
+                    event_loop,
                     &self.rt_handle,
                     &mut self.gpu_shared,
                     win,
@@ -1989,6 +2006,7 @@ impl ViewerApp {
                             .find(|s| s.detached_window.is_none())
                             .map_or(MainTab::AddressBook, |s| MainTab::Session(s.id));
                     }
+                    self.request_redraw_all();
                 }
             }
         }
@@ -2004,6 +2022,7 @@ impl ViewerApp {
                 s.cursor_texture = None;
             }
             self.active_tab = MainTab::Session(sid);
+            self.request_redraw_all();
         }
 
         // 3. MultiSurface: spawn one OS window per remote monitor (P4.2.3)
@@ -2031,6 +2050,7 @@ impl ViewerApp {
                     let wid = win.id();
                     let dark = self.is_dark();
                     if let Ok(surf) = WindowSurface::new(
+                        event_loop,
                         &self.rt_handle,
                         &mut self.gpu_shared,
                         win,
@@ -2040,6 +2060,7 @@ impl ViewerApp {
                         },
                         dark,
                     ) {
+                        surf.window.request_redraw();
                         self.windows.insert(wid, surf);
                     }
                 }
@@ -2383,10 +2404,42 @@ impl ViewerApp {
         let Some(gpu) = self.gpu_shared.as_ref() else {
             return;
         };
-        let role = match self.windows.get(&window_id) {
-            Some(s) => s.role,
-            None => return,
+        let Some(surf) = self.windows.get_mut(&window_id) else {
+            return;
         };
+        surf.repaint_at = None;
+        // Apply only the latest size at redraw time. Configuring a wgpu surface can wait
+        // for the GPU, so avoid doing it for every intermediate native resize event.
+        let size = surf.window.inner_size();
+        if size.width == 0 || size.height == 0 || surf.window.is_minimized() == Some(true) {
+            return;
+        }
+        surf.resize_surface(&gpu.device, size.width, size.height);
+        let (frame, suboptimal) = match surf.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => (frame, true),
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                surf.surface.configure(&gpu.device, &surf.surface_config);
+                surf.repaint_at = Some(Instant::now() + ANIMATION_FRAME_INTERVAL);
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                if let Ok(surface) = gpu.instance.create_surface(Arc::clone(&surf.window)) {
+                    surface.configure(&gpu.device, &surf.surface_config);
+                    surf.surface = surface;
+                    surf.repaint_at = Some(Instant::now() + ANIMATION_FRAME_INTERVAL);
+                }
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                surf.repaint_at = Some(Instant::now() + ANIMATION_FRAME_INTERVAL);
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Occluded | wgpu::CurrentSurfaceTexture::Validation => {
+                return;
+            }
+        };
+        let role = surf.role;
         let palette = self.palette();
         let locale = self.locale;
 
@@ -2445,20 +2498,21 @@ impl ViewerApp {
         let mut close_tab_id = None;
         let mut detach_tab_id = None;
 
-        let full_output = egui_ctx.run(raw_input, |ctx| match role {
+        let ctx = &egui_ctx;
+        let mut full_output = egui_ctx.run_ui(raw_input, |root_ui| match role {
             WindowRole::Main => {
                 // Top Hybrid Tab Bar — only shown when at least 1 docked session tab exists
                 // so the Address Book home screen has a clean single-row architectural header.
                 let has_docked_sessions = self.sessions.iter().any(|s| s.detached_window.is_none());
                 if has_docked_sessions {
-                    egui::TopBottomPanel::top("main_tab_strip")
+                    egui::Panel::top("main_tab_strip")
                         .frame(
                             egui::Frame::NONE
                                 .fill(palette.topbar_bg)
                                 .stroke(egui::Stroke::new(1.0_f32, palette.border_subtle))
                                 .inner_margin(egui::Margin::symmetric(12, 5)),
                         )
-                        .show(ctx, |ui| {
+                        .show(root_ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
                                 let home_selected = self.active_tab == MainTab::AddressBook;
@@ -2594,7 +2648,7 @@ impl ViewerApp {
                             palette: &palette,
                         };
                         ab_actions = render_address_book(
-                            ctx,
+                            root_ui,
                             &mut self.address_book,
                             &mut self.inbound_server,
                             &mut self.quick_form,
@@ -2605,7 +2659,7 @@ impl ViewerApp {
                     MainTab::Session(sid) => {
                         if let Some(tab) = self.sessions.iter_mut().find(|s| s.id == sid) {
                             let act = render_session_view(
-                                ctx,
+                                root_ui,
                                 tab,
                                 active_fb_tex,
                                 false,
@@ -2668,7 +2722,8 @@ impl ViewerApp {
             }
             WindowRole::DetachedSession { session_id } => {
                 if let Some(tab) = self.sessions.iter_mut().find(|s| s.id == session_id) {
-                    let act = render_session_view(ctx, tab, active_fb_tex, true, locale, &palette);
+                    let act =
+                        render_session_view(root_ui, tab, active_fb_tex, true, locale, &palette);
                     session_actions = Some((session_id, act));
                 }
             }
@@ -2678,7 +2733,7 @@ impl ViewerApp {
             } => {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
-                    .show(ctx, |ui| {
+                    .show(root_ui, |ui| {
                         if let Some((tex_id, fb_w, fb_h)) = active_fb_tex
                             && let Some(tab) = self.sessions.iter().find(|s| s.id == session_id)
                         {
@@ -2703,6 +2758,14 @@ impl ViewerApp {
             }
         });
 
+        // Schedule egui's own animations and tooltip delays without feeding redraw events
+        // back into egui-winit (which would request another frame unconditionally).
+        surf.repaint_at = full_output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .and_then(|output| {
+                Instant::now().checked_add(output.repaint_delay.max(ANIMATION_FRAME_INTERVAL))
+            });
         surf.egui_state
             .handle_platform_output(&surf.window, full_output.platform_output);
 
@@ -2754,9 +2817,11 @@ impl ViewerApp {
         let tris = surf
             .egui_ctx
             .tessellate(full_output.shapes, full_output.pixels_per_point);
-        for (id, delta) in &full_output.textures_delta.set {
-            surf.egui_renderer
-                .update_texture(&gpu.device, &gpu.queue, *id, delta);
+        for (id, deltas) in full_output.textures_delta.set.drain() {
+            for delta in deltas {
+                surf.egui_renderer
+                    .update_texture(&gpu.device, &gpu.queue, id, &delta);
+            }
         }
 
         let screen_desc = egui_wgpu::ScreenDescriptor {
@@ -2776,14 +2841,6 @@ impl ViewerApp {
             &screen_desc,
         );
 
-        let frame = match surf.surface.get_current_texture() {
-            Ok(f) => f,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                surf.surface.configure(&gpu.device, &surf.surface_config);
-                return;
-            }
-            Err(_) => return,
-        };
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -2792,6 +2849,7 @@ impl ViewerApp {
                 label: Some("rfb_egui_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -2801,15 +2859,21 @@ impl ViewerApp {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             let mut rpass = rpass.forget_lifetime();
             surf.egui_renderer.render(&mut rpass, &tris, &screen_desc);
         }
         gpu.queue.submit(Some(encoder.finish()));
-        frame.present();
+        surf.window.pre_present_notify();
+        gpu.queue.present(frame);
+        if suboptimal {
+            surf.surface.configure(&gpu.device, &surf.surface_config);
+            surf.repaint_at = Some(Instant::now() + ANIMATION_FRAME_INTERVAL);
+        }
 
-        for id in &full_output.textures_delta.free {
-            surf.egui_renderer.free_texture(id);
+        for id in full_output.textures_delta.free.drain() {
+            surf.egui_renderer.free_texture(&id);
         }
 
         // Dispatch post-frame UI actions cleanly
@@ -3051,7 +3115,7 @@ impl ViewerApp {
         let (modifiers, egui_wants_kb, role) = match self.windows.get(&window_id) {
             Some(surf) => (
                 surf.modifiers.state(),
-                surf.egui_ctx.wants_keyboard_input(),
+                surf.egui_ctx.egui_wants_keyboard_input(),
                 surf.role,
             ),
             None => return,
@@ -3192,6 +3256,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                 let wid = win.id();
                 let dark = self.is_dark();
                 match WindowSurface::new(
+                    event_loop,
                     &self.rt_handle,
                     &mut self.gpu_shared,
                     win,
@@ -3399,6 +3464,24 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                 }
                 self.handle_external_target(&target);
             }
+            UserEvent::Session {
+                session_id,
+                event: SessionEvent::FrameUpdated { .. },
+            } => {
+                for surf in self.windows.values() {
+                    let shows_session = match surf.role {
+                        WindowRole::Main => self.active_tab == MainTab::Session(session_id),
+                        WindowRole::DetachedSession { session_id: id }
+                        | WindowRole::MultiSurfaceMonitor { session_id: id, .. } => {
+                            id == session_id
+                        }
+                    };
+                    if shows_session {
+                        surf.window.request_redraw();
+                    }
+                }
+                return;
+            }
             UserEvent::Session { session_id, event } => {
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session_id) {
                     match event {
@@ -3600,25 +3683,30 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                     || s.annotation.is_active()
                     || (s.fullscreen && s.toolbar_revealed_until.is_some())
             });
-        if animating {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + Duration::from_millis(16),
-            ));
-            self.request_redraw_all();
-        } else if !self.sessions.is_empty()
+        let now = Instant::now();
+        let mut wake_at = (!self.sessions.is_empty()
             || self.inbound_server.is_running()
             || self.tray.is_some()
-            || self.placement_dirty_at.is_some()
-        {
-            // FrameUpdated user_events trigger immediate redraws at full native FPS;
-            // periodic 200ms wakeup services clipboard, thumbnails, inbound server events,
-            // debounced window placement saves & tray.
-            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + Duration::from_millis(200),
-            ));
-        } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            || self.placement_dirty_at.is_some())
+        .then(|| now + Duration::from_millis(200));
+        if animating {
+            if now >= self.next_animation_frame_at {
+                self.next_animation_frame_at = now + ANIMATION_FRAME_INTERVAL;
+                self.request_redraw_all();
+            }
+            wake_at = Some(self.next_animation_frame_at);
         }
+        for surf in self.windows.values_mut() {
+            if let Some(deadline) = surf.repaint_at {
+                if now >= deadline {
+                    surf.repaint_at = None;
+                    surf.window.request_redraw();
+                } else {
+                    wake_at = Some(wake_at.map_or(deadline, |other| other.min(deadline)));
+                }
+            }
+        }
+        event_loop.set_control_flow(wake_at.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     #[allow(clippy::too_many_lines)]
@@ -3628,6 +3716,27 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
         window_id: WindowId,
         event: WindowEvent,
     ) {
+        // Moving a native window leaves its content intact. Passing either event to
+        // egui-winit would turn every move (and every redraw) into another redraw request.
+        match event {
+            WindowEvent::Moved(_) => {
+                if Some(window_id) == self.main_window_id {
+                    self.placement_dirty_at = Some(Instant::now());
+                }
+                return;
+            }
+            WindowEvent::RedrawRequested => {
+                self.render_window(window_id);
+                return;
+            }
+            WindowEvent::Occluded(false) => {
+                if let Some(surf) = self.windows.get(&window_id) {
+                    surf.window.request_redraw();
+                }
+            }
+            _ => {}
+        }
+
         // Track OS theme changes dynamically (`P4.1.4`)
         if let WindowEvent::ThemeChanged(theme) = event {
             self.system_theme = Some(theme);
@@ -3703,12 +3812,6 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                 }
             }
             WindowEvent::Resized(phys) => {
-                if let (Some(gpu), Some(surf)) =
-                    (self.gpu_shared.as_ref(), self.windows.get_mut(&window_id))
-                {
-                    surf.resize_surface(&gpu.device, phys.width, phys.height);
-                    surf.window.request_redraw();
-                }
                 if Some(window_id) == self.main_window_id {
                     self.placement_dirty_at = Some(Instant::now());
                 }
@@ -3720,11 +3823,6 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                     let w = u16::try_from(phys.width.clamp(320, 7680)).unwrap_or(1280);
                     let h = u16::try_from(phys.height.clamp(240, 4320)).unwrap_or(720);
                     s.pending_resize = Some((w, h, Instant::now() + Duration::from_millis(250)));
-                }
-            }
-            WindowEvent::Moved(_) => {
-                if Some(window_id) == self.main_window_id {
-                    self.placement_dirty_at = Some(Instant::now());
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -3758,9 +3856,6 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                     let _ = s.input_tx.try_send(SessionInput::SetClipboardText(text));
                 }
             }
-            WindowEvent::RedrawRequested => {
-                self.render_window(window_id);
-            }
             WindowEvent::CursorMoved { .. }
             | WindowEvent::MouseInput { .. }
             | WindowEvent::MouseWheel { .. } => {
@@ -3787,7 +3882,7 @@ fn is_pointer_on_remote_viewport(
     layout: &ViewportLayout,
     pos: egui::Pos2,
 ) -> bool {
-    if !layout.image_rect.contains(pos) || egui_ctx.is_using_pointer() {
+    if !layout.image_rect.contains(pos) || egui_ctx.egui_is_using_pointer() {
         return false;
     }
     match (viewport_layer, egui_ctx.layer_id_at(pos)) {

@@ -14,13 +14,13 @@ use std::sync::OnceLock;
 use std::task::{Context, Poll};
 
 use aes::{Aes128, Aes256};
-use eax::aead::{AeadInPlace, KeyInit};
+use eax::aead::{AeadInOut, KeyInit, consts::U16};
 use eax::{Eax, Nonce, Tag};
-use rand::RngCore;
+use rand::Rng;
 use rfb_core::{RfbError, SecurityTypeId};
 use rfb_transport::{BoxedStream, BufferedStream};
 use rsa::traits::PublicKeyParts;
-use rsa::{BigUint, Pkcs1v15Encrypt, RsaPrivateKey, RsaPublicKey};
+use rsa::{BoxedUint, Pkcs1v15Encrypt, PrivateKey, PublicKey};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -46,7 +46,7 @@ pub const RA2_SUBTYPE_PASS_ONLY: u8 = 2;
 
 /// Process-wide lazily generated client RSA-2048 keypair (avoids repeated ~1s keygen in debug builds
 /// while keeping every connection's symmetric session keys completely fresh via per-session randoms).
-static CLIENT_EPHEMERAL_RSA_KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
+static CLIENT_EPHEMERAL_RSA_KEY: OnceLock<PrivateKey> = OnceLock::new();
 
 /// Variant parameters for the `RA2` / `RA256` family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,14 +191,18 @@ impl EaxCipher {
         plaintext: &[u8],
         wire_out: &mut Vec<u8>,
     ) -> Result<(), io::Error> {
-        let nonce_arr = Nonce::from_slice(nonce);
+        let nonce_arr: &Nonce<U16> = nonce.into();
         wire_out.clear();
         wire_out.reserve(2 + plaintext.len() + EAX_TAG_LEN);
         wire_out.extend_from_slice(&aad);
         wire_out.extend_from_slice(plaintext);
         let tag = match self {
-            Self::Aes128(c) => c.encrypt_in_place_detached(nonce_arr, &aad, &mut wire_out[2..]),
-            Self::Aes256(c) => c.encrypt_in_place_detached(nonce_arr, &aad, &mut wire_out[2..]),
+            Self::Aes128(c) => {
+                c.encrypt_inout_detached(nonce_arr, &aad, (&mut wire_out[2..]).into())
+            }
+            Self::Aes256(c) => {
+                c.encrypt_inout_detached(nonce_arr, &aad, (&mut wire_out[2..]).into())
+            }
         }
         .map_err(|_| io::Error::other("RA2 AES-EAX encryption failed"))?;
         wire_out.extend_from_slice(&tag);
@@ -218,19 +222,19 @@ impl EaxCipher {
             ));
         }
         let ct_len = ciphertext_and_tag.len() - EAX_TAG_LEN;
-        let tag = *Tag::from_slice(&ciphertext_and_tag[ct_len..]);
-        let nonce_arr = Nonce::from_slice(nonce);
+        let tag = Tag::<U16>::try_from(&ciphertext_and_tag[ct_len..]).map_err(io::Error::other)?;
+        let nonce_arr: &Nonce<U16> = nonce.into();
         let res = match self {
-            Self::Aes128(c) => c.decrypt_in_place_detached(
+            Self::Aes128(c) => c.decrypt_inout_detached(
                 nonce_arr,
                 &aad,
-                &mut ciphertext_and_tag[..ct_len],
+                (&mut ciphertext_and_tag[..ct_len]).into(),
                 &tag,
             ),
-            Self::Aes256(c) => c.decrypt_in_place_detached(
+            Self::Aes256(c) => c.decrypt_inout_detached(
                 nonce_arr,
                 &aad,
-                &mut ciphertext_and_tag[..ct_len],
+                (&mut ciphertext_and_tag[..ct_len]).into(),
                 &tag,
             ),
         };
@@ -546,10 +550,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for AesEaxStream<S> {
     }
 }
 
-/// Encodes an [`RsaPublicKey`] into the `RA2` wire format: `u32(bits) || modulus[n] || exponent[n]`.
-pub fn encode_rsa_public_key_wire(pub_key: &RsaPublicKey) -> Result<Vec<u8>, RfbError> {
-    let bits = u32::try_from(pub_key.n().bits())
-        .map_err(|_| RfbError::ProtocolViolation("RSA key bit length overflow".to_owned()))?;
+/// Encodes a [`PublicKey`] into the `RA2` wire format: `u32(bits) || modulus[n] || exponent[n]`.
+pub fn encode_rsa_public_key_wire(pub_key: &PublicKey) -> Result<Vec<u8>, RfbError> {
+    let bits = pub_key.n().bit_width_vartime();
     let n_bytes = usize::try_from(bits.div_ceil(8))
         .map_err(|_| RfbError::ProtocolViolation("RSA byte length overflow".to_owned()))?;
     let mut out = Vec::with_capacity(4 + 2 * n_bytes);
@@ -563,7 +566,7 @@ pub fn encode_rsa_public_key_wire(pub_key: &RsaPublicKey) -> Result<Vec<u8>, Rfb
 /// returns `(parsed_key, raw_wire_bytes)`.
 pub async fn read_rsa_public_key_wire(
     stream: &mut BufferedStream,
-) -> Result<(RsaPublicKey, Vec<u8>), RfbError> {
+) -> Result<(PublicKey, Vec<u8>), RfbError> {
     let bits = stream.read_u32_be().await?;
     if !(MIN_RSA_BITS..=MAX_RSA_BITS).contains(&bits) {
         return Err(RfbError::LimitExceeded {
@@ -585,16 +588,16 @@ pub async fn read_rsa_public_key_wire(
     raw_wire.extend_from_slice(&modulus);
     raw_wire.extend_from_slice(&exponent);
 
-    let n = BigUint::from_bytes_be(&modulus);
-    let e = BigUint::from_bytes_be(&exponent);
-    let key = RsaPublicKey::new(n, e).map_err(|err| {
+    let n = BoxedUint::from_be_slice_vartime(&modulus);
+    let e = BoxedUint::from_be_slice_vartime(&exponent);
+    let key = PublicKey::new(n, e).map_err(|err| {
         RfbError::ProtocolViolation(format!("invalid server RSA public key in RA2: {err}"))
     })?;
     Ok((key, raw_wire))
 }
 
-fn biguint_to_fixed_be(val: &BigUint, len: usize) -> Result<Vec<u8>, RfbError> {
-    let bytes = val.to_bytes_be();
+fn biguint_to_fixed_be(val: &BoxedUint, len: usize) -> Result<Vec<u8>, RfbError> {
+    let bytes = val.to_be_bytes_trimmed_vartime();
     if bytes.len() > len {
         return Err(RfbError::ProtocolViolation(
             "RSA integer exceeded advertised byte length".to_owned(),
@@ -606,13 +609,13 @@ fn biguint_to_fixed_be(val: &BigUint, len: usize) -> Result<Vec<u8>, RfbError> {
     Ok(out)
 }
 
-async fn get_or_generate_client_rsa_key() -> Result<RsaPrivateKey, RfbError> {
+async fn get_or_generate_client_rsa_key() -> Result<PrivateKey, RfbError> {
     if let Some(cached) = CLIENT_EPHEMERAL_RSA_KEY.get() {
         return Ok(cached.clone());
     }
     let generated = tokio::task::spawn_blocking(|| {
-        let mut rng = rand::thread_rng();
-        RsaPrivateKey::new(&mut rng, CLIENT_RSA_BITS)
+        let mut rng = rand::rng();
+        PrivateKey::new(&mut rng, CLIENT_RSA_BITS)
     })
     .await
     .map_err(|err| RfbError::ProtocolViolation(format!("RSA keygen task panicked: {err}")))?
@@ -636,14 +639,14 @@ pub async fn negotiate_ra2(
         .await
 }
 
-/// Executes `RA2`/`RA256` negotiation using an explicit client [`RsaPrivateKey`].
+/// Executes `RA2`/`RA256` negotiation using an explicit client [`PrivateKey`].
 pub async fn negotiate_ra2_with_client_key(
     mut stream: BufferedStream,
     variant: Ra2Variant,
     host_id: &str,
     credentials: &Credentials,
     verifier: &SecVerifier,
-    client_priv: &RsaPrivateKey,
+    client_priv: &PrivateKey,
 ) -> Result<Ra2Outcome, RfbError> {
     // 1. Read & verify server RSA public key via SecVerifier (TOFU / MITM check)
     let (server_pub, server_pub_wire) = read_rsa_public_key_wire(&mut stream).await?;
@@ -656,7 +659,7 @@ pub async fn negotiate_ra2_with_client_key(
     }
 
     // 2. Send client RSA public key
-    let client_pub = RsaPublicKey::from(client_priv);
+    let client_pub = PublicKey::from(client_priv);
     let client_pub_wire = encode_rsa_public_key_wire(&client_pub)?;
     stream.write_and_flush(&client_pub_wire).await?;
 
@@ -682,9 +685,9 @@ pub async fn negotiate_ra2_with_client_key(
 
     // 4. Generate & send ClientRandom (encrypted with server_pub, PKCS#1 v1.5)
     let mut client_random = Zeroizing::new(vec![0u8; variant.key_len()]);
-    rand::thread_rng().fill_bytes(&mut client_random);
+    rand::rng().fill_bytes(&mut client_random);
     let cli_enc_random = {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         server_pub
             .encrypt(&mut rng, Pkcs1v15Encrypt, &client_random)
             .map_err(|err| {

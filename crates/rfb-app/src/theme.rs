@@ -208,7 +208,7 @@ impl AppPalette {
 /// and compact lightly-squared (`4px`) control geometry to an `egui::Context`.
 pub fn apply_theme(ctx: &egui::Context, dark: bool) -> AppPalette {
     let palette = AppPalette::for_mode(dark);
-    let mut style = (*ctx.style()).clone();
+    let mut style = (*ctx.global_style()).clone();
 
     // 1. Crisp, balanced desktop typography scale
     style.text_styles = [
@@ -263,7 +263,6 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) -> AppPalette {
     visuals.window_stroke = egui::Stroke::new(1.0_f32, palette.card_stroke);
     visuals.extreme_bg_color = palette.input_bg;
     visuals.faint_bg_color = palette.sidebar_bg;
-    visuals.code_bg_color = palette.input_bg;
 
     visuals.selection.bg_fill = palette.accent_soft;
     visuals.selection.stroke = egui::Stroke::new(1.0_f32, palette.accent_soft_text);
@@ -321,7 +320,7 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) -> AppPalette {
     visuals.widgets.open.corner_radius = radius;
 
     style.visuals = visuals;
-    ctx.set_style(style);
+    ctx.set_global_style(style);
     palette
 }
 
@@ -1185,7 +1184,7 @@ pub fn icon_toolbar_button(
 #[allow(clippy::too_many_arguments)]
 pub fn icon_menu_button(
     ui: &mut egui::Ui,
-    id_salt: impl std::hash::Hash,
+    id_salt: impl egui::AsIdSalt,
     palette: &AppPalette,
     icon: ToolbarIcon,
     active: bool,
@@ -1194,7 +1193,7 @@ pub fn icon_menu_button(
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
     let popup_id = ui.make_persistent_id(id_salt);
-    let is_open = ui.memory(|m| m.is_popup_open(popup_id));
+    let is_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
     let resp = icon_toolbar_button_inner(
         ui,
         palette,
@@ -1205,19 +1204,13 @@ pub fn icon_menu_button(
         None,
         tooltip,
     );
-    if resp.clicked() {
-        ui.memory_mut(|m| m.toggle_popup(popup_id));
-    }
-    egui::popup_below_widget(
-        ui,
-        popup_id,
-        &resp,
-        egui::PopupCloseBehavior::CloseOnClickOutside,
-        |ui| {
+    egui::Popup::from_toggle_button_response(&resp)
+        .id(popup_id)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
             ui.set_min_width(195.0);
             add_contents(ui);
-        },
-    );
+        });
 }
 
 #[allow(clippy::too_many_arguments)]

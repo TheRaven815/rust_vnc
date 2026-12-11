@@ -362,9 +362,10 @@ fn open_default_os_output(ring: Arc<Mutex<SharedAudioRing>>) -> Result<OsAudioOu
     let device = host
         .default_output_device()
         .ok_or_else(|| "no default audio output device found".to_owned())?;
-    let device_name = device
-        .name()
-        .unwrap_or_else(|_| "Default Audio Device".to_owned());
+    let device_name = device.description().map_or_else(
+        |_| "Default Audio Device".to_owned(),
+        |d| d.name().to_owned(),
+    );
     let supported = device
         .default_output_config()
         .map_err(|e| format!("failed to query default output config: {e}"))?;
@@ -372,7 +373,7 @@ fn open_default_os_output(ring: Arc<Mutex<SharedAudioRing>>) -> Result<OsAudioOu
     let sample_format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
     let dst_channels = usize::from(config.channels.max(1));
-    let dst_rate = config.sample_rate.0.max(8_000);
+    let dst_rate = config.sample_rate.max(8_000);
 
     let err_fn = |err| {
         tracing::warn!(target: "Audio", %err, "Audio output stream error");
@@ -381,7 +382,7 @@ fn open_default_os_output(ring: Arc<Mutex<SharedAudioRing>>) -> Result<OsAudioOu
     let stream = match sample_format {
         cpal::SampleFormat::F32 => device
             .build_output_stream(
-                &config,
+                config,
                 move |data: &mut [f32], _| {
                     write_resampled_output(&ring, dst_channels, dst_rate, data, |s| s);
                 },
@@ -391,7 +392,7 @@ fn open_default_os_output(ring: Arc<Mutex<SharedAudioRing>>) -> Result<OsAudioOu
             .map_err(|e| format!("failed to build f32 audio stream: {e}"))?,
         cpal::SampleFormat::I16 => device
             .build_output_stream(
-                &config,
+                config,
                 move |data: &mut [i16], _| {
                     write_resampled_output(&ring, dst_channels, dst_rate, data, |s| {
                         #[allow(clippy::cast_possible_truncation)]
@@ -405,7 +406,7 @@ fn open_default_os_output(ring: Arc<Mutex<SharedAudioRing>>) -> Result<OsAudioOu
             .map_err(|e| format!("failed to build i16 audio stream: {e}"))?,
         cpal::SampleFormat::U16 => device
             .build_output_stream(
-                &config,
+                config,
                 move |data: &mut [u16], _| {
                     write_resampled_output(&ring, dst_channels, dst_rate, data, |s| {
                         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

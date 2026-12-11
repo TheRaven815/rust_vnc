@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rand::Rng;
+use rand::RngExt;
 use rfb_transport::BoxedStream;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -64,7 +64,7 @@ impl Default for CloudInboundConfig {
 #[must_use]
 pub fn generate_device_id() -> String {
     let mut bytes = [0u8; 16];
-    rand::thread_rng().fill(&mut bytes);
+    rand::rng().fill(&mut bytes);
     // Mark UUID v4 version/variant bits cleanly.
     bytes[6] = (bytes[6] & 0x0F) | 0x40;
     bytes[8] = (bytes[8] & 0x3F) | 0x80;
@@ -112,7 +112,7 @@ impl CodeConnectRegistry {
     #[must_use]
     pub fn mint(&self, device_id: &str, ttl: Duration) -> CodeConnectTicket {
         let now = unix_now();
-        let n: u32 = rand::thread_rng().gen_range(0..1_000_000_000);
+        let n: u32 = rand::random_range(0..1_000_000_000);
         let digits = format!("{n:09}");
         let display = format!("{}-{}-{}", &digits[0..3], &digits[3..6], &digits[6..9]);
         let ticket = CodeConnectTicket {

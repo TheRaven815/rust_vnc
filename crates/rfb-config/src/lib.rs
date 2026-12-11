@@ -42,7 +42,7 @@ mod tests {
     use std::time::Duration;
 
     use ed25519_dalek::SigningKey;
-    use rsa::{RsaPrivateKey, RsaPublicKey};
+    use rsa::{PrivateKey, PublicKey};
 
     use super::*;
 
@@ -250,7 +250,7 @@ mod tests {
 
     #[test]
     fn signed_pkg_verifies_ed25519_rsa_pss_and_expiry() -> Result<(), ConfigError> {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let ed_key = SigningKey::generate(&mut rng);
         let pkg =
             SignedConfigPackage::sign_ed25519(&ed_key, "Encryption = \"AlwaysMaximum\"\n", 2_000);
@@ -272,9 +272,9 @@ mod tests {
         ));
 
         // RSA-PSS-SHA256
-        let rsa_priv = RsaPrivateKey::new(&mut rng, 1024)
+        let rsa_priv = PrivateKey::new(&mut rng, 1024)
             .map_err(|e| ConfigError::InvalidSignature(e.to_string()))?;
-        let rsa_pub = RsaPublicKey::from(&rsa_priv);
+        let rsa_pub = PublicKey::from(&rsa_priv);
         let rsa_pkg =
             SignedConfigPackage::sign_rsa_pss_sha256(&rsa_priv, "ViewOnly = true\n", 5_000)?;
         assert_eq!(

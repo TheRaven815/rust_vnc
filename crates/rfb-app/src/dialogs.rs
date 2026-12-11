@@ -58,7 +58,7 @@ pub fn show_compact_modal<T>(
     palette: &AppPalette,
     content: impl FnOnce(&mut egui::Ui) -> T,
 ) -> (T, bool) {
-    let modal_id = egui::Id::new(id);
+    let modal_id = egui::Id::unique(id);
     let modal_resp = egui::Modal::new(modal_id)
         .area(egui::Modal::default_area(modal_id).fade_in(false))
         .backdrop_color(egui::Color32::from_black_alpha(135))
@@ -68,7 +68,7 @@ pub fn show_compact_modal<T>(
                 .stroke(border_stroke)
                 .corner_radius(egui::CornerRadius::same(8))
                 .inner_margin(egui::Margin::same(18))
-                .shadow(ctx.style().visuals.window_shadow),
+                .shadow(ctx.global_style().visuals.window_shadow),
         )
         .show(ctx, |ui| {
             ui.set_width(width);
@@ -209,7 +209,7 @@ pub fn render_signature_card(
                 ui.add_space(8.0);
             }
 
-            let copy_id = egui::Id::new(("sig_copied_until", id_salt));
+            let copy_id = egui::Id::unique(("sig_copied_until", id_salt));
             let now = ctx.input(|i| i.time);
             let copied_until: f64 = ctx.data(|d| d.get_temp(copy_id)).unwrap_or(0.0);
             let recently_copied = now < copied_until;
@@ -370,7 +370,7 @@ pub fn render_connecting_modal(
     };
 
     let progress = ctx.animate_value_with_time(
-        egui::Id::new("connect_modal_progress"),
+        egui::Id::unique("connect_modal_progress"),
         target_progress,
         0.20,
     );
@@ -590,7 +590,7 @@ pub fn render_auth_dialog(
             let user_resp = ui.add_sized(
                 [ui.available_width(), 32.0],
                 egui::TextEdit::singleline(&mut state.username)
-                    .vertical_align(egui::Align::Center)
+                    .align(egui::Align2::LEFT_CENTER)
                     .margin(egui::Margin::symmetric(10, 5))
                     .hint_text(t(
                         locale,
@@ -613,7 +613,7 @@ pub fn render_auth_dialog(
                         [input_w, 32.0],
                         egui::TextEdit::singleline(&mut state.password)
                             .password(!state.show_password)
-                            .vertical_align(egui::Align::Center)
+                            .align(egui::Align2::LEFT_CENTER)
                             .margin(egui::Margin::symmetric(10, 5)),
                     );
                     let lbl = if state.show_password {

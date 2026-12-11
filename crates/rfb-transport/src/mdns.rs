@@ -68,8 +68,13 @@ fn discover_blocking(scan_duration: Duration) -> Result<Vec<DiscoveredServer>, R
                 .unwrap_or(&fullname)
                 .to_owned();
             let hostname = info.get_hostname().trim_end_matches('.').to_owned();
-            let mut addresses: Vec<IpAddr> = info.get_addresses().iter().copied().collect();
+            let mut addresses: Vec<IpAddr> = info
+                .get_addresses()
+                .iter()
+                .map(mdns_sd::ScopedIp::to_ip_addr)
+                .collect();
             addresses.sort();
+            addresses.dedup();
             found.insert(
                 fullname,
                 DiscoveredServer {

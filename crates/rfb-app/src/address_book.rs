@@ -318,7 +318,7 @@ pub struct AddressBookView<'a> {
 /// Renders the `RealVNC` Connect-inspired Address Book main interface (P4.1.2).
 #[allow(clippy::too_many_lines)]
 pub fn render_address_book(
-    ctx: &egui::Context,
+    root_ui: &mut egui::Ui,
     ab: &mut AddressBookState,
     inbound: &mut InboundServerState,
     quick_form: &mut LaunchOptions,
@@ -329,30 +329,30 @@ pub fn render_address_book(
     let loc = view.locale;
 
     // 1. Unified Top Direct Connection Bar
-    egui::TopBottomPanel::top("ab_direct_bar")
+    egui::Panel::top("ab_direct_bar")
         .frame(
             egui::Frame::NONE
                 .fill(view.palette.topbar_bg)
                 .stroke(egui::Stroke::new(1.0_f32, view.palette.border_subtle))
                 .inner_margin(egui::Margin::symmetric(14, 8)),
         )
-        .show(ctx, |ui| {
+        .show(root_ui, |ui| {
             render_direct_connection_bar(ui, ab, quick_form, show_password, view, &mut actions);
         });
 
     // 2. Left Navigation Sidebar
-    egui::SidePanel::left("ab_sidebar")
+    egui::Panel::left("ab_sidebar")
         .resizable(true)
-        .default_width(216.0)
-        .min_width(188.0)
-        .max_width(280.0)
+        .default_size(216.0)
+        .min_size(188.0)
+        .max_size(280.0)
         .frame(
             egui::Frame::NONE
                 .fill(view.palette.sidebar_bg)
                 .stroke(egui::Stroke::new(1.0_f32, view.palette.border_subtle))
                 .inner_margin(egui::Margin::same(10)),
         )
-        .show(ctx, |ui| {
+        .show(root_ui, |ui| {
             render_sidebar(ui, ab, inbound, quick_form, view, &mut actions);
         });
 
@@ -363,7 +363,7 @@ pub fn render_address_book(
                 .fill(view.palette.canvas_bg)
                 .inner_margin(egui::Margin::same(18)),
         )
-        .show(ctx, |ui| {
+        .show(root_ui, |ui| {
             if ab.filter == SidebarFilter::ThisDevice {
                 actions.inbound = render_inbound_panel(ui, inbound, loc, view.palette);
                 return;
@@ -403,10 +403,11 @@ pub fn render_address_book(
         });
 
     // 4. Floating Right-Click Context Menu for Bookmark Cards & List Rows
+    let ctx = root_ui.ctx();
     if let Some((bm_id, pos)) = ab.context_menu_target.clone() {
         if let Some(bm) = view.bookmarks.iter().find(|b| b.id == bm_id).cloned() {
             let mut close_menu = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-            let area_resp = egui::Area::new(egui::Id::new("ab_bookmark_ctx_menu"))
+            let area_resp = egui::Area::new(egui::Id::unique("ab_bookmark_ctx_menu"))
                 .fixed_pos(pos)
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
@@ -471,7 +472,7 @@ fn render_direct_connection_bar(
         let bar_resp = ui.add_sized(
             [bar_w, 28.0],
             egui::TextEdit::singleline(&mut ab.direct_target)
-                .vertical_align(egui::Align::Center)
+                .align(egui::Align2::LEFT_CENTER)
                 .margin(egui::Margin::symmetric(9, 4))
                 .hint_text(t(
                     loc,
@@ -640,7 +641,7 @@ fn render_direct_connection_bar(
                     ui.add_sized(
                         [136.0, 26.0],
                         egui::TextEdit::singleline(&mut quick_form.username)
-                            .vertical_align(egui::Align::Center)
+                            .align(egui::Align2::LEFT_CENTER)
                             .margin(egui::Margin::symmetric(8, 3))
                             .hint_text(t(loc, "opsiyonel", "optional")),
                     );
@@ -653,7 +654,7 @@ fn render_direct_connection_bar(
                         [136.0, 26.0],
                         egui::TextEdit::singleline(&mut quick_form.password)
                             .password(!*show_password)
-                            .vertical_align(egui::Align::Center)
+                            .align(egui::Align2::LEFT_CENTER)
                             .margin(egui::Margin::symmetric(8, 3)),
                     );
                     let toggle_pw = if *show_password {
@@ -726,7 +727,7 @@ fn render_direct_connection_bar(
                     ui.add_sized(
                         [136.0, 26.0],
                         egui::TextEdit::singleline(&mut quick_form.proxy_setting)
-                            .vertical_align(egui::Align::Center)
+                            .align(egui::Align2::LEFT_CENTER)
                             .margin(egui::Margin::symmetric(8, 3))
                             .hint_text("direct"),
                     );
@@ -935,7 +936,7 @@ fn render_sidebar(
                         view.listening_addr.is_none(),
                         egui::TextEdit::singleline(&mut quick_form.listen_bind)
                             .desired_width(inner_w)
-                            .vertical_align(egui::Align::Center)
+                            .align(egui::Align2::LEFT_CENTER)
                             .margin(egui::Margin::symmetric(7, 4)),
                     );
                     ui.add_space(4.0);
@@ -1031,7 +1032,7 @@ fn render_content_toolbar(
         ui.add_sized(
             [248.0, 28.0],
             egui::TextEdit::singleline(&mut ab.search_query)
-                .vertical_align(egui::Align::Center)
+                .align(egui::Align2::LEFT_CENTER)
                 .margin(egui::Margin::symmetric(9, 4))
                 .hint_text(t(
                     loc,
@@ -1761,7 +1762,7 @@ fn render_bookmark_editor_modal(
                     ui.add_sized(
                         [285.0, 30.0],
                         egui::TextEdit::singleline(&mut ed.friendly_name)
-                            .vertical_align(egui::Align::Center)
+                            .align(egui::Align2::LEFT_CENTER)
                             .margin(egui::Margin::symmetric(8, 4)),
                     );
                     ui.end_row();
@@ -1773,7 +1774,7 @@ fn render_bookmark_editor_modal(
                     ui.add_sized(
                         [285.0, 30.0],
                         egui::TextEdit::singleline(&mut ed.host)
-                            .vertical_align(egui::Align::Center)
+                            .align(egui::Align2::LEFT_CENTER)
                             .margin(egui::Margin::symmetric(8, 4)),
                     );
                     ui.end_row();
@@ -1782,7 +1783,7 @@ fn render_bookmark_editor_modal(
                     ui.add_sized(
                         [96.0, 30.0],
                         egui::TextEdit::singleline(&mut ed.port_text)
-                            .vertical_align(egui::Align::Center)
+                            .align(egui::Align2::LEFT_CENTER)
                             .margin(egui::Margin::symmetric(8, 4)),
                     );
                     ui.end_row();
@@ -1794,7 +1795,7 @@ fn render_bookmark_editor_modal(
                     ui.add_sized(
                         [285.0, 30.0],
                         egui::TextEdit::singleline(&mut ed.username)
-                            .vertical_align(egui::Align::Center)
+                            .align(egui::Align2::LEFT_CENTER)
                             .margin(egui::Margin::symmetric(8, 4)),
                     );
                     ui.end_row();
@@ -1807,7 +1808,7 @@ fn render_bookmark_editor_modal(
                         [285.0, 30.0],
                         egui::TextEdit::singleline(&mut ed.password)
                             .password(true)
-                            .vertical_align(egui::Align::Center)
+                            .align(egui::Align2::LEFT_CENTER)
                             .margin(egui::Margin::symmetric(8, 4))
                             .hint_text(t(loc, "(opsiyonel — Keyring)", "(optional — Keyring)")),
                     );
@@ -1820,7 +1821,7 @@ fn render_bookmark_editor_modal(
                     ui.add_sized(
                         [285.0, 30.0],
                         egui::TextEdit::singleline(&mut ed.labels)
-                            .vertical_align(egui::Align::Center)
+                            .align(egui::Align2::LEFT_CENTER)
                             .margin(egui::Margin::symmetric(8, 4))
                             .hint_text("home, linux, lab"),
                     );
@@ -1833,7 +1834,7 @@ fn render_bookmark_editor_modal(
                     ui.add_sized(
                         [285.0, 30.0],
                         egui::TextEdit::singleline(&mut ed.scope)
-                            .vertical_align(egui::Align::Center)
+                            .align(egui::Align2::LEFT_CENTER)
                             .margin(egui::Margin::symmetric(8, 4)),
                     );
                     ui.end_row();

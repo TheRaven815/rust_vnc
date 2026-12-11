@@ -334,12 +334,12 @@ async fn mock_rfb38_ra256_encrypted_session_with_sqlite_tofu() -> Result<(), Rfb
         SecVerifier, SecurityPolicy,
     };
     use rfb_transport::BufferedStream;
-    use rsa::{Pkcs1v15Encrypt, RsaPrivateKey, RsaPublicKey};
+    use rsa::{Pkcs1v15Encrypt, PrivateKey, PublicKey};
 
-    let mut rng = rand::thread_rng();
-    let srv_priv = RsaPrivateKey::new(&mut rng, 1024)
-        .map_err(|e| RfbError::ProtocolViolation(e.to_string()))?;
-    let srv_pub_wire = encode_rsa_public_key_wire(&RsaPublicKey::from(&srv_priv))?;
+    let mut rng = rand::rng();
+    let srv_priv =
+        PrivateKey::new(&mut rng, 1024).map_err(|e| RfbError::ProtocolViolation(e.to_string()))?;
+    let srv_pub_wire = encode_rsa_public_key_wire(&PublicKey::from(&srv_priv))?;
 
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     let srv_pub_wire_clone = srv_pub_wire.clone();
@@ -362,7 +362,7 @@ async fn mock_rfb38_ra256_encrypted_session_with_sqlite_tofu() -> Result<(), Rfb
         let (cli_pub, cli_pub_wire) = read_rsa_public_key_wire(&mut s).await?;
         let server_random = [0x33u8; 32];
         let enc_srv = {
-            let mut r = rand::thread_rng();
+            let mut r = rand::rng();
             cli_pub
                 .encrypt(&mut r, Pkcs1v15Encrypt, &server_random)
                 .map_err(|e| RfbError::ProtocolViolation(e.to_string()))?
