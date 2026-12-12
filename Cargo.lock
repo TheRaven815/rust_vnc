@@ -4207,7 +4207,7 @@ dependencies = [
 
 [[package]]
 name = "rfb-app"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "arboard",
  "clap",
@@ -4246,7 +4246,7 @@ dependencies = [
 
 [[package]]
 name = "rfb-client"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "flate2",
@@ -4268,7 +4268,7 @@ dependencies = [
 
 [[package]]
 name = "rfb-config"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -4295,7 +4295,7 @@ dependencies = [
 
 [[package]]
 name = "rfb-core"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "proptest",
@@ -4304,7 +4304,7 @@ dependencies = [
 
 [[package]]
 name = "rfb-crypto"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "aes",
  "des",
@@ -4329,7 +4329,7 @@ dependencies = [
 
 [[package]]
 name = "rfb-decode"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "criterion",
  "flate2",
@@ -4342,7 +4342,7 @@ dependencies = [
 
 [[package]]
 name = "rfb-framebuffer"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "criterion",
  "rfb-core",
@@ -4351,7 +4351,7 @@ dependencies = [
 
 [[package]]
 name = "rfb-hardening"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "libc",
  "serde",
@@ -4362,7 +4362,7 @@ dependencies = [
 
 [[package]]
 name = "rfb-ipc"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "hex",
  "rand 0.10.5",
@@ -4377,7 +4377,7 @@ dependencies = [
 
 [[package]]
 name = "rfb-server"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "clap",
@@ -4413,7 +4413,7 @@ dependencies = [
 
 [[package]]
 name = "rfb-transport"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "base64",
  "bytes",

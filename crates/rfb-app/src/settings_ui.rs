@@ -47,12 +47,12 @@ impl SettingsTab {
     }
 }
 
-/// Interactive state for the Settings popup window.
+/// Interactive state for the Settings workspace.
 #[derive(Debug, Default)]
 pub struct SettingsDialogState {
-    /// Whether the Settings popup is currently open.
+    /// Whether the Settings workspace is currently open.
     pub open: bool,
-    /// Active tab inside the Settings popup.
+    /// Active category inside Settings.
     pub tab: SettingsTab,
 }
 
@@ -89,7 +89,7 @@ pub struct AboutActions {
     pub check_updates: bool,
 }
 
-/// Read-only context supplied to [`render_settings_modal`].
+/// Read-only context supplied to [`render_settings_page`].
 pub struct SettingsView<'a> {
     /// Active UI locale.
     pub locale: Locale,
@@ -105,9 +105,9 @@ pub struct SettingsView<'a> {
     pub update_available_version: Option<&'a str>,
 }
 
-/// Renders the standalone Settings popup modal window.
-pub fn render_settings_modal(
-    ctx: &egui::Context,
+/// Renders Settings in the main window, below the session tab strip.
+pub fn render_settings_page(
+    root_ui: &mut egui::Ui,
     state: &mut SettingsDialogState,
     defaults: &mut LaunchOptions,
     view: &SettingsView<'_>,
@@ -119,90 +119,67 @@ pub fn render_settings_modal(
 
     let loc = view.locale;
     let pal = view.palette;
-    let mut should_close = false;
-    let viewport = ctx.content_rect().size();
-    let width = (viewport.x - 56.0).clamp(1.0, 700.0);
-    let body_height = (viewport.y - 154.0).clamp(1.0, 440.0);
-
-    let ((), escape) = show_compact_modal(
-        ctx,
-        "app_settings_modal",
-        width,
-        egui::Stroke::new(1.0_f32, pal.card_stroke),
-        pal,
-        |ui| {
-            heading(ui, pal, tr(loc, TextKey::SettingsTitle), 24.0);
-            ui.add_space(8.0);
-            paint_hairline(ui, pal.border_subtle);
-            ui.add_space(8.0);
-            render_settings_body(ui, state, defaults, view, &mut actions, body_height);
-            ui.add_space(8.0);
-            paint_hairline(ui, pal.border_subtle);
-            ui.add_space(4.0);
+    egui::Panel::top("settings_header")
+        .frame(
+            egui::Frame::NONE
+                .fill(pal.topbar_bg)
+                .inner_margin(egui::Margin::symmetric(12, 4)),
+        )
+        .show(root_ui, |ui| {
             ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        ghost_button(pal, tr(loc, TextKey::SettingsOpenAbout))
-                            .with_icon(ToolbarIcon::Info)
-                            .min_size(egui::vec2(0.0, 32.0)),
-                    )
-                    .clicked()
-                {
-                    actions.open_about = true;
-                    should_close = true;
-                }
+                heading(ui, pal, tr(loc, TextKey::SettingsTitle), 14.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add(
-                            secondary_button(pal, tr(loc, TextKey::Close))
-                                .min_size(egui::vec2(78.0, 32.0)),
+                            ghost_button(pal, tr(loc, TextKey::Close))
+                                .with_icon(ToolbarIcon::Disconnect),
                         )
                         .clicked()
                     {
-                        should_close = true;
+                        state.open = false;
+                    }
+                    if ui
+                        .add(
+                            ghost_button(pal, tr(loc, TextKey::SettingsOpenAbout))
+                                .with_icon(ToolbarIcon::Info),
+                        )
+                        .clicked()
+                    {
+                        actions.open_about = true;
+                        state.open = false;
                     }
                 });
             });
-        },
-    );
+        });
 
-    if should_close || escape {
-        state.open = false;
+    let use_sidebar = root_ui.available_width() >= 540.0;
+    let category_frame = egui::Frame::NONE
+        .fill(pal.sidebar_bg)
+        .inner_margin(egui::Margin::same(8));
+    if use_sidebar {
+        egui::Panel::left("settings_navigation")
+            .exact_size(180.0)
+            .resizable(false)
+            .frame(category_frame)
+            .show(root_ui, |ui| render_category_buttons(ui, state, view, true));
+    } else {
+        egui::Panel::top("settings_navigation_compact")
+            .frame(category_frame)
+            .show(root_ui, |ui| {
+                ui.horizontal_wrapped(|ui| render_category_buttons(ui, state, view, false));
+            });
     }
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::NONE
+                .fill(pal.canvas_bg)
+                .inner_margin(egui::Margin::symmetric(16, 12)),
+        )
+        .show(root_ui, |ui| {
+            render_category(ui, state.tab, defaults, view, &mut actions);
+        });
 
     actions
-}
-
-fn render_settings_body(
-    ui: &mut egui::Ui,
-    state: &mut SettingsDialogState,
-    defaults: &mut LaunchOptions,
-    view: &SettingsView<'_>,
-    actions: &mut SettingsActions,
-    height: f32,
-) {
-    if ui.available_width() >= 580.0 && height >= 144.0 {
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 20.0;
-            egui::Frame::NONE
-                .fill(view.palette.sidebar_bg)
-                .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(132.0);
-                        ui.set_min_height(height - 16.0);
-                        render_category_buttons(ui, state, view, true);
-                    });
-                });
-            render_category(ui, state.tab, defaults, view, actions, height);
-        });
-    } else {
-        let nav = ui.horizontal_wrapped(|ui| render_category_buttons(ui, state, view, false));
-        ui.add_space(6.0);
-        let height = (height - nav.response.rect.height() - 10.0).max(1.0);
-        render_category(ui, state.tab, defaults, view, actions, height);
-    }
 }
 
 fn render_category_buttons(
@@ -211,21 +188,15 @@ fn render_category_buttons(
     view: &SettingsView<'_>,
     sidebar: bool,
 ) {
-    let width = if sidebar { ui.available_width() } else { 0.0 };
     for tab in SettingsTab::ALL {
         let selected = state.tab == tab;
-        let mut label = egui::RichText::new(tr(view.locale, tab.label())).size(13.0);
-        if selected {
-            label = label.strong().color(view.palette.accent_soft_text);
-        }
-        if ui
-            .add(
-                egui::Button::selectable(selected, label)
-                    .frame_when_inactive(selected)
-                    .min_size(egui::vec2(width, 34.0)),
-            )
-            .clicked()
-        {
+        let label = tr(view.locale, tab.label());
+        let response = if sidebar {
+            crate::theme::navigation_row(ui, view.palette, selected, label, None)
+        } else {
+            ui.add(toolbar_toggle(view.palette, selected, label).min_size(egui::vec2(0.0, 27.0)))
+        };
+        if response.clicked() {
             state.tab = tab;
         }
     }
@@ -237,33 +208,19 @@ fn render_category(
     defaults: &mut LaunchOptions,
     view: &SettingsView<'_>,
     actions: &mut SettingsActions,
-    height: f32,
 ) {
-    let width = ui.available_width();
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, height),
-        egui::Layout::top_down(egui::Align::Min),
-        |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt(tab)
-                .max_height(height)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.spacing_mut().interact_size.y = 32.0;
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.add_space(4.0);
-                    heading(ui, view.palette, tr(view.locale, tab.label()), 18.0);
-                    ui.add_space(8.0);
-                    match tab {
-                        SettingsTab::General => render_general_tab(ui, view, actions),
-                        SettingsTab::Connection => {
-                            render_connection_tab(ui, defaults, view, actions);
-                        }
-                        SettingsTab::System => render_system_tab(ui, view, actions),
-                    }
-                });
-        },
-    );
+    let width = ui.available_width().min(760.0);
+    egui::ScrollArea::vertical().id_salt(tab).show(ui, |ui| {
+        ui.set_width(width);
+        ui.spacing_mut().item_spacing.x = 8.0;
+        heading(ui, view.palette, tr(view.locale, tab.label()), 20.0);
+        ui.add_space(10.0);
+        match tab {
+            SettingsTab::General => render_general_tab(ui, view, actions),
+            SettingsTab::Connection => render_connection_tab(ui, defaults, view, actions),
+            SettingsTab::System => render_system_tab(ui, view, actions),
+        }
+    });
 }
 
 fn heading(ui: &mut egui::Ui, pal: &AppPalette, title: &str, size: f32) -> egui::Response {
@@ -284,9 +241,9 @@ fn description(ui: &mut egui::Ui, pal: &AppPalette, text: &str) {
 }
 
 fn row_divider(ui: &mut egui::Ui, pal: &AppPalette) {
-    ui.add_space(5.0);
+    ui.add_space(3.0);
     paint_hairline(ui, pal.border_subtle);
-    ui.add_space(5.0);
+    ui.add_space(3.0);
 }
 
 fn render_general_tab(ui: &mut egui::Ui, view: &SettingsView<'_>, actions: &mut SettingsActions) {

@@ -44,8 +44,11 @@ use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, Modifiers, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey as WinitNamedKey};
+#[cfg(windows)]
+use winit::platform::windows::WindowAttributesExtWindows;
 use winit::window::{
-    CursorGrabMode, Fullscreen, Icon as WinitIcon, Theme as WinitTheme, Window, WindowId,
+    CursorGrabMode, Fullscreen, Icon as WinitIcon, Theme as WinitTheme, Window, WindowAttributes,
+    WindowId,
 };
 use zeroize::Zeroizing;
 
@@ -72,11 +75,10 @@ use crate::session_state::{
 use crate::session_ui::{SessionUiActions, paint_session_cursor, render_session_view};
 use crate::settings_ui::{
     AboutActions, SettingsActions, SettingsDialogState, SettingsView, render_about_modal,
-    render_settings_modal,
+    render_settings_page,
 };
 use crate::theme::{
-    AppPalette, ThemePreference, ToolbarIcon, apply_theme, paint_status_dot, pill_toggle,
-    tiny_icon_button,
+    AppPalette, ThemePreference, ToolbarIcon, apply_theme, paint_status_dot, tiny_icon_button,
 };
 use crate::tray::{AppTray, TrayAction};
 use crate::updater::{
@@ -92,6 +94,14 @@ const ANIMATION_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 fn load_app_window_icon() -> Option<WinitIcon> {
     let (w, h, rgba) = decode_rgba_png(APP_ICON_PNG).ok()?;
     WinitIcon::from_rgba(rgba, w, h).ok()
+}
+
+fn viewer_window_attributes() -> WindowAttributes {
+    let attrs = Window::default_attributes();
+    let icon = load_app_window_icon();
+    #[cfg(windows)]
+    let attrs = attrs.with_taskbar_icon(icon.clone());
+    attrs.with_window_icon(icon)
 }
 
 /// Selectable RFB encoding preference presets (P1–P3 pure-Rust codecs).
@@ -421,6 +431,7 @@ impl WindowSurface {
         };
         surface.configure(&gpu.device, &surface_config);
         let egui_ctx = egui::Context::default();
+        crate::theme::configure_fonts(&egui_ctx);
         let _ = apply_theme(&egui_ctx, dark_mode);
         #[allow(clippy::cast_possible_truncation)]
         let pixels_per_point = window.scale_factor() as f32;
@@ -538,7 +549,8 @@ impl WindowSurface {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    // egui expects gamma-encoded bytes without sRGB decoding on sampling.
+                    format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                 });
@@ -1976,13 +1988,10 @@ impl ViewerApp {
             else {
                 continue;
             };
-            let mut attrs = Window::default_attributes()
+            let attrs = viewer_window_attributes()
                 .with_title(title)
                 .with_inner_size(LogicalSize::new(1120.0, 720.0))
                 .with_theme(self.theme_pref.winit_theme());
-            if let Some(icon) = load_app_window_icon() {
-                attrs = attrs.with_window_icon(Some(icon));
-            }
             if let Ok(win) = event_loop.create_window(attrs) {
                 let win = Arc::new(win);
                 let wid = win.id();
@@ -2034,7 +2043,7 @@ impl ViewerApp {
                 _ => continue,
             };
             for mon_idx in 0..count {
-                let mut attrs = Window::default_attributes()
+                let attrs = viewer_window_attributes()
                     .with_title(format!(
                         "{title} — {} {} — {}",
                         t(self.locale, "Monitör", "Monitor"),
@@ -2043,9 +2052,6 @@ impl ViewerApp {
                     ))
                     .with_inner_size(LogicalSize::new(960.0, 600.0))
                     .with_theme(self.theme_pref.winit_theme());
-                if let Some(icon) = load_app_window_icon() {
-                    attrs = attrs.with_window_icon(Some(icon));
-                }
                 if let Ok(win) = event_loop.create_window(attrs) {
                     let win = Arc::new(win);
                     let wid = win.id();
@@ -2497,137 +2503,39 @@ impl ViewerApp {
         let mut auth_action = AuthDialogAction::None;
         let mut update_action = UpdateDialogAction::None;
         let mut close_tab_id = None;
-        let mut detach_tab_id = None;
 
         let ctx = &egui_ctx;
         let mut full_output = egui_ctx.run_ui(raw_input, |root_ui| match role {
             WindowRole::Main => {
-                // Top Hybrid Tab Bar — only shown when at least 1 docked session tab exists
-                // so the Address Book home screen has a clean single-row architectural header.
-                let has_docked_sessions = self.sessions.iter().any(|s| s.detached_window.is_none());
-                if has_docked_sessions {
-                    egui::Panel::top("main_tab_strip")
-                        .frame(
-                            egui::Frame::NONE
-                                .fill(palette.topbar_bg)
-                                .stroke(egui::Stroke::new(1.0_f32, palette.border_subtle))
-                                .inner_margin(egui::Margin::symmetric(12, 5)),
-                        )
-                        .show(root_ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                let home_selected = self.active_tab == MainTab::AddressBook;
-                                if ui
-                                    .add(
-                                        pill_toggle(
-                                            &palette,
-                                            home_selected,
-                                            t(locale, "Adres Defteri", "Address Book"),
-                                        )
-                                        .min_size(egui::vec2(0.0, 28.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    self.active_tab = MainTab::AddressBook;
-                                }
-                                for s in &self.sessions {
-                                    if s.detached_window.is_some() {
-                                        continue;
-                                    }
-                                    let is_active = self.active_tab == MainTab::Session(s.id);
-                                    let dot_col = if s.closed_reason.is_some() {
-                                        palette.danger
-                                    } else if s.info.encrypted {
-                                        palette.success
-                                    } else {
-                                        palette.warning
-                                    };
-                                    let (tab_bg, tab_stroke, title_col) = if is_active {
-                                        (
-                                            palette.control_hover_bg,
-                                            egui::Stroke::new(1.0_f32, palette.card_stroke),
-                                            palette.text_primary,
-                                        )
-                                    } else {
-                                        (
-                                            egui::Color32::TRANSPARENT,
-                                            egui::Stroke::new(1.0_f32, palette.border_subtle),
-                                            palette.text_secondary,
-                                        )
-                                    };
-                                    egui::Frame::NONE
-                                        .fill(tab_bg)
-                                        .stroke(tab_stroke)
-                                        .corner_radius(egui::CornerRadius::same(4))
-                                        .inner_margin(egui::Margin::symmetric(8, 2))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 5.0;
-                                                paint_status_dot(
-                                                    ui,
-                                                    dot_col,
-                                                    &s.info.security_detail,
-                                                );
-                                                let lbl = if s.chat_unread > 0 {
-                                                    format!(
-                                                        "{} ({})",
-                                                        s.display_title(),
-                                                        s.chat_unread
-                                                    )
-                                                } else {
-                                                    s.display_title().to_owned()
-                                                };
-                                                let mut rt = egui::RichText::new(lbl)
-                                                    .size(13.0)
-                                                    .color(title_col);
-                                                if is_active {
-                                                    rt = rt.strong();
-                                                }
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(rt)
-                                                            .fill(egui::Color32::TRANSPARENT)
-                                                            .stroke(egui::Stroke::NONE)
-                                                            .min_size(egui::vec2(0.0, 22.0)),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.active_tab = MainTab::Session(s.id);
-                                                }
-                                                if tiny_icon_button(
-                                                    ui,
-                                                    &palette,
-                                                    ToolbarIcon::Detach,
-                                                    false,
-                                                    t(
-                                                        locale,
-                                                        "Bağımsız pencereye ayır",
-                                                        "Detach tab into window",
-                                                    ),
-                                                )
-                                                .clicked()
-                                                {
-                                                    detach_tab_id = Some(s.id);
-                                                }
-                                                if tiny_icon_button(
-                                                    ui,
-                                                    &palette,
-                                                    ToolbarIcon::Disconnect,
-                                                    true,
-                                                    t(locale, "Oturumu kapat", "Close session"),
-                                                )
-                                                .clicked()
-                                                {
-                                                    close_tab_id = Some(s.id);
-                                                }
-                                            });
-                                        });
-                                }
-                            });
-                        });
-                }
+                close_tab_id = render_session_tabs(
+                    root_ui,
+                    &self.sessions,
+                    &mut self.active_tab,
+                    &mut self.settings_dialog.open,
+                    locale,
+                    &palette,
+                );
 
                 match self.active_tab {
+                    MainTab::AddressBook if self.settings_dialog.open => {
+                        let view = SettingsView {
+                            locale,
+                            theme_pref: self.theme_pref,
+                            palette: &palette,
+                            startup_update_check: self.startup_update_check,
+                            update_checking: self.update_checking,
+                            update_available_version: self
+                                .available_update
+                                .as_ref()
+                                .map(|u| u.latest_version.as_str()),
+                        };
+                        settings_actions = render_settings_page(
+                            root_ui,
+                            &mut self.settings_dialog,
+                            &mut self.quick_form,
+                            &view,
+                        );
+                    }
                     MainTab::AddressBook => {
                         let view = AddressBookView {
                             bookmarks: &self.bookmarks,
@@ -2691,25 +2599,6 @@ impl ViewerApp {
                 }
                 if let Some(ref upd_state) = self.update_dialog {
                     update_action = render_update_dialog(ctx, upd_state, locale, &palette);
-                }
-                if self.settings_dialog.open {
-                    let sview = SettingsView {
-                        locale,
-                        theme_pref: self.theme_pref,
-                        palette: &palette,
-                        startup_update_check: self.startup_update_check,
-                        update_checking: self.update_checking,
-                        update_available_version: self
-                            .available_update
-                            .as_ref()
-                            .map(|u| u.latest_version.as_str()),
-                    };
-                    settings_actions = render_settings_modal(
-                        ctx,
-                        &mut self.settings_dialog,
-                        &mut self.quick_form,
-                        &sview,
-                    );
                 }
                 if self.about_open {
                     about_actions = render_about_modal(
@@ -2867,9 +2756,6 @@ impl ViewerApp {
             AuthDialogAction::None => {}
         }
         self.handle_update_dialog_action(update_action);
-        if let Some(sid) = detach_tab_id {
-            self.pending_detach_requests.push(sid);
-        }
         if let Some(sid) = close_tab_id {
             self.close_session(sid);
         }
@@ -3091,6 +2977,7 @@ impl ViewerApp {
                 && matches!(&key_event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("k"))
             {
                 self.active_tab = MainTab::AddressBook;
+                self.settings_dialog.open = false;
                 self.address_book.focus_direct_bar = true;
                 self.request_redraw_all();
                 return;
@@ -3190,17 +3077,13 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
             return;
         }
 
-        let mut attrs = Window::default_attributes()
+        let mut attrs = viewer_window_attributes()
             .with_title(format!(
                 "{} v{}",
                 branding::APP_DISPLAY_NAME,
                 branding::APP_VERSION
             ))
             .with_inner_size(LogicalSize::new(1180.0, 740.0));
-        if let Some(icon) = load_app_window_icon() {
-            attrs = attrs.with_window_icon(Some(icon));
-        }
-
         // Restore saved window placement from SQLite (`P4.2.2`)
         if let Ok(Some(pl)) = self.store.load_window_placement("main") {
             attrs = attrs
@@ -3873,6 +3756,129 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
     }
 }
 
+fn render_session_tabs(
+    root_ui: &mut egui::Ui,
+    sessions: &[SessionTab],
+    active_tab: &mut MainTab,
+    settings_open: &mut bool,
+    locale: Locale,
+    palette: &AppPalette,
+) -> Option<u64> {
+    if sessions
+        .iter()
+        .all(|session| session.detached_window.is_some())
+        || sessions
+            .iter()
+            .any(|session| *active_tab == MainTab::Session(session.id) && session.fullscreen)
+    {
+        return None;
+    }
+
+    let mut close_tab = None;
+    egui::Panel::top("main_tab_strip")
+        .frame(
+            egui::Frame::NONE
+                .fill(palette.topbar_bg)
+                .inner_margin(egui::Margin::symmetric(6, 2)),
+        )
+        .show(root_ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().button_padding = egui::vec2(7.0, 2.0);
+                if tab_label(
+                    ui,
+                    palette,
+                    *active_tab == MainTab::AddressBook && !*settings_open,
+                    t(locale, "Adres Defteri", "Address Book"),
+                )
+                .clicked()
+                {
+                    *active_tab = MainTab::AddressBook;
+                    *settings_open = false;
+                }
+                ui.separator();
+                let selection_key = ui.make_persistent_id("visible_session_tab");
+                let previous_tab = ui.ctx().data_mut(|data| {
+                    let previous = data.get_temp::<MainTab>(selection_key);
+                    data.insert_temp(selection_key, *active_tab);
+                    previous
+                });
+                egui::ScrollArea::horizontal().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for session in sessions.iter().filter(|s| s.detached_window.is_none()) {
+                            let tab = MainTab::Session(session.id);
+                            let selected = *active_tab == tab;
+                            ui.push_id(session.id, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 1.0;
+                                    if session.closed_reason.is_some() {
+                                        paint_status_dot(
+                                            ui,
+                                            palette.danger,
+                                            t(locale, "Bağlantı kesildi", "Disconnected"),
+                                        );
+                                    }
+                                    let title = if session.chat_unread > 0 {
+                                        format!(
+                                            "{} ({})",
+                                            session.display_title(),
+                                            session.chat_unread
+                                        )
+                                    } else {
+                                        session.display_title().to_owned()
+                                    };
+                                    let response = ui
+                                        .scope(|ui| {
+                                            ui.set_max_width(148.0);
+                                            tab_label(ui, palette, selected, &title)
+                                        })
+                                        .inner
+                                        .on_hover_text(&title);
+                                    if response.clicked() {
+                                        *active_tab = tab;
+                                    }
+                                    let close = tiny_icon_button(
+                                        ui,
+                                        palette,
+                                        ToolbarIcon::Disconnect,
+                                        true,
+                                        t(locale, "Oturumu kapat", "Close session"),
+                                    );
+                                    if selected && previous_tab != Some(tab) {
+                                        close.scroll_to_me(None);
+                                    }
+                                    if close.clicked() {
+                                        close_tab = Some(session.id);
+                                    }
+                                });
+                            });
+                        }
+                    });
+                });
+            });
+        });
+    close_tab
+}
+
+fn tab_label(
+    ui: &mut egui::Ui,
+    palette: &AppPalette,
+    selected: bool,
+    label: &str,
+) -> egui::Response {
+    let color = if selected {
+        palette.text_primary
+    } else {
+        palette.text_secondary
+    };
+    ui.add(
+        egui::Button::selectable(selected, egui::RichText::new(label).size(12.0).color(color))
+            .frame_when_inactive(false)
+            .min_size(egui::vec2(0.0, 24.0))
+            .truncate(),
+    )
+}
+
 fn apply_session_cursor(ctx: &egui::Context, window: &Window, tab: &mut SessionTab) {
     let local_pos = ctx.pointer_hover_pos().filter(|&pos| {
         window.has_focus()
@@ -3906,6 +3912,282 @@ fn is_pointer_on_remote_viewport(
 #[cfg(test)]
 mod icon_tests {
     use super::*;
+    use std::sync::Arc;
+
+    fn headless_session(id: u64) -> SessionTab {
+        let (input_tx, _) = tokio::sync::mpsc::channel(1);
+        SessionTab {
+            id,
+            target: "127.0.0.1:5900".into(),
+            username: String::new(),
+            encryption: LaunchOptions::default().encryption,
+            proxy_setting: String::new(),
+            shared: true,
+            encoding: EncodingPreset::Auto,
+            info: rfb_client::SessionInfo {
+                desktop_name: format!("Raspberry Pi — long local workstation {id}"),
+                width: 1280,
+                height: 720,
+                version: rfb_core::RfbVersion::V3_8,
+                security_type: rfb_core::SecurityTypeId::None,
+                security_detail: "TLS".into(),
+                encrypted: true,
+                host_fingerprint: None,
+                pixel_format: rfb_core::PixelFormat::rgba8888(),
+            },
+            framebuffer: Arc::new(SharedFramebuffer::new(1280, 720, OutputPixelOrder::Rgba8)),
+            input_tx,
+            cancel: CancellationToken::new(),
+            task: None,
+            screens: Vec::new(),
+            monitor_selection: MonitorSelection::All,
+            scaling: ScalingMode::Fit,
+            pan: egui::Vec2::ZERO,
+            bump_scroll_speed: 14.0,
+            last_layout: None,
+            viewport_layer_id: None,
+            toolbar_pinned: true,
+            toolbar_revealed_until: None,
+            f8_menu_open: false,
+            keyboard_grab: false,
+            fullscreen: false,
+            info_panel_open: false,
+            view_only: false,
+            button_mask: 0,
+            extended_button_mask: 0,
+            last_cursor_logical: None,
+            cursor_mode: CursorMode::Remote,
+            remote_cursor_pos: None,
+            server_cursor_pos: None,
+            remote_cursor_shape: None,
+            cursor_texture: None,
+            quality_mode: QualityMode::Auto,
+            clipboard_config: ClipboardConfig::default(),
+            session_password: None,
+            extended_desktop_supported: false,
+            auto_resize: false,
+            pending_resize: None,
+            led_state: 0,
+            stats: None,
+            bell_until: None,
+            keyboard: KeyboardState::new(),
+            status_note: None,
+            closed_reason: None,
+            reconnect: None,
+            chat_open: false,
+            auto_launch_chat: true,
+            chat_messages: Vec::new(),
+            chat_draft: String::new(),
+            chat_unread: 0,
+            audio: AudioEngine::default(),
+            file_manager: FileManagerState::default(),
+            annotation: AnnotationState::default(),
+            recorder: None,
+            recorder_config: RecorderConfig::default(),
+            pending_xvp_confirm: None,
+            printing: RemotePrintManager::default(),
+            print_panel_open: false,
+            pending_redirect: None,
+            thumbnail_saved: false,
+            connected_at: Instant::now(),
+            detached_window: None,
+        }
+    }
+
+    fn text_rect(output: &egui::FullOutput, label: &str) -> egui::Rect {
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, label)),
+                _ => None,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| find(&shape.shape, label))
+            .unwrap_or_else(|| panic!("missing on screen: {label}"))
+    }
+
+    #[test]
+    fn local_headless_chrome_check() {
+        for (width, locale, dark) in [(1064.0, Locale::Tr, true), (440.0, Locale::En, false)] {
+            let ctx = egui::Context::default();
+            crate::theme::configure_fonts(&ctx);
+            let palette = apply_theme(&ctx, dark);
+            let mut tabs: Vec<_> = (0..if width > 600.0 { 2 } else { 8 })
+                .map(headless_session)
+                .collect();
+            let mut active_tab = MainTab::Session(0);
+            let mut settings_open = false;
+            let texture = ctx.load_texture(
+                "headless-desktop",
+                egui::ColorImage::filled([1, 1], egui::Color32::DARK_GRAY),
+                egui::TextureOptions::NEAREST,
+            );
+            let mut frame = |events| {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 640.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        render_session_tabs(
+                            ui,
+                            &tabs,
+                            &mut active_tab,
+                            &mut settings_open,
+                            locale,
+                            &palette,
+                        );
+                        render_session_view(
+                            ui,
+                            &mut tabs[0],
+                            Some((texture.id(), 1280, 720)),
+                            false,
+                            locale,
+                            &palette,
+                        );
+                        assert!(
+                            tabs[0]
+                                .last_layout
+                                .is_some_and(|layout| layout.image_rect.width() > 0.0)
+                        );
+                    },
+                );
+                output.textures_delta.clear();
+                output
+            };
+            let _ = frame(Vec::new());
+            let output = frame(Vec::new());
+            let tools = text_rect(&output, t(locale, "Araçlar", "Tools"));
+            assert!(
+                tools.center().x < width && tools.bottom() < 60.0,
+                "toolbar geometry: {tools:?}"
+            );
+            let tab = text_rect(&output, t(locale, "Adres Defteri", "Address Book"));
+            assert!(tab.bottom() < 27.0);
+            let pos = tools.center();
+            let _ = frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = frame(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            let output = frame(Vec::new());
+            let files = text_rect(&output, t(locale, "Dosya Yöneticisi", "File Manager"));
+            assert!(files.left() >= 0.0 && files.right() <= width);
+            let clipboard = text_rect(&output, t(locale, "Pano Senkronizasyonu", "Clipboard Sync"));
+            let pos = clipboard.center();
+            let _ = frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = frame(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            let output = frame(Vec::new());
+            let _ = text_rect(&output, t(locale, "Pano Gönder", "Send Clipboard"));
+            println!(
+                "{locale:?} dark={dark} width={width}: tab bottom {}, toolbar label bottom {}, tools and clipboard submenu reachable",
+                tab.bottom(),
+                tools.bottom()
+            );
+        }
+    }
+
+    #[test]
+    fn local_headless_address_book_and_settings_check() {
+        let ctx = egui::Context::default();
+        crate::theme::configure_fonts(&ctx);
+        let palette = apply_theme(&ctx, true);
+        let mut address_book = AddressBookState::default();
+        let mut inbound = InboundServerState::default();
+        let mut defaults = LaunchOptions::default();
+        let mut show_password = false;
+        let mut render = |width, locale, show_settings| {
+            let mut settings = SettingsDialogState {
+                open: show_settings,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 520.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let flags = AddressBookView {
+                        bookmarks: &[],
+                        recents: &[],
+                        discovered: &[],
+                        thumbnails: &HashMap::new(),
+                        mdns_scanning: false,
+                        update_available_version: None,
+                        settings_open: show_settings,
+                        about_open: false,
+                        listening_addr: None,
+                        last_error: None,
+                        info_note: None,
+                        locale,
+                        theme_pref: ThemePreference::Dark,
+                        palette: &palette,
+                    };
+                    if show_settings {
+                        render_settings_page(
+                            ui,
+                            &mut settings,
+                            &mut defaults,
+                            &SettingsView {
+                                locale,
+                                theme_pref: ThemePreference::Dark,
+                                palette: &palette,
+                                startup_update_check: true,
+                                update_checking: false,
+                                update_available_version: None,
+                            },
+                        );
+                    } else {
+                        render_address_book(
+                            ui,
+                            &mut address_book,
+                            &mut inbound,
+                            &mut defaults,
+                            &mut show_password,
+                            &flags,
+                        );
+                    }
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+        for (width, locale) in [(440.0, Locale::Tr), (1064.0, Locale::En)] {
+            let first = render(width, locale, false);
+            let connect = text_rect(&first, tr(locale, TextKey::Connect));
+            assert!(connect.right() <= width && connect.center().x > width * 0.5);
+            assert!(text_rect(&first, t(locale, "+ Yeni cihaz", "+ New device")).right() <= width);
+            for _ in 0..4 {
+                let _ = render(width, locale, true);
+            }
+            let page = render(width, locale, true);
+            let close = text_rect(&page, tr(locale, TextKey::Close));
+            assert!(close.left() > width * 0.75 && close.right() <= width && close.bottom() < 40.0);
+        }
+    }
 
     #[test]
     fn embedded_app_window_icon_decodes_cleanly() {

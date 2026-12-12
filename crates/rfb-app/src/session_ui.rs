@@ -80,6 +80,8 @@ pub fn render_session_view(
     let mut actions = SessionUiActions::default();
     let ctx = root_ui.ctx().clone();
     let ctx = &ctx;
+    let floating_toolbar_visible =
+        session.fullscreen && (session.is_toolbar_visible() || egui::Popup::is_any_open(ctx));
     session.annotation.prune_expired();
     session.audio.decay_meter();
 
@@ -89,34 +91,21 @@ pub fn render_session_view(
             .frame(
                 egui::Frame::NONE
                     .fill(palette.warning_soft)
-                    .stroke(egui::Stroke::new(1.0_f32, palette.warning))
-                    .inner_margin(egui::Margin::symmetric(14, 8)),
+                    .inner_margin(egui::Margin::symmetric(8, 3)),
             )
             .show(root_ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let rem = recon.remaining_secs();
                     let msg = if locale == Locale::Tr {
-                        format!(
-                            "Bağlantı koptu. {}. yeniden bağlanma denemesi {rem} sn içinde...",
-                            recon.attempt
-                        )
+                        format!("Bağlantı koptu · {rem} sn sonra yeniden deneniyor")
                     } else {
-                        format!(
-                            "Connection lost. Reconnect attempt #{} in {rem}s...",
-                            recon.attempt
-                        )
+                        format!("Connection lost · Retrying in {rem}s")
                     };
-                    ui.label(
-                        egui::RichText::new(msg)
-                            .size(13.5)
-                            .strong()
-                            .color(palette.warning),
-                    );
-                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(msg).size(12.0).color(palette.warning));
                     if ui
                         .add(
                             primary_button(palette, t(locale, "Şimdi Bağlan", "Reconnect Now"))
-                                .min_size(egui::vec2(110.0, 30.0)),
+                                .min_size(egui::vec2(0.0, 24.0)),
                         )
                         .clicked()
                     {
@@ -125,7 +114,7 @@ pub fn render_session_view(
                     if ui
                         .add(
                             secondary_button(palette, t(locale, "İptal", "Cancel"))
-                                .min_size(egui::vec2(72.0, 30.0)),
+                                .min_size(egui::vec2(0.0, 24.0)),
                         )
                         .clicked()
                     {
@@ -250,22 +239,18 @@ pub fn render_session_view(
             }
 
             // Thin hover handle pill in fullscreen when floating toolbar is auto-hidden
-            if session.fullscreen && !session.is_toolbar_visible() {
-                let pill_w = 112.0;
+            if session.fullscreen && !floating_toolbar_visible {
                 let pill_rect = egui::Rect::from_center_size(
-                    egui::pos2(full_avail.center().x, full_avail.top() + 4.0),
-                    egui::vec2(pill_w, 4.0),
+                    egui::pos2(full_avail.center().x, full_avail.top() + 3.0),
+                    egui::vec2(52.0, 2.0),
                 );
-                ui.painter().rect_filled(
-                    pill_rect,
-                    2.0,
-                    egui::Color32::from_rgba_unmultiplied(150, 175, 210, 130),
-                );
+                ui.painter()
+                    .rect_filled(pill_rect, 1.0, palette.text_secondary);
             }
         });
 
     // 4. Auto-Hide / Pinnable Floating Session Toolbar (Fullscreen mode only)
-    if session.fullscreen && session.is_toolbar_visible() {
+    if session.fullscreen && (floating_toolbar_visible || session.is_toolbar_visible()) {
         render_floating_toolbar(ctx, session, is_detached, locale, palette, &mut actions);
     }
 
@@ -320,52 +305,31 @@ fn render_docked_toolbar(
     palette: &AppPalette,
     actions: &mut SessionUiActions,
 ) {
-    let margin = if session.toolbar_pinned {
-        egui::Margin::symmetric(12, 4)
-    } else {
-        egui::Margin::symmetric(12, 2)
-    };
     egui::Panel::top(format!("docked_tb_{}", session.id))
         .frame(
             egui::Frame::NONE
                 .fill(palette.sidebar_bg)
-                .stroke(egui::Stroke::new(1.0_f32, palette.border_subtle))
-                .inner_margin(margin),
+                .inner_margin(egui::Margin::symmetric(6, 2)),
         )
         .show(root_ui, |ui| {
             if session.toolbar_pinned {
                 render_toolbar_row(ui, session, is_detached, false, locale, palette, actions);
             } else {
-                // Collapsed slim bar: never covers a single pixel of the remote desktop
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let status_col = if session.info.encrypted {
-                        palette.success
-                    } else {
-                        palette.warning
-                    };
-                    paint_status_dot(ui, status_col, &session.info.security_detail);
-                    ui.label(
-                        egui::RichText::new(session.display_title())
-                            .size(12.0)
-                            .color(palette.text_secondary),
-                    );
-                    render_live_fps_chip(ui, session, palette);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icon_toolbar_button(
-                            ui,
-                            palette,
-                            ToolbarIcon::ChevronDown,
-                            false,
-                            false,
-                            None,
-                            t(locale, "Araç çubuğunu göster", "Show session toolbar"),
-                        )
-                        .clicked()
-                        {
-                            session.toolbar_pinned = true;
-                        }
-                    });
+                    if icon_toolbar_button(
+                        ui,
+                        palette,
+                        ToolbarIcon::ChevronDown,
+                        false,
+                        false,
+                        None,
+                        t(locale, "Araç çubuğunu göster", "Show session toolbar"),
+                    )
+                    .clicked()
+                    {
+                        session.toolbar_pinned = true;
+                    }
+                    render_connection_indicator(ui, session, is_detached, locale, palette);
                 });
             }
         });
@@ -388,7 +352,7 @@ fn render_floating_toolbar(
                 .stroke(egui::Stroke::new(1.0_f32, palette.card_stroke))
                 .corner_radius(egui::CornerRadius::same(5))
                 .shadow(ctx.global_style().visuals.popup_shadow)
-                .inner_margin(egui::Margin::symmetric(10, 5))
+                .inner_margin(egui::Margin::symmetric(6, 2))
                 .show(ui, |ui| {
                     render_toolbar_row(ui, session, is_detached, true, locale, palette, actions);
                 });
@@ -399,46 +363,38 @@ fn render_floating_toolbar(
     }
 }
 
-fn render_live_fps_chip(ui: &mut egui::Ui, session: &SessionTab, palette: &AppPalette) {
-    let font = egui::FontId::monospace(11.5);
-    let (fps_text, rtt_ms) = match session.stats {
-        Some(ref st) => {
-            let fps = f32::from(st.fps_tenths) / 10.0;
-            (format!("{fps:.0} fps"), st.rtt_ms)
-        }
-        None => ("— fps".to_owned(), None),
+fn render_connection_indicator(
+    ui: &mut egui::Ui,
+    session: &SessionTab,
+    show_title: bool,
+    locale: Locale,
+    palette: &AppPalette,
+) {
+    let (color, tooltip) = if session.closed_reason.is_some() {
+        (
+            palette.danger,
+            t(locale, "Bağlantı kesildi", "Disconnected"),
+        )
+    } else if session.info.encrypted {
+        (palette.success, session.info.security_detail.as_str())
+    } else {
+        (palette.warning, session.info.security_detail.as_str())
     };
-
-    // Fixed-width slot so changing digit counts (0..999 fps) never shifts the toolbar.
-    let (fps_rect, _) = ui.allocate_exact_size(egui::vec2(54.0, 18.0), egui::Sense::hover());
-    if ui.is_rect_visible(fps_rect) {
-        ui.painter().text(
-            egui::pos2(fps_rect.right(), fps_rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            fps_text,
-            font.clone(),
-            palette.text_muted,
-        );
-    }
-
-    if let Some(ms) = rtt_ms {
-        let (rtt_rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 18.0), egui::Sense::hover());
-        if ui.is_rect_visible(rtt_rect) {
-            ui.painter().text(
-                egui::pos2(rtt_rect.left() + 2.0, rtt_rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                "·",
-                font.clone(),
-                palette.text_muted,
-            );
-            ui.painter().text(
-                egui::pos2(rtt_rect.right(), rtt_rect.center().y),
-                egui::Align2::RIGHT_CENTER,
-                format!("{ms} ms"),
-                font,
-                palette.text_muted,
-            );
-        }
+    paint_status_dot(ui, color, tooltip);
+    if show_title {
+        let title = session.display_title();
+        ui.scope(|ui| {
+            ui.set_max_width(130.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(title)
+                        .size(12.0)
+                        .color(palette.text_secondary),
+                )
+                .truncate(),
+            )
+            .on_hover_text(title);
+        });
     }
 }
 
@@ -452,8 +408,9 @@ fn render_toolbar_row(
     palette: &AppPalette,
     actions: &mut SessionUiActions,
 ) {
+    let align_actions_right = !is_floating && ui.available_width() >= 560.0;
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
 
         // Pin (fullscreen floating) or Collapse (windowed docked)
         let (pin_icon, pin_tip) = if is_floating {
@@ -485,24 +442,10 @@ fn render_toolbar_row(
             session.toolbar_pinned = !session.toolbar_pinned;
         }
 
-        // Security status dot + Desktop title + live FPS/RTT
-        let status_col = if session.info.encrypted {
-            palette.success
-        } else {
-            palette.warning
-        };
-        paint_status_dot(ui, status_col, &session.info.security_detail);
-        ui.label(
-            egui::RichText::new(session.display_title())
-                .size(13.0)
-                .strong()
-                .color(palette.text_primary),
-        );
-        render_live_fps_chip(ui, session, palette);
-
+        render_connection_indicator(ui, session, is_detached || is_floating, locale, palette);
         ui.separator();
 
-        // Fullscreen & Keyboard Grab
+        // Controls used while viewing the remote desktop.
         if icon_toolbar_button(
             ui,
             palette,
@@ -515,23 +458,6 @@ fn render_toolbar_row(
         .clicked()
         {
             actions.toggle_fullscreen = true;
-        }
-        if icon_toolbar_button(
-            ui,
-            palette,
-            ToolbarIcon::KeyboardGrab,
-            session.keyboard_grab,
-            false,
-            None,
-            t(
-                locale,
-                "Klavye kısayollarını yakala (Alt+Tab / Win) — Ctrl+Shift+G",
-                "Grab system keyboard shortcuts (Alt+Tab / Win) — Ctrl+Shift+G",
-            ),
-        )
-        .clicked()
-        {
-            actions.toggle_keyboard_grab = true;
         }
 
         // Scaling & Zoom icon menu
@@ -773,72 +699,12 @@ fn render_toolbar_row(
             );
         }
 
-        // Clipboard icon menu
-        icon_menu_button(
-            ui,
-            format!("tb_clip_{}", session.id),
-            palette,
-            ToolbarIcon::Clipboard,
-            false,
-            false,
-            t(locale, "Pano Senkronizasyonu", "Clipboard Sync"),
-            |ui| {
-                let mut cfg = session.clipboard_config.clone();
-                let mut changed = false;
-                changed |= ui
-                    .checkbox(
-                        &mut cfg.send_clipboard,
-                        t(locale, "Pano Gönder", "Send Clipboard"),
-                    )
-                    .changed();
-                changed |= ui
-                    .checkbox(
-                        &mut cfg.accept_clipboard,
-                        t(locale, "Pano Al", "Accept Clipboard"),
-                    )
-                    .changed();
-                changed |= ui
-                    .checkbox(
-                        &mut cfg.force_utf8_legacy,
-                        t(locale, "Legacy UTF-8 Zorla", "Force Legacy UTF-8"),
-                    )
-                    .changed();
-                if changed {
-                    session.clipboard_config = cfg.clone();
-                    actions.clipboard_config_changed = Some(cfg);
-                }
-                ui.separator();
-                if ui
-                    .button(t(locale, "Panoyu Tuşla Yaz", "Type Clipboard Keystrokes"))
-                    .clicked()
-                {
-                    actions.type_clipboard = true;
-                    egui::Popup::close_all(ui.ctx());
-                }
-                if ui
-                    .add_enabled(
-                        session.session_password.is_some(),
-                        egui::Button::new(t(
-                            locale,
-                            "Parolayı Tuşla Yaz",
-                            "Type Password Keystrokes",
-                        )),
-                    )
-                    .clicked()
-                {
-                    actions.type_password = true;
-                    egui::Popup::close_all(ui.ctx());
-                }
-            },
-        );
-
-        // Cursor mode icon menu
         icon_menu_button(
             ui,
             format!("tb_cursor_{}", session.id),
             palette,
             ToolbarIcon::Cursor,
-            false,
+            session.cursor_mode != CursorMode::Remote,
             false,
             t(locale, "İmleç Modu", "Cursor Mode"),
             |ui| {
@@ -855,189 +721,271 @@ fn render_toolbar_row(
         );
 
         ui.separator();
+        let tools_id = ui.make_persistent_id("session_tools");
+        let tools_active = egui::Popup::is_id_open(ui.ctx(), tools_id)
+            || session.annotation.is_active()
+            || session.file_manager.open
+            || session.chat_open
+            || session.chat_unread > 0
+            || session.keyboard_grab
+            || session.audio.enabled;
+        let tools_label = t(locale, "Araçlar", "Tools");
+        let tools = ui.add(toolbar_toggle(palette, tools_active, tools_label));
+        tools.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tools_label)
+        });
+        egui::Popup::menu(&tools)
+            .id(tools_id)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_min_width(180.0);
+                render_session_tools(ui, session, is_detached, locale, palette, actions);
+            });
+        let mut trailing = |ui: &mut egui::Ui| {
+            if align_actions_right {
+                render_disconnect_button(ui, locale, palette, actions);
+            }
+            if icon_toolbar_button(
+                ui,
+                palette,
+                ToolbarIcon::Info,
+                session.info_panel_open,
+                false,
+                None,
+                t(
+                    locale,
+                    "Oturum Bilgisi ve İstatistikler",
+                    "Session Info & Stats",
+                ),
+            )
+            .clicked()
+            {
+                session.info_panel_open = !session.info_panel_open;
+            }
+            if session.bell_flash_active() {
+                paint_status_dot(
+                    ui,
+                    palette.warning,
+                    t(locale, "Uzak oturum zili", "Remote session bell"),
+                );
+            }
+            if session.recorder.is_some() {
+                render_recorder_button(ui, session, locale, palette);
+            }
+            if !align_actions_right {
+                render_disconnect_button(ui, locale, palette, actions);
+            }
+        };
+        if align_actions_right {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), trailing);
+        } else {
+            trailing(ui);
+        }
+    });
+}
 
-        // Extra Channels: Annotation, Recorder, Files, Chat, Audio, Power
-        if icon_toolbar_button(
-            ui,
-            palette,
-            ToolbarIcon::Annotate,
+fn render_disconnect_button(
+    ui: &mut egui::Ui,
+    locale: Locale,
+    palette: &AppPalette,
+    actions: &mut SessionUiActions,
+) {
+    if icon_toolbar_button(
+        ui,
+        palette,
+        ToolbarIcon::Disconnect,
+        false,
+        true,
+        None,
+        t(locale, "Bağlantıyı Kes", "Disconnect"),
+    )
+    .clicked()
+    {
+        actions.disconnect = true;
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_session_tools(
+    ui: &mut egui::Ui,
+    session: &mut SessionTab,
+    is_detached: bool,
+    locale: Locale,
+    palette: &AppPalette,
+    actions: &mut SessionUiActions,
+) {
+    if ui
+        .selectable_label(
+            session.keyboard_grab,
+            t(
+                locale,
+                "Klavye kısayollarını yakala",
+                "Grab system shortcuts",
+            ),
+        )
+        .on_hover_text("Ctrl+Shift+G")
+        .clicked()
+    {
+        actions.toggle_keyboard_grab = true;
+        ui.close();
+    }
+    icon_menu_button(
+        ui,
+        format!("tb_clip_{}", session.id),
+        palette,
+        ToolbarIcon::Clipboard,
+        false,
+        false,
+        t(locale, "Pano Senkronizasyonu", "Clipboard Sync"),
+        |ui| {
+            let mut cfg = session.clipboard_config.clone();
+            let mut changed = false;
+            changed |= ui
+                .checkbox(
+                    &mut cfg.send_clipboard,
+                    t(locale, "Pano Gönder", "Send Clipboard"),
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut cfg.accept_clipboard,
+                    t(locale, "Pano Al", "Accept Clipboard"),
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut cfg.force_utf8_legacy,
+                    t(locale, "Legacy UTF-8 Zorla", "Force Legacy UTF-8"),
+                )
+                .changed();
+            if changed {
+                session.clipboard_config = cfg.clone();
+                actions.clipboard_config_changed = Some(cfg);
+            }
+            ui.separator();
+            if ui
+                .button(t(locale, "Panoyu Tuşla Yaz", "Type Clipboard Keystrokes"))
+                .clicked()
+            {
+                actions.type_clipboard = true;
+                egui::Popup::close_all(ui.ctx());
+            }
+            if ui
+                .add_enabled(
+                    session.session_password.is_some(),
+                    egui::Button::new(t(locale, "Parolayı Tuşla Yaz", "Type Password Keystrokes")),
+                )
+                .clicked()
+            {
+                actions.type_password = true;
+                egui::Popup::close_all(ui.ctx());
+            }
+        },
+    );
+
+    ui.separator();
+    if ui
+        .selectable_label(
             session.annotation.is_active(),
-            false,
-            None,
             t(locale, "Ekran Üstü Çizim", "On-Screen Annotation"),
         )
         .clicked()
-        {
-            session.annotation.tool = if session.annotation.is_active() {
-                AnnotationTool::Off
-            } else {
-                AnnotationTool::Pen
-            };
-        }
+    {
+        session.annotation.tool = if session.annotation.is_active() {
+            AnnotationTool::Off
+        } else {
+            AnnotationTool::Pen
+        };
+        ui.close();
+    }
 
-        render_recorder_button(ui, session, locale, palette);
-
-        if icon_toolbar_button(
-            ui,
-            palette,
-            ToolbarIcon::Files,
+    if ui
+        .selectable_label(
             session.file_manager.open,
-            false,
-            None,
             t(locale, "Dosya Yöneticisi", "File Manager"),
         )
         .clicked()
-        {
-            session.file_manager.open = !session.file_manager.open;
-            if session.file_manager.open {
-                session.file_manager.refresh_local();
-                actions
-                    .extra_inputs
-                    .push(session.file_manager.build_list_remote());
-            }
+    {
+        session.file_manager.open = !session.file_manager.open;
+        if session.file_manager.open {
+            session.file_manager.refresh_local();
+            actions
+                .extra_inputs
+                .push(session.file_manager.build_list_remote());
         }
+        ui.close();
+    }
 
-        let chat_badge = (session.chat_unread > 0).then_some(palette.danger);
-        let chat_tip = if session.chat_unread > 0 {
-            format!(
-                "{} ({})",
-                t(locale, "Oturum İçi Sohbet", "In-Session Chat"),
-                session.chat_unread
-            )
-        } else {
-            t(locale, "Oturum İçi Sohbet", "In-Session Chat").to_owned()
-        };
-        if icon_toolbar_button(
-            ui,
-            palette,
-            ToolbarIcon::Chat,
-            session.chat_open,
-            false,
-            chat_badge,
-            &chat_tip,
+    let chat_tip = if session.chat_unread > 0 {
+        format!(
+            "{} ({})",
+            t(locale, "Oturum İçi Sohbet", "In-Session Chat"),
+            session.chat_unread
         )
-        .clicked()
-        {
-            session.chat_open = !session.chat_open;
-            if session.chat_open {
-                session.chat_unread = 0;
-            }
+    } else {
+        t(locale, "Oturum İçi Sohbet", "In-Session Chat").to_owned()
+    };
+    if ui.selectable_label(session.chat_open, chat_tip).clicked() {
+        session.chat_open = !session.chat_open;
+        if session.chat_open {
+            session.chat_unread = 0;
         }
+        ui.close();
+    }
 
-        render_audio_menu(ui, session, locale, palette, actions);
+    render_recorder_button(ui, session, locale, palette);
+    render_audio_menu(ui, session, locale, palette, actions);
 
-        // XVP Power Menu
-        icon_menu_button(
-            ui,
-            format!("tb_power_{}", session.id),
-            palette,
-            ToolbarIcon::Power,
-            false,
-            false,
-            t(locale, "Uzaktan Güç (XVP)", "Remote Power (XVP)"),
-            |ui| {
-                ui.label(
-                    egui::RichText::new(t(
-                        locale,
-                        "Uzaktan Güç (xvp 250)",
-                        "Remote Power (xvp 250)",
-                    ))
+    // XVP Power Menu
+    icon_menu_button(
+        ui,
+        format!("tb_power_{}", session.id),
+        palette,
+        ToolbarIcon::Power,
+        false,
+        false,
+        t(locale, "Uzaktan Güç (XVP)", "Remote Power (XVP)"),
+        |ui| {
+            ui.label(
+                egui::RichText::new(t(locale, "Uzaktan Güç (xvp 250)", "Remote Power (xvp 250)"))
                     .size(12.0)
                     .color(palette.text_muted),
-                );
-                if ui
-                    .button(t(locale, "Yeniden Başlat (Reboot)", "Reboot"))
-                    .clicked()
-                {
-                    session.pending_xvp_confirm = Some(XvpCode::Reboot);
-                    egui::Popup::close_all(ui.ctx());
-                }
-                if ui
-                    .button(t(locale, "Kapat (Shutdown)", "Shutdown"))
-                    .clicked()
-                {
-                    session.pending_xvp_confirm = Some(XvpCode::Shutdown);
-                    egui::Popup::close_all(ui.ctx());
-                }
-                if ui
-                    .button(t(locale, "Sert Sıfırla (Reset)", "Hard Reset"))
-                    .clicked()
-                {
-                    session.pending_xvp_confirm = Some(XvpCode::Reset);
-                    egui::Popup::close_all(ui.ctx());
-                }
-            },
-        );
-
-        ui.separator();
-
-        // Session Info Panel toggle
-        if icon_toolbar_button(
-            ui,
-            palette,
-            ToolbarIcon::Info,
-            session.info_panel_open,
-            false,
-            None,
-            t(
-                locale,
-                "Oturum Bilgisi ve İstatistikler",
-                "Session Info & Stats",
-            ),
-        )
-        .clicked()
-        {
-            session.info_panel_open = !session.info_panel_open;
-        }
-
-        // Detach / Re-attach OS Window (P4.2.2)
-        let (detach_icon, detach_tip) = if is_detached {
-            (
-                ToolbarIcon::Attach,
-                t(
-                    locale,
-                    "Ana pencereye sekme olarak birleştir",
-                    "Re-attach into main window tab",
-                ),
-            )
-        } else {
-            (
-                ToolbarIcon::Detach,
-                t(
-                    locale,
-                    "Bağımsız pencereye ayır (Detach)",
-                    "Detach into independent window",
-                ),
-            )
-        };
-        if icon_toolbar_button(ui, palette, detach_icon, false, false, None, detach_tip).clicked() {
-            actions.toggle_detach = true;
-        }
-
-        // Bell indicator
-        if session.bell_flash_active() {
-            badge_pill(
-                ui,
-                palette.warning_soft,
-                palette.warning,
-                t(locale, "ZİL", "BELL"),
             );
-        }
+            if ui
+                .button(t(locale, "Yeniden Başlat (Reboot)", "Reboot"))
+                .clicked()
+            {
+                session.pending_xvp_confirm = Some(XvpCode::Reboot);
+                egui::Popup::close_all(ui.ctx());
+            }
+            if ui
+                .button(t(locale, "Kapat (Shutdown)", "Shutdown"))
+                .clicked()
+            {
+                session.pending_xvp_confirm = Some(XvpCode::Shutdown);
+                egui::Popup::close_all(ui.ctx());
+            }
+            if ui
+                .button(t(locale, "Sert Sıfırla (Reset)", "Hard Reset"))
+                .clicked()
+            {
+                session.pending_xvp_confirm = Some(XvpCode::Reset);
+                egui::Popup::close_all(ui.ctx());
+            }
+        },
+    );
 
-        if icon_toolbar_button(
-            ui,
-            palette,
-            ToolbarIcon::Disconnect,
-            false,
-            true,
-            None,
-            t(locale, "Bağlantıyı Kes", "Disconnect"),
-        )
-        .clicked()
-        {
-            actions.disconnect = true;
-        }
-    });
+    ui.separator();
+
+    let detach_label = if is_detached {
+        t(locale, "Sekme olarak geri taşı", "Move back to tab strip")
+    } else {
+        t(locale, "Ayrı pencerede aç", "Open in separate window")
+    };
+    if ui.button(detach_label).clicked() {
+        actions.toggle_detach = true;
+        ui.close();
+    }
 }
 
 #[allow(clippy::too_many_lines)]

@@ -15,8 +15,8 @@ use crate::inbound_ui::{InboundPanelActions, InboundServerState, render_inbound_
 use crate::session_state::ScalingMode;
 use crate::theme::{
     AppPalette, ThemePreference, ToolbarIcon, badge_pill, danger_button, ghost_button,
-    header_icon_button, paint_monitor_glyph, paint_status_dot, pill_toggle, primary_button,
-    secondary_button, section_header, sidebar_disclosure_row, sidebar_nav_item,
+    header_icon_button, icon_menu_button, paint_monitor_glyph, paint_status_dot, primary_button,
+    secondary_button, section_header, sidebar_disclosure_row, sidebar_nav_item, toolbar_toggle,
 };
 use crate::viewer::{EncodingPreset, LaunchOptions};
 
@@ -236,7 +236,7 @@ impl Default for AddressBookState {
         Self {
             filter: SidebarFilter::All,
             search_query: String::new(),
-            layout: ViewLayout::Grid,
+            layout: ViewLayout::List,
             sort: SortOrder::FavoritesThenName,
             direct_target: String::new(),
             focus_direct_bar: false,
@@ -333,8 +333,7 @@ pub fn render_address_book(
         .frame(
             egui::Frame::NONE
                 .fill(view.palette.topbar_bg)
-                .stroke(egui::Stroke::new(1.0_f32, view.palette.border_subtle))
-                .inner_margin(egui::Margin::symmetric(14, 8)),
+                .inner_margin(egui::Margin::symmetric(8, 4)),
         )
         .show(root_ui, |ui| {
             render_direct_connection_bar(ui, ab, quick_form, show_password, view, &mut actions);
@@ -343,14 +342,13 @@ pub fn render_address_book(
     // 2. Left Navigation Sidebar
     egui::Panel::left("ab_sidebar")
         .resizable(true)
-        .default_size(216.0)
-        .min_size(188.0)
-        .max_size(280.0)
+        .default_size(180.0)
+        .min_size(154.0)
+        .max_size(256.0)
         .frame(
             egui::Frame::NONE
                 .fill(view.palette.sidebar_bg)
-                .stroke(egui::Stroke::new(1.0_f32, view.palette.border_subtle))
-                .inner_margin(egui::Margin::same(10)),
+                .inner_margin(egui::Margin::same(8)),
         )
         .show(root_ui, |ui| {
             render_sidebar(ui, ab, inbound, quick_form, view, &mut actions);
@@ -361,7 +359,7 @@ pub fn render_address_book(
         .frame(
             egui::Frame::NONE
                 .fill(view.palette.canvas_bg)
-                .inner_margin(egui::Margin::same(18)),
+                .inner_margin(egui::Margin::same(12)),
         )
         .show(root_ui, |ui| {
             if ab.filter == SidebarFilter::ThisDevice {
@@ -392,8 +390,8 @@ pub fn render_address_book(
                 ui.add_space(10.0);
             }
 
-            render_content_toolbar(ui, ab, view, &mut actions);
-            ui.add_space(14.0);
+            render_content_toolbar(ui, ab, view);
+            ui.add_space(8.0);
 
             egui::ScrollArea::vertical().show(ui, |ui| match &ab.filter {
                 SidebarFilter::Recents => render_recents_list(ui, ab, view, &mut actions),
@@ -444,7 +442,6 @@ pub fn render_address_book(
     actions
 }
 
-#[allow(clippy::too_many_lines)]
 fn render_direct_connection_bar(
     ui: &mut egui::Ui,
     ab: &mut AddressBookState,
@@ -453,33 +450,59 @@ fn render_direct_connection_bar(
     view: &AddressBookView<'_>,
     actions: &mut AddressBookActions,
 ) {
+    let width = ui.available_width();
+    if width >= 540.0 {
+        let command_width = (width - 328.0).min(508.0);
+        let side_width = (width - command_width) * 0.5;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.allocate_ui_with_layout(
+                egui::vec2(side_width, 28.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(side_width);
+                    render_connection_actions(ui, ab, view);
+                },
+            );
+            render_address_command(ui, ab, quick_form, view, actions, command_width);
+            render_application_actions(ui, view, actions);
+        });
+    } else {
+        render_address_command(ui, ab, quick_form, view, actions, width);
+        ui.horizontal(|ui| {
+            render_connection_actions(ui, ab, view);
+            render_application_actions(ui, view, actions);
+        });
+    }
+
+    render_connection_details(ui, ab, quick_form, show_password, view, actions);
+}
+
+fn render_address_command(
+    ui: &mut egui::Ui,
+    ab: &mut AddressBookState,
+    quick_form: &mut LaunchOptions,
+    view: &AddressBookView<'_>,
+    actions: &mut AddressBookActions,
+    width: f32,
+) {
     let loc = view.locale;
-    let pal = view.palette;
-
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-
-        // Clean architectural wordmark
-        ui.label(
-            egui::RichText::new(branding::APP_DISPLAY_NAME)
-                .size(14.5)
-                .strong()
-                .color(pal.text_primary),
-        );
-        ui.add_space(8.0);
-
-        let bar_w = (ui.available_width() - 360.0).max(190.0);
-        let bar_resp = ui.add_sized(
-            [bar_w, 28.0],
-            egui::TextEdit::singleline(&mut ab.direct_target)
-                .align(egui::Align2::LEFT_CENTER)
-                .margin(egui::Margin::symmetric(9, 4))
-                .hint_text(t(
-                    loc,
-                    "Doğrudan bağlantı: host:port veya rustvnc://... (Ctrl+K)",
-                    "Direct connect: host:port or rustvnc://... (Ctrl+K)",
-                )),
-        );
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let button_width = 84.0;
+        let bar_resp = ui
+            .add_sized(
+                [(width - button_width - 4.0).max(1.0), 28.0],
+                egui::TextEdit::singleline(&mut ab.direct_target)
+                    .align(egui::Align2::LEFT_CENTER)
+                    .margin(egui::Margin::symmetric(9, 4))
+                    .hint_text(t(loc, "Sunucu adresi (Ctrl+K)", "Server address (Ctrl+K)")),
+            )
+            .on_hover_text(t(
+                loc,
+                "host:port veya rustvnc://…",
+                "host:port or rustvnc://…",
+            ));
         if ab.focus_direct_bar {
             bar_resp.request_focus();
             ab.focus_direct_bar = false;
@@ -489,9 +512,11 @@ fn render_direct_connection_bar(
         }
         let enter_connect = bar_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
-        // Single primary CTA on the Address Book screen
         let connect_clicked = ui
-            .add(primary_button(pal, tr(loc, TextKey::Connect)).min_size(egui::vec2(72.0, 28.0)))
+            .add(
+                primary_button(view.palette, tr(loc, TextKey::Connect))
+                    .min_size(egui::vec2(button_width, 28.0)),
+            )
             .clicked()
             || enter_connect;
         if connect_clicked && !ab.direct_target.trim().is_empty() {
@@ -499,22 +524,31 @@ fn render_direct_connection_bar(
             ab.show_autocomplete = false;
             actions.connect_direct = true;
         }
+    });
+}
 
+fn render_connection_actions(
+    ui: &mut egui::Ui,
+    ab: &mut AddressBookState,
+    view: &AddressBookView<'_>,
+) {
+    let loc = view.locale;
+    let pal = view.palette;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
         if ui
-            .add(
-                pill_toggle(pal, ab.show_quick_options, tr(loc, TextKey::Options))
-                    .min_size(egui::vec2(76.0, 28.0)),
-            )
+            .add(toolbar_toggle(
+                pal,
+                ab.show_quick_options,
+                tr(loc, TextKey::Options),
+            ))
             .clicked()
         {
             ab.show_quick_options = !ab.show_quick_options;
         }
 
         if ui
-            .add(
-                secondary_button(pal, t(loc, "+ Kaydet", "+ Save"))
-                    .min_size(egui::vec2(68.0, 28.0)),
-            )
+            .add(ghost_button(pal, tr(loc, TextKey::Save)).min_size(egui::vec2(0.0, 24.0)))
             .on_hover_text(t(
                 loc,
                 "Adres defterine yeni cihaz ekle",
@@ -524,47 +558,65 @@ fn render_direct_connection_bar(
         {
             ab.editor = Some(BookmarkEditorState::new_for_target(&ab.direct_target));
         }
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if header_icon_button(
-                ui,
-                pal,
-                ToolbarIcon::Info,
-                view.about_open,
-                None,
-                tr(loc, TextKey::AboutTooltip),
-            )
-            .clicked()
-            {
-                actions.open_about = true;
-            }
-            let upd_dot = view.update_available_version.map(|_| pal.accent);
-            if header_icon_button(
-                ui,
-                pal,
-                ToolbarIcon::Settings,
-                view.settings_open,
-                upd_dot,
-                tr(loc, TextKey::SettingsTooltip),
-            )
-            .clicked()
-            {
-                actions.open_settings = true;
-            }
-            let (theme_icon, theme_tip) = match view.theme_pref {
-                ThemePreference::System => {
-                    (ToolbarIcon::ThemeAuto, tr(loc, TextKey::ThemeTooltipAuto))
-                }
-                ThemePreference::Dark => (ToolbarIcon::Moon, tr(loc, TextKey::ThemeTooltipDark)),
-                ThemePreference::Light => (ToolbarIcon::Sun, tr(loc, TextKey::ThemeTooltipLight)),
-            };
-            if header_icon_button(ui, pal, theme_icon, false, None, theme_tip).clicked() {
-                actions.cycle_theme = true;
-            }
-        });
     });
+}
 
+fn render_application_actions(
+    ui: &mut egui::Ui,
+    view: &AddressBookView<'_>,
+    actions: &mut AddressBookActions,
+) {
+    let loc = view.locale;
+    let pal = view.palette;
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let upd_dot = view.update_available_version.map(|_| pal.accent);
+        if header_icon_button(
+            ui,
+            pal,
+            ToolbarIcon::Settings,
+            view.settings_open,
+            upd_dot,
+            tr(loc, TextKey::SettingsTooltip),
+        )
+        .clicked()
+        {
+            actions.open_settings = true;
+        }
+        if header_icon_button(
+            ui,
+            pal,
+            ToolbarIcon::Info,
+            view.about_open,
+            None,
+            tr(loc, TextKey::AboutTooltip),
+        )
+        .clicked()
+        {
+            actions.open_about = true;
+        }
+        let (theme_icon, theme_tip) = match view.theme_pref {
+            ThemePreference::System => (ToolbarIcon::ThemeAuto, tr(loc, TextKey::ThemeTooltipAuto)),
+            ThemePreference::Dark => (ToolbarIcon::Moon, tr(loc, TextKey::ThemeTooltipDark)),
+            ThemePreference::Light => (ToolbarIcon::Sun, tr(loc, TextKey::ThemeTooltipLight)),
+        };
+        if header_icon_button(ui, pal, theme_icon, false, None, theme_tip).clicked() {
+            actions.cycle_theme = true;
+        }
+    });
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_connection_details(
+    ui: &mut egui::Ui,
+    ab: &mut AddressBookState,
+    quick_form: &mut LaunchOptions,
+    show_password: &mut bool,
+    view: &AddressBookView<'_>,
+    actions: &mut AddressBookActions,
+) {
+    let loc = view.locale;
+    let pal = view.palette;
     // Autocomplete suggestion strip
     if ab.show_autocomplete && !ab.direct_target.trim().is_empty() {
         let q = ab.direct_target.trim().to_ascii_lowercase();
@@ -809,9 +861,8 @@ fn render_sidebar(
             ab.filter = SidebarFilter::LocalNetwork;
         }
 
-        ui.add_space(12.0);
-        section_header(ui, pal, t(loc, "BU CİHAZ (SUNUCU)", "THIS DEVICE (HOST)"));
-        ui.add_space(4.0);
+        ui.add_space(6.0);
+        ui.separator();
         let inbound_label = if inbound.is_running() {
             t(loc, "Gelen Sunucu (Açık)", "Inbound Server (On)")
         } else {
@@ -841,7 +892,7 @@ fn render_sidebar(
             *scopes.entry(sc).or_insert(0) += 1;
         }
         if !scopes.is_empty() {
-            ui.add_space(16.0);
+            ui.add_space(8.0);
             section_header(ui, pal, t(loc, "KAPSAM / TAKIM", "SCOPES / TEAMS"));
             ui.add_space(4.0);
             for (scope, count) in scopes {
@@ -861,7 +912,7 @@ fn render_sidebar(
             }
         }
         if !labels.is_empty() {
-            ui.add_space(16.0);
+            ui.add_space(8.0);
             section_header(ui, pal, t(loc, "ETİKETLER", "LABELS"));
             ui.add_space(4.0);
             for (lbl, count) in labels {
@@ -872,7 +923,7 @@ fn render_sidebar(
             }
         }
 
-        ui.add_space(12.0);
+        ui.add_space(6.0);
         ui.separator();
         ui.add_space(6.0);
 
@@ -952,18 +1003,6 @@ fn render_sidebar(
                     }
                 });
         }
-
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            let ver_text = format!("{} v{}", branding::APP_DISPLAY_NAME, branding::APP_VERSION);
-            if ui
-                .add(ghost_button(pal, ver_text).min_size(egui::vec2(0.0, 22.0)))
-                .on_hover_text(tr(loc, TextKey::AboutTooltip))
-                .clicked()
-            {
-                actions.open_about = true;
-            }
-        });
     });
 }
 
@@ -1021,16 +1060,15 @@ fn render_content_toolbar(
     ui: &mut egui::Ui,
     ab: &mut AddressBookState,
     view: &AddressBookView<'_>,
-    actions: &mut AddressBookActions,
 ) {
     let loc = view.locale;
     let pal = view.palette;
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 7.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
 
         ui.add_sized(
-            [248.0, 28.0],
+            [ui.available_width().clamp(1.0, 205.0), 24.0],
             egui::TextEdit::singleline(&mut ab.search_query)
                 .align(egui::Align2::LEFT_CENTER)
                 .margin(egui::Margin::symmetric(9, 4))
@@ -1042,7 +1080,12 @@ fn render_content_toolbar(
         );
         if !ab.search_query.is_empty()
             && ui
-                .add(secondary_button(pal, "×").min_size(egui::vec2(26.0, 28.0)))
+                .add(
+                    ghost_button(pal, "")
+                        .with_icon(ToolbarIcon::Disconnect)
+                        .min_size(egui::vec2(24.0, 24.0)),
+                )
+                .on_hover_text(t(loc, "Aramayı temizle", "Clear search"))
                 .clicked()
         {
             ab.search_query.clear();
@@ -1054,7 +1097,7 @@ fn render_content_toolbar(
             SortOrder::LastConnected => t(loc, "Sırala: Son Bağlantı", "Sort: Last Connected"),
         };
         egui::ComboBox::from_id_salt("ab_sort")
-            .width(168.0)
+            .width(145.0)
             .height(220.0)
             .selected_text(sort_lbl)
             .show_ui(ui, |ui| {
@@ -1075,57 +1118,18 @@ fn render_content_toolbar(
                 );
             });
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // Crisp lightly-squared segmented Grid / List switcher
-            egui::Frame::NONE
-                .fill(pal.sidebar_bg)
-                .stroke(egui::Stroke::new(1.0_f32, pal.border_subtle))
-                .corner_radius(egui::CornerRadius::same(4))
-                .inner_margin(egui::Margin::same(2))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        if ui
-                            .add(
-                                pill_toggle(
-                                    pal,
-                                    ab.layout == ViewLayout::List,
-                                    t(loc, "Liste", "List"),
-                                )
-                                .min_size(egui::vec2(52.0, 24.0)),
-                            )
-                            .clicked()
-                        {
-                            ab.layout = ViewLayout::List;
-                        }
-                        if ui
-                            .add(
-                                pill_toggle(
-                                    pal,
-                                    ab.layout == ViewLayout::Grid,
-                                    t(loc, "Kartlar", "Grid"),
-                                )
-                                .min_size(egui::vec2(56.0, 24.0)),
-                            )
-                            .clicked()
-                        {
-                            ab.layout = ViewLayout::Grid;
-                        }
-                    });
-                });
-
-            if ui
-                .add(
-                    secondary_button(pal, t(loc, "+ Yeni Bilgisayar", "+ New Computer"))
-                        .min_size(egui::vec2(118.0, 28.0)),
-                )
-                .clicked()
-            {
-                ab.editor = Some(BookmarkEditorState::new_for_target(""));
-            }
-        });
+        ui.selectable_value(&mut ab.layout, ViewLayout::List, t(loc, "Liste", "List"));
+        ui.selectable_value(&mut ab.layout, ViewLayout::Grid, t(loc, "Kartlar", "Grid"));
+        if ui
+            .add(
+                ghost_button(pal, t(loc, "+ Yeni cihaz", "+ New device"))
+                    .min_size(egui::vec2(0.0, 24.0)),
+            )
+            .clicked()
+        {
+            ab.editor = Some(BookmarkEditorState::new_for_target(""));
+        }
     });
-    let _ = actions;
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1181,71 +1185,26 @@ fn render_bookmarks_view(
     }
 
     if filtered.is_empty() {
-        ui.add_space(48.0);
-        ui.vertical_centered(|ui| {
-            egui::Frame::NONE
-                .fill(pal.card_bg)
-                .stroke(egui::Stroke::new(1.0_f32, pal.border_subtle))
-                .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(egui::Margin::symmetric(36, 30))
-                .show(ui, |ui| {
-                    ui.set_max_width(440.0);
-                    ui.vertical_centered(|ui| {
-                        let (icon_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(64.0, 50.0), egui::Sense::hover());
-                        paint_monitor_glyph(
-                            ui.painter(),
-                            icon_rect.center(),
-                            1.15,
-                            pal.text_muted,
-                            pal.accent,
-                        );
-                        ui.add_space(10.0);
-                        ui.label(
-                            egui::RichText::new(t(
-                                loc,
-                                "Kayıtlı bilgisayar bulunamadı",
-                                "No saved computers found",
-                            ))
-                            .size(17.0)
-                            .strong()
-                            .color(pal.text_primary),
-                        );
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new(t(
-                                loc,
-                                "Üstteki doğrudan bağlantı çubuğundan hemen bağlanabilir veya adres defterine yeni cihaz ekleyebilirsiniz.",
-                                "Connect directly from the top bar or save computers here for quick access.",
-                            ))
-                            .size(13.5)
-                            .color(pal.text_secondary),
-                        );
-                        ui.add_space(16.0);
-                        if ui
-                            .add(
-                                primary_button(
-                                    pal,
-                                    t(loc, "+ İlk Cihazı Ekle", "+ Add First Computer"),
-                                )
-                                .min_size(egui::vec2(164.0, 34.0)),
-                            )
-                            .clicked()
-                        {
-                            ab.editor =
-                                Some(BookmarkEditorState::new_for_target(&ab.direct_target));
-                        }
-                    });
-                });
-        });
+        paint_hairline(ui, pal.border_subtle);
+        ui.add_space(6.0);
+        let message = if !view.bookmarks.is_empty() || !q.is_empty() {
+            t(loc, "Eşleşen cihaz yok.", "No matching devices.")
+        } else {
+            t(
+                loc,
+                "Henüz kayıtlı cihaz yok. Yukarıdan bağlanabilir veya yeni cihaz ekleyebilirsin.",
+                "No saved devices yet. Connect using the address bar or add a device.",
+            )
+        };
+        ui.label(egui::RichText::new(message).color(pal.text_secondary));
         return;
     }
 
     match ab.layout {
         ViewLayout::Grid => {
             // Explicit row-of-vertical-cards layout (avoids egui::Grid horizontal cell collapse!)
-            let card_w = 264.0_f32;
-            let gap = 14.0_f32;
+            let card_w = ui.available_width().clamp(1.0, 248.0);
+            let gap = 8.0_f32;
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let cols = (((ui.available_width() + gap) / (card_w + gap)).floor() as usize).max(1);
             for row in filtered.chunks(cols) {
@@ -1261,7 +1220,7 @@ fn render_bookmarks_view(
         ViewLayout::List => {
             for bm in filtered {
                 render_bookmark_row(ui, bm, ab, view, actions);
-                ui.add_space(6.0);
+                ui.add_space(3.0);
             }
         }
     }
@@ -1426,69 +1385,54 @@ fn render_bookmark_row(
     let loc = view.locale;
     let pal = view.palette;
 
-    let resp = egui::Frame::NONE
-        .fill(pal.card_bg)
-        .stroke(egui::Stroke::new(1.0_f32, pal.border_subtle))
-        .corner_radius(egui::CornerRadius::same(4))
-        .inner_margin(egui::Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
+    let resp = ui
+        .push_id(&bm.id, |ui| {
+            let text_width = (ui.available_width() - 150.0).max(1.0);
+            ui.horizontal_wrapped(|ui| {
                 if favorite_star_button(ui, pal, bm.favorite, loc).clicked() {
                     actions.toggle_favorite = Some(bm.id.clone());
                 }
-                ui.label(
-                    egui::RichText::new(&bm.friendly_name)
-                        .size(14.0)
-                        .strong()
-                        .color(pal.text_primary),
-                );
-                ui.label(
-                    egui::RichText::new(bm.target_string())
-                        .size(12.5)
-                        .monospace()
-                        .color(pal.text_secondary),
-                );
-                if let Some(u) = &bm.username {
-                    ui.label(
-                        egui::RichText::new(format!("({u})"))
-                            .size(12.0)
-                            .color(pal.text_muted),
-                    );
-                }
-                badge_pill(ui, pal.success_soft, pal.success, &bm.encryption);
-                for lbl in bm.label_list().into_iter().take(2) {
-                    badge_pill(ui, pal.sidebar_bg, pal.text_secondary, &format!("#{lbl}"));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(
-                            ghost_button(pal, t(loc, "Sil", "Delete"))
-                                .min_size(egui::vec2(48.0, 26.0)),
+                let target = bm.target_string();
+                ui.vertical(|ui| {
+                    ui.set_width(text_width);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&bm.friendly_name).strong())
+                            .truncate(),
+                    )
+                    .on_hover_text(&bm.friendly_name);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&target)
+                                .size(11.5)
+                                .color(pal.text_secondary),
                         )
-                        .clicked()
-                    {
-                        actions.delete_bookmark = Some((bm.id.clone(), false));
-                    }
-                    if ui
-                        .add(
-                            ghost_button(pal, t(loc, "Özellikler", "Properties"))
-                                .min_size(egui::vec2(74.0, 26.0)),
-                        )
-                        .clicked()
-                    {
-                        ab.editor = Some(BookmarkEditorState::from_bookmark(bm));
-                    }
-                    if ui
-                        .add(
-                            secondary_button(pal, tr(loc, TextKey::Connect))
-                                .min_size(egui::vec2(72.0, 26.0)),
-                        )
-                        .clicked()
-                    {
-                        actions.connect_bookmark = Some(bm.clone());
-                    }
+                        .truncate(),
+                    )
+                    .on_hover_text(&target);
                 });
+                if ui
+                    .add(ghost_button(pal, tr(loc, TextKey::Connect)))
+                    .clicked()
+                {
+                    actions.connect_bookmark = Some(bm.clone());
+                }
+                icon_menu_button(
+                    ui,
+                    "bookmark_actions",
+                    pal,
+                    ToolbarIcon::More,
+                    false,
+                    false,
+                    t(loc, "Cihaz işlemleri", "Device actions"),
+                    |ui| {
+                        if render_bookmark_context_menu(ui, bm, ab, loc, actions) {
+                            ui.close();
+                        }
+                    },
+                );
             });
+            paint_hairline(ui, pal.border_subtle);
         })
         .response;
 
@@ -1956,14 +1900,21 @@ fn favorite_star_button(
     favorite: bool,
     loc: Locale,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 22.0), egui::Sense::click());
+    let label = if favorite {
+        t(loc, "Favorilerden çıkar", "Remove from favorites")
+    } else {
+        t(loc, "Favorilere ekle", "Add to favorites")
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), favorite, label)
+    });
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered();
         if hovered {
             ui.painter().rect_filled(rect, 4.0, pal.control_hover_bg);
         }
-        let star = if favorite { "★" } else { "☆" };
         let color = if favorite {
             pal.warning
         } else if hovered {
@@ -1971,27 +1922,33 @@ fn favorite_star_button(
         } else {
             pal.text_muted
         };
-        ui.painter().text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            star,
-            egui::FontId::proportional(14.0),
-            color,
-        );
+        let mut points = Vec::with_capacity(11);
+        for tip in 0_u8..10 {
+            let angle = f32::from(tip) * std::f32::consts::TAU / 10.0 - std::f32::consts::FRAC_PI_2;
+            let radius = if tip % 2 == 0 { 6.5 } else { 3.1 };
+            points.push(rect.center() + egui::vec2(angle.cos(), angle.sin()) * radius);
+        }
+        ui.painter().add(egui::Shape::closed_line(
+            points,
+            egui::Stroke::new(if favorite { 1.8 } else { 1.2 }, color),
+        ));
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                4.0,
+                egui::Stroke::new(1.5, pal.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
     }
-    resp.on_hover_text(if favorite {
-        t(loc, "Favorilerden çıkar", "Remove from favorites")
-    } else {
-        t(loc, "Favorilere ekle", "Add to favorites")
-    })
+    resp.on_hover_text(label)
 }
 
 fn render_banner(ui: &mut egui::Ui, msg: &str, fg: egui::Color32, bg: egui::Color32) {
     egui::Frame::NONE
         .fill(bg)
-        .stroke(egui::Stroke::new(1.0_f32, fg))
-        .corner_radius(egui::CornerRadius::same(4))
-        .inner_margin(egui::Margin::symmetric(12, 8))
+        .corner_radius(egui::CornerRadius::same(3))
+        .inner_margin(egui::Margin::symmetric(8, 4))
         .show(ui, |ui| {
             ui.label(egui::RichText::new(msg).size(13.0).color(fg));
         });
