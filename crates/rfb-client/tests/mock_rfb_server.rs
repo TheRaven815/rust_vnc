@@ -930,3 +930,78 @@ async fn mock_rfb38_p4_xvp_audio_chat_and_file_transfer() -> Result<(), RfbError
     let _ = handle.task.await;
     Ok(())
 }
+
+#[tokio::test]
+async fn mock_rfb38_drops_unnegotiated_file_transfer_without_disconnecting() -> Result<(), RfbError>
+{
+    use rfb_core::FileTransferOp;
+
+    let (client_io, server_io) = tokio::io::duplex(65_536);
+
+    let server_task = tokio::spawn(async move {
+        let mut s = server_io;
+        s.write_all(RFB_38_BANNER).await?;
+        s.flush().await?;
+        let mut cver = [0u8; 12];
+        s.read_exact(&mut cver).await?;
+        s.write_all(&[1, 1]).await?; // SecurityType::None
+        s.flush().await?;
+        let _chosen = s.read_u8().await?;
+        s.write_all(&0u32.to_be_bytes()).await?;
+        s.flush().await?;
+        let _shared = s.read_u8().await?;
+
+        let mut init = BytesMut::new();
+        init.extend_from_slice(&4u16.to_be_bytes());
+        init.extend_from_slice(&4u16.to_be_bytes());
+        PixelFormat::rgba8888().encode(&mut init);
+        let name = b"WayVNC-NoFT";
+        init.extend_from_slice(&(u32::try_from(name.len()).unwrap_or(0)).to_be_bytes());
+        init.extend_from_slice(name);
+        s.write_all(&init).await?;
+        s.flush().await?;
+
+        let _ = read_client_msg(&mut s).await?; // SetPixelFormat
+        let _ = read_client_msg(&mut s).await?; // SetEncodings
+        let _ = read_client_msg(&mut s).await?; // FramebufferUpdateRequest
+
+        // Server does NOT advertise FileTransfer; if it receives msg type 7 it errors out.
+        let next = read_client_msg(&mut s).await?;
+        Ok::<ClientMessage, std::io::Error>(next)
+    });
+
+    let cfg = SessionConfig::new("raspi-wayvnc:5900");
+    let handle = connect_with_stream(BoxedStream::new(client_io, "duplex-no-ft"), cfg).await?;
+
+    // Attempt to send FileTransfer before server ever advertised it, followed by a normal KeyEvent.
+    let _ = handle
+        .input_tx
+        .send(SessionInput::SendFileTransfer {
+            op: FileTransferOp::ListDirRequest,
+            flags: 0,
+            payload: b"/".to_vec(),
+        })
+        .await;
+    let _ = handle
+        .input_tx
+        .send(SessionInput::KeyEvent {
+            down: true,
+            keysym: 0x0061,
+        })
+        .await;
+
+    let first_msg = server_task
+        .await
+        .map_err(|e| RfbError::ProtocolViolation(e.to_string()))??;
+    assert_eq!(
+        first_msg,
+        ClientMessage::KeyEvent {
+            down: true,
+            key: 0x0061,
+        }
+    );
+
+    let _ = handle.input_tx.send(SessionInput::Disconnect).await;
+    let _ = handle.task.await;
+    Ok(())
+}

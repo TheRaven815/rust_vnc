@@ -97,6 +97,8 @@ pub struct FileManagerState {
     pub open: bool,
     /// Security permission gate (`AllowFileTransfer`).
     pub enabled: bool,
+    /// Whether the connected VNC server has negotiated `FileTransfer (-320 / 7)`.
+    pub remote_supported: bool,
     /// Current local directory path.
     pub local_dir: PathBuf,
     /// Cached local directory entries.
@@ -125,6 +127,7 @@ impl Default for FileManagerState {
         let mut s = Self {
             open: false,
             enabled: true,
+            remote_supported: false,
             local_dir,
             local_entries: Vec::new(),
             selected_local: None,
@@ -184,6 +187,9 @@ impl FileManagerState {
     /// Enqueues uploading a local file (also used by OS drag-and-drop) and returns the initial
     /// `UploadBegin` + chunk `SessionInput`s to transmit.
     pub fn enqueue_upload(&mut self, local_path: &Path) -> Result<Vec<SessionInput>, String> {
+        if !self.remote_supported {
+            return Err("Remote VNC server does not support RFB File Transfer".to_owned());
+        }
         if !self.enabled {
             return Err("File transfer is disabled by session policy".to_owned());
         }
@@ -265,6 +271,9 @@ impl FileManagerState {
 
     /// Enqueues downloading a remote file into `self.local_dir` and returns the `DownloadRequest`.
     pub fn enqueue_download(&mut self, entry: &RemoteFileEntry) -> Result<SessionInput, String> {
+        if !self.remote_supported {
+            return Err("Remote VNC server does not support RFB File Transfer".to_owned());
+        }
         if !self.enabled {
             return Err("File transfer is disabled by session policy".to_owned());
         }

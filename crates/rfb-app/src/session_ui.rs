@@ -919,11 +919,20 @@ fn render_session_tools(
         ui.close();
     }
 
+    let fm_supported = session.file_manager.remote_supported;
     if ui
-        .selectable_label(
-            session.file_manager.open,
-            t(locale, "Dosya Yöneticisi", "File Manager"),
+        .add_enabled(
+            fm_supported,
+            egui::Button::selectable(
+                session.file_manager.open,
+                t(locale, "Dosya Yöneticisi", "File Manager"),
+            ),
         )
+        .on_disabled_hover_text(t(
+            locale,
+            "Bağlı VNC sunucusu dosya transferini desteklemiyor.",
+            "Connected VNC server does not support file transfer.",
+        ))
         .clicked()
     {
         session.file_manager.open = !session.file_manager.open;
@@ -1701,6 +1710,9 @@ fn render_session_info_window(
                                 if st.audio_active {
                                     exts.push("Audio");
                                 }
+                                if st.file_transfer_supported {
+                                    exts.push("FileTransfer");
+                                }
                                 ui.label(if exts.is_empty() {
                                     "Standard RFB".to_owned()
                                 } else {
@@ -1901,6 +1913,22 @@ fn render_file_manager_window(
                     .color(palette.text_muted),
                 );
             });
+            let remote_ok = session.file_manager.remote_supported;
+            let can_transfer = remote_ok && session.file_manager.enabled;
+            if !remote_ok {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(t(
+                            locale,
+                            "Bağlı VNC sunucusu RFB Dosya Transferi (7) uzantısını desteklemiyor (ör. Raspberry Pi WayVNC / TigerVNC / RealVNC RFB 3.8).",
+                            "The connected VNC server does not support the RFB File Transfer (7) extension (e.g. Raspberry Pi WayVNC / TigerVNC / RealVNC RFB 3.8).",
+                        ))
+                        .size(12.5)
+                        .color(palette.warning),
+                    )
+                    .wrap(),
+                );
+            }
             if let Some(ref msg) = session.file_manager.status_message {
                 ui.label(egui::RichText::new(msg).color(palette.warning));
             }
@@ -1995,7 +2023,7 @@ fn render_file_manager_window(
                                     if resp.double_clicked() {
                                         if entry.is_dir {
                                             open_local_dir = Some(entry.path.clone());
-                                        } else {
+                                        } else if can_transfer {
                                             upload_path = Some(entry.path.clone());
                                         }
                                     }
@@ -2009,8 +2037,7 @@ fn render_file_manager_window(
                 cols[0].add_space(6.0);
                 if cols[0]
                     .add_enabled(
-                        session.file_manager.enabled
-                            && session.file_manager.selected_local.is_some(),
+                        can_transfer && session.file_manager.selected_local.is_some(),
                         primary_button(palette, t(locale, "Yükle", "Upload"))
                             .min_size(egui::vec2(140.0, 32.0)),
                     )
@@ -2034,7 +2061,10 @@ fn render_file_manager_window(
                 );
                 cols[1].horizontal(|ui| {
                     if ui
-                        .add(secondary_button(palette, "..").min_size(egui::vec2(34.0, 28.0)))
+                        .add_enabled(
+                            remote_ok,
+                            secondary_button(palette, "..").min_size(egui::vec2(34.0, 28.0)),
+                        )
                         .on_hover_text(t(locale, "Üst klasör", "Parent folder"))
                         .clicked()
                     {
@@ -2045,7 +2075,8 @@ fn render_file_manager_window(
                             .push(session.file_manager.build_list_remote());
                     }
                     if ui
-                        .add(
+                        .add_enabled(
+                            remote_ok,
                             secondary_button(palette, t(locale, "Yenile", "Refresh"))
                                 .min_size(egui::vec2(0.0, 28.0)),
                         )
@@ -2080,6 +2111,27 @@ fn render_file_manager_window(
                             .auto_shrink([false, false])
                             .max_height(list_height)
                             .show(ui, |ui| {
+                                if !remote_ok {
+                                    ui.label(
+                                        egui::RichText::new(t(
+                                            locale,
+                                            "Uzak dosya listesi kullanılamıyor (sunucu desteklemiyor).",
+                                            "Remote file list unavailable (not supported by server).",
+                                        ))
+                                        .size(12.5)
+                                        .color(palette.text_muted),
+                                    );
+                                } else if session.file_manager.remote_entries.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(t(
+                                            locale,
+                                            "Klasör boş.",
+                                            "Folder is empty.",
+                                        ))
+                                        .size(12.5)
+                                        .color(palette.text_muted),
+                                    );
+                                }
                                 for entry in &session.file_manager.remote_entries {
                                     let prefix = if entry.is_dir { "[DIR]" } else { "     " };
                                     let selected = session.file_manager.selected_remote.as_deref()
@@ -2125,8 +2177,7 @@ fn render_file_manager_window(
                 cols[1].horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(
-                            session.file_manager.enabled
-                                && session.file_manager.selected_remote.is_some(),
+                            can_transfer && session.file_manager.selected_remote.is_some(),
                             primary_button(palette, t(locale, "İndir", "Download")).min_size(
                                 egui::vec2(if stacked { pane_width } else { 100.0 }, 32.0),
                             ),
@@ -2149,7 +2200,10 @@ fn render_file_manager_window(
                             .hint_text(t(locale, "Yeni klasör", "New folder")),
                     );
                     if ui
-                        .add(secondary_button(palette, "+").min_size(egui::vec2(34.0, 32.0)))
+                        .add_enabled(
+                            can_transfer,
+                            secondary_button(palette, "+").min_size(egui::vec2(34.0, 32.0)),
+                        )
                         .clicked()
                         && !session.file_manager.new_folder_name.trim().is_empty()
                     {

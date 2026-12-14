@@ -217,6 +217,8 @@ pub struct SessionStats {
     pub xvp_supported: bool,
     /// Whether `QEMU Audio (-259)` streaming is currently active.
     pub audio_active: bool,
+    /// Whether `FileTransfer (-320 / 7)` has been negotiated by the server.
+    pub file_transfer_supported: bool,
 }
 
 /// Input commands accepted by an active RFB session.
@@ -905,6 +907,7 @@ struct ServerCapabilities {
     extended_mouse_buttons: bool,
     xvp_supported: bool,
     audio_active: bool,
+    file_transfer_supported: bool,
     screens: Vec<Screen>,
     led_state: u8,
 }
@@ -991,6 +994,7 @@ impl SessionRuntimeState {
             fps_tenths,
             xvp_supported: self.caps.xvp_supported,
             audio_active: self.caps.audio_active,
+            file_transfer_supported: self.caps.file_transfer_supported,
         }
     }
 }
@@ -1481,6 +1485,14 @@ async fn handle_non_pointer_input(
             stream.write_and_flush(out_buf).await
         }
         SessionInput::SendFileTransfer { op, flags, payload } => {
+            if !state.caps.file_transfer_supported {
+                tracing::debug!(
+                    target: "RfbClient",
+                    ?op,
+                    "Ignoring FileTransfer command because server did not advertise FileTransfer support"
+                );
+                return Ok(());
+            }
             ClientMessage::FileTransfer { op, flags, payload }.encode(out_buf)?;
             stream.write_and_flush(out_buf).await
         }
@@ -1706,6 +1718,9 @@ async fn handle_framebuffer_update(
             }
             EncodingId::Pseudo(PseudoEncoding::ClipboardAvailability) => {
                 // Server acknowledges clipboard availability; no payload bytes follow.
+            }
+            EncodingId::Pseudo(PseudoEncoding::FileTransfer) => {
+                state.caps.file_transfer_supported = true;
             }
             EncodingId::Pseudo(PseudoEncoding::ClientRedirect) => {
                 let port = stream.read_u16_be().await?;
@@ -2001,7 +2016,7 @@ async fn handle_server_message(
         }
         ServerMessageType::TextChat => handle_text_chat_server_message(stream, event_tx).await,
         ServerMessageType::FileTransfer => {
-            handle_file_transfer_server_message(stream, event_tx).await
+            handle_file_transfer_server_message(stream, state, event_tx).await
         }
         ServerMessageType::Unknown(_) => {
             let _ = ServerMessage::Bell;
@@ -2088,8 +2103,10 @@ async fn handle_text_chat_server_message(
 
 async fn handle_file_transfer_server_message(
     stream: &mut BufferedStream,
+    state: &mut SessionRuntimeState,
     event_tx: &mpsc::Sender<SessionEvent>,
 ) -> Result<(), RfbError> {
+    state.caps.file_transfer_supported = true;
     let raw_op = stream.read_u8().await?;
     let op = FileTransferOp::from_u8(raw_op)
         .ok_or_else(|| RfbError::ProtocolViolation(format!("invalid FileTransfer op {raw_op}")))?;

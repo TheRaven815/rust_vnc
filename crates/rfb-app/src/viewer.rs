@@ -1790,6 +1790,9 @@ impl ViewerApp {
             tab.server_cursor_pos = None;
             tab.remote_cursor_shape = None;
             tab.cursor_texture = None;
+            tab.file_manager.open = false;
+            tab.file_manager.remote_supported = false;
+            tab.file_manager.remote_entries.clear();
             return;
         }
 
@@ -3538,6 +3541,9 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                         }
                         SessionEvent::StatsUpdated(stats) => {
                             s.extended_desktop_supported |= stats.extended_desktop_size;
+                            if stats.file_transfer_supported {
+                                s.file_manager.remote_supported = true;
+                            }
                             s.led_state = stats.led_state;
                             s.stats = Some(stats);
                         }
@@ -3581,6 +3587,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                             }
                         }
                         SessionEvent::FileTransferReceived { op, payload, .. } => {
+                            s.file_manager.remote_supported = true;
                             s.file_manager.on_server_packet(op, &payload);
                         }
                         SessionEvent::Closed { reason, detail } => {
@@ -3776,16 +3783,27 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
         if let WindowEvent::DroppedFile(path) = &event {
             if let Some((sid, _)) = self.session_id_for_window(window_id) {
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
-                    s.file_manager.open = true;
-                    match s.file_manager.enqueue_upload(path) {
-                        Ok(pkts) => {
-                            for pkt in pkts {
-                                let _ = s.input_tx.try_send(pkt);
+                    if s.file_manager.remote_supported {
+                        s.file_manager.open = true;
+                        match s.file_manager.enqueue_upload(path) {
+                            Ok(pkts) => {
+                                for pkt in pkts {
+                                    let _ = s.input_tx.try_send(pkt);
+                                }
+                            }
+                            Err(err) => {
+                                s.file_manager.status_message = Some(err);
                             }
                         }
-                        Err(err) => {
-                            s.file_manager.status_message = Some(err);
-                        }
+                    } else {
+                        s.status_note = Some(
+                            t(
+                                self.locale,
+                                "Bağlı VNC sunucusu dosya transferini desteklemiyor.",
+                                "Connected VNC server does not support file transfer.",
+                            )
+                            .to_owned(),
+                        );
                     }
                 }
             } else if Some(window_id) == self.main_window_id
