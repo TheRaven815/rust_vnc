@@ -106,7 +106,7 @@ pub struct AppPalette {
     pub text_muted: egui::Color32,
     /// Restrained accent color (focus rings, links, active indicator).
     pub accent: egui::Color32,
-    /// Solid primary CTA button fill (contrast-safe for white text).
+    /// Solid primary action fill, always paired with `on_accent`.
     pub accent_solid: egui::Color32,
     /// Primary CTA button hover fill.
     pub accent_solid_hover: egui::Color32,
@@ -135,62 +135,62 @@ pub struct AppPalette {
 }
 
 impl AppPalette {
-    /// Returns semantic palette tokens for Neutral Graphite Dark or Architectural Light mode.
+    /// Terminal board surfaces and amber actions, tuned separately for each mode.
     #[must_use]
     pub const fn for_mode(dark: bool) -> Self {
         if dark {
             Self {
-                canvas_bg: egui::Color32::from_gray(31),
-                sidebar_bg: egui::Color32::from_gray(24),
-                topbar_bg: egui::Color32::from_gray(24),
-                card_bg: egui::Color32::from_gray(37),
-                input_bg: egui::Color32::from_gray(42),
-                control_bg: egui::Color32::from_gray(49),
-                control_hover_bg: egui::Color32::from_gray(58),
-                control_active_bg: egui::Color32::from_gray(70),
-                border_subtle: egui::Color32::from_gray(48),
-                card_stroke: egui::Color32::from_gray(66),
-                border_hover: egui::Color32::from_gray(106),
-                text_primary: egui::Color32::from_gray(231),
-                text_secondary: egui::Color32::from_gray(178),
-                text_muted: egui::Color32::from_gray(155),
-                accent: egui::Color32::from_rgb(76, 139, 245),
-                accent_solid: egui::Color32::from_rgb(0, 105, 181),
-                accent_solid_hover: egui::Color32::from_rgb(0, 115, 194),
-                accent_solid_active: egui::Color32::from_rgb(0, 86, 153),
-                accent_soft: egui::Color32::from_rgb(36, 59, 78),
-                accent_soft_text: egui::Color32::from_rgb(196, 218, 250),
-                on_accent: egui::Color32::from_rgb(255, 255, 255),
-                success: egui::Color32::from_rgb(63, 185, 125),
+                canvas_bg: egui::Color32::from_rgb(23, 23, 25),
+                sidebar_bg: egui::Color32::from_rgb(30, 30, 33),
+                topbar_bg: egui::Color32::from_rgb(37, 37, 40),
+                card_bg: egui::Color32::from_rgb(35, 35, 38),
+                input_bg: egui::Color32::from_rgb(19, 19, 21),
+                control_bg: egui::Color32::from_rgb(48, 48, 52),
+                control_hover_bg: egui::Color32::from_rgb(61, 61, 66),
+                control_active_bg: egui::Color32::from_rgb(72, 72, 78),
+                border_subtle: egui::Color32::from_rgb(55, 55, 60),
+                card_stroke: egui::Color32::from_rgb(77, 77, 83),
+                border_hover: egui::Color32::from_rgb(125, 125, 133),
+                text_primary: egui::Color32::from_rgb(250, 249, 244),
+                text_secondary: egui::Color32::from_rgb(203, 202, 207),
+                text_muted: egui::Color32::from_rgb(172, 171, 180),
+                accent: egui::Color32::from_rgb(255, 188, 89),
+                accent_solid: egui::Color32::from_rgb(255, 176, 67),
+                accent_solid_hover: egui::Color32::from_rgb(255, 198, 113),
+                accent_solid_active: egui::Color32::from_rgb(231, 149, 36),
+                accent_soft: egui::Color32::from_rgb(68, 50, 30),
+                accent_soft_text: egui::Color32::from_rgb(255, 207, 139),
+                on_accent: egui::Color32::from_rgb(36, 25, 0),
+                success: egui::Color32::from_rgb(98, 212, 163),
                 success_soft: egui::Color32::from_rgb(23, 44, 34),
-                warning: egui::Color32::from_rgb(224, 164, 48),
+                warning: egui::Color32::from_rgb(255, 205, 110),
                 warning_soft: egui::Color32::from_rgb(48, 37, 17),
-                danger: egui::Color32::from_rgb(228, 92, 92),
+                danger: egui::Color32::from_rgb(255, 125, 125),
                 danger_soft: egui::Color32::from_rgb(54, 24, 27),
-                toolbar_bg: egui::Color32::from_gray(37),
+                toolbar_bg: egui::Color32::from_rgb(37, 37, 40),
             }
         } else {
             Self {
-                canvas_bg: egui::Color32::WHITE,
-                sidebar_bg: egui::Color32::from_gray(246),
-                topbar_bg: egui::Color32::from_gray(248),
+                canvas_bg: egui::Color32::from_rgb(250, 249, 246),
+                sidebar_bg: egui::Color32::from_rgb(243, 242, 239),
+                topbar_bg: egui::Color32::from_rgb(238, 236, 232),
                 card_bg: egui::Color32::from_rgb(255, 255, 255),
                 input_bg: egui::Color32::from_rgb(255, 255, 255),
-                control_bg: egui::Color32::from_gray(248),
-                control_hover_bg: egui::Color32::from_gray(231),
-                control_active_bg: egui::Color32::from_gray(219),
-                border_subtle: egui::Color32::from_rgb(221, 223, 229),
-                card_stroke: egui::Color32::from_rgb(204, 208, 217),
-                border_hover: egui::Color32::from_rgb(160, 168, 186),
+                control_bg: egui::Color32::WHITE,
+                control_hover_bg: egui::Color32::from_rgb(231, 229, 225),
+                control_active_bg: egui::Color32::from_rgb(218, 216, 211),
+                border_subtle: egui::Color32::from_rgb(222, 220, 215),
+                card_stroke: egui::Color32::from_rgb(194, 192, 187),
+                border_hover: egui::Color32::from_rgb(127, 124, 119),
                 text_primary: egui::Color32::from_rgb(22, 24, 29),
                 text_secondary: egui::Color32::from_rgb(84, 89, 102),
-                text_muted: egui::Color32::from_rgb(98, 105, 120),
-                accent: egui::Color32::from_rgb(36, 95, 214),
-                accent_solid: egui::Color32::from_rgb(36, 95, 214),
-                accent_solid_hover: egui::Color32::from_rgb(25, 79, 192),
-                accent_solid_active: egui::Color32::from_rgb(19, 64, 164),
-                accent_soft: egui::Color32::from_rgb(228, 236, 248),
-                accent_soft_text: egui::Color32::from_rgb(26, 68, 158),
+                text_muted: egui::Color32::from_rgb(98, 96, 93),
+                accent: egui::Color32::from_rgb(138, 71, 0),
+                accent_solid: egui::Color32::from_rgb(153, 74, 0),
+                accent_solid_hover: egui::Color32::from_rgb(128, 60, 0),
+                accent_solid_active: egui::Color32::from_rgb(107, 49, 0),
+                accent_soft: egui::Color32::from_rgb(255, 231, 190),
+                accent_soft_text: egui::Color32::from_rgb(112, 55, 0),
                 on_accent: egui::Color32::from_rgb(255, 255, 255),
                 success: egui::Color32::from_rgb(26, 127, 78),
                 success_soft: egui::Color32::from_rgb(226, 244, 234),
@@ -204,34 +204,18 @@ impl AppPalette {
     }
 }
 
-/// Applies the resolved Dark or Light theme visuals, crisp desktop typography scale,
-/// and compact lightly-squared (`4px`) control geometry to an `egui::Context`.
+/// Installs the desktop typography, geometry, and resolved palette in each window.
 pub fn apply_theme(ctx: &egui::Context, dark: bool) -> AppPalette {
     let palette = AppPalette::for_mode(dark);
     let mut style = (*ctx.global_style()).clone();
 
     // 1. Crisp, balanced desktop typography scale
     style.text_styles = [
-        (
-            egui::TextStyle::Small,
-            egui::FontId::new(11.5, egui::FontFamily::Proportional),
-        ),
-        (
-            egui::TextStyle::Body,
-            egui::FontId::new(13.0, egui::FontFamily::Proportional),
-        ),
-        (
-            egui::TextStyle::Button,
-            egui::FontId::new(12.5, egui::FontFamily::Proportional),
-        ),
-        (
-            egui::TextStyle::Monospace,
-            egui::FontId::new(12.0, egui::FontFamily::Monospace),
-        ),
-        (
-            egui::TextStyle::Heading,
-            egui::FontId::new(18.0, egui::FontFamily::Proportional),
-        ),
+        (egui::TextStyle::Small, egui::FontId::proportional(12.5)),
+        (egui::TextStyle::Body, egui::FontId::proportional(14.0)),
+        (egui::TextStyle::Button, egui::FontId::proportional(14.0)),
+        (egui::TextStyle::Monospace, egui::FontId::monospace(14.0)),
+        (egui::TextStyle::Heading, egui::FontId::proportional(18.0)),
     ]
     .into();
 
@@ -254,6 +238,7 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) -> AppPalette {
     };
 
     visuals.override_text_color = Some(palette.text_primary);
+    visuals.weak_text_color = Some(palette.text_muted);
     visuals.hyperlink_color = palette.accent;
     visuals.warn_fg_color = palette.warning;
     visuals.error_fg_color = palette.danger;
@@ -282,10 +267,10 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) -> AppPalette {
         color: egui::Color32::from_black_alpha(shadow_alpha),
     };
 
-    visuals.window_corner_radius = egui::CornerRadius::same(6);
-    visuals.menu_corner_radius = egui::CornerRadius::same(5);
+    visuals.window_corner_radius = egui::CornerRadius::same(10);
+    visuals.menu_corner_radius = egui::CornerRadius::same(7);
 
-    let radius = egui::CornerRadius::same(2);
+    let radius = egui::CornerRadius::same(5);
 
     visuals.widgets.noninteractive.bg_fill = palette.sidebar_bg;
     visuals.widgets.noninteractive.weak_bg_fill = palette.sidebar_bg;
@@ -324,34 +309,74 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) -> AppPalette {
     palette
 }
 
-/// Use the platform UI font when it is installed; keep the built-in glyph fallbacks.
+/// Share font bytes across windows and retain egui's fallback glyphs.
 pub fn configure_fonts(ctx: &egui::Context) {
-    #[cfg(windows)]
-    {
-        use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
-        use std::sync::OnceLock;
+    use egui::FontFamily::{Monospace, Proportional};
+    use std::sync::{Arc, OnceLock};
 
-        static SEGOE: OnceLock<Option<egui::FontData>> = OnceLock::new();
-        let font = SEGOE.get_or_init(|| {
-            let windows = std::env::var_os("WINDIR")?;
-            let path = std::path::PathBuf::from(windows)
-                .join("Fonts")
-                .join("segoeui.ttf");
-            std::fs::read(path).ok().map(egui::FontData::from_owned)
-        });
-        if let Some(font) = font {
-            ctx.add_font(FontInsert::new(
-                "Segoe UI",
-                font.clone(),
-                vec![InsertFontFamily {
-                    family: egui::FontFamily::Proportional,
-                    priority: FontPriority::Highest,
-                }],
-            ));
+    static FONTS: OnceLock<egui::FontDefinitions> = OnceLock::new();
+    let fonts = FONTS.get_or_init(|| {
+        let mut fonts = egui::FontDefinitions::default();
+        let mut install = |family, paths: &[&str], weight| {
+            for &path in paths {
+                let Ok(bytes) = std::fs::read(path) else {
+                    continue;
+                };
+                let mut font = egui::FontData::from_owned(bytes);
+                // Static faces already carry their own weight. Variable faces use wght.
+                font.tweak.coords.push(b"wght", weight);
+                fonts.font_data.insert(path.to_owned(), Arc::new(font));
+                fonts
+                    .families
+                    .entry(family)
+                    .or_default()
+                    .insert(0, path.to_owned());
+                break;
+            }
+        };
+        #[cfg(windows)]
+        if let Some(windows) = std::env::var_os("WINDIR") {
+            let dir = std::path::PathBuf::from(windows).join("Fonts");
+            let file = |name: &str| dir.join(name).to_string_lossy().into_owned();
+            install(
+                Proportional,
+                &[&file("seguisb.ttf"), &file("segoeui.ttf")],
+                600.0,
+            );
+            install(
+                Monospace,
+                &[&file("CascadiaMono.ttf"), &file("consolab.ttf")],
+                520.0,
+            );
         }
-    }
-    #[cfg(not(windows))]
-    let _ = ctx;
+        #[cfg(target_os = "macos")]
+        {
+            install(Proportional, &["/System/Library/Fonts/SFNS.ttf"], 550.0);
+            install(Monospace, &["/System/Library/Fonts/SFNSMono.ttf"], 520.0);
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            install(
+                Proportional,
+                &[
+                    "/usr/share/fonts/truetype/noto/NotoSans-Medium.ttf",
+                    "/usr/share/fonts/noto/NotoSans-Medium.ttf",
+                    "/usr/share/fonts/truetype/ubuntu/Ubuntu-M.ttf",
+                ],
+                550.0,
+            );
+            install(
+                Monospace,
+                &[
+                    "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Medium.ttf",
+                    "/usr/share/fonts/TTF/JetBrainsMono-Medium.ttf",
+                ],
+                520.0,
+            );
+        }
+        fonts
+    });
+    ctx.set_fonts(fonts.clone());
 }
 
 /// Custom hover-aware desktop button widget (`egui::Button::fill` disables hover effects,
@@ -441,13 +466,7 @@ impl egui::Widget for StyledButton {
             } else {
                 stroke
             };
-            painter.rect(
-                rect,
-                self.radius.min(3.0),
-                bg,
-                stroke,
-                egui::StrokeKind::Inside,
-            );
+            painter.rect(rect, self.radius, bg, stroke, egui::StrokeKind::Inside);
 
             let start_x = rect.center().x - content_w * 0.5;
             let text_x = if let Some(ic) = self.icon {
@@ -459,9 +478,10 @@ impl egui::Widget for StyledButton {
             };
 
             let text_pos = egui::pos2(text_x, rect.center().y - galley.size().y * 0.5);
-            painter.galley(text_pos, galley, fg);
+            painter.galley_with_override_text_color(text_pos, galley, fg);
         }
 
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &self.text));
         response
     }
 }
@@ -471,12 +491,12 @@ impl egui::Widget for StyledButton {
 pub fn primary_button(palette: &AppPalette, text: impl Into<String>) -> StyledButton {
     StyledButton {
         text: text.into(),
-        font_size: 12.5,
+        font_size: 14.0,
         strong: true,
         icon: None,
-        min_size: egui::vec2(0.0, 28.0),
+        min_size: egui::vec2(0.0, 30.0),
         padding: egui::vec2(11.0, 4.0),
-        radius: 4.0,
+        radius: 6.0,
         fill_inactive: palette.accent_solid,
         fill_hovered: palette.accent_solid_hover,
         fill_active: palette.accent_solid_active,
@@ -494,7 +514,7 @@ pub fn primary_button(palette: &AppPalette, text: impl Into<String>) -> StyledBu
 pub fn secondary_button(palette: &AppPalette, text: impl Into<String>) -> StyledButton {
     StyledButton {
         text: text.into(),
-        font_size: 12.5,
+        font_size: 13.0,
         strong: false,
         icon: None,
         min_size: egui::vec2(0.0, 26.0),
@@ -517,7 +537,7 @@ pub fn secondary_button(palette: &AppPalette, text: impl Into<String>) -> Styled
 pub fn ghost_button(palette: &AppPalette, text: impl Into<String>) -> StyledButton {
     StyledButton {
         text: text.into(),
-        font_size: 12.5,
+        font_size: 13.0,
         strong: false,
         icon: None,
         min_size: egui::vec2(0.0, 26.0),
@@ -540,7 +560,7 @@ pub fn ghost_button(palette: &AppPalette, text: impl Into<String>) -> StyledButt
 pub fn danger_button(palette: &AppPalette, text: impl Into<String>) -> StyledButton {
     StyledButton {
         text: text.into(),
-        font_size: 12.5,
+        font_size: 13.0,
         strong: true,
         icon: None,
         min_size: egui::vec2(0.0, 26.0),
@@ -564,7 +584,7 @@ pub fn pill_toggle(palette: &AppPalette, selected: bool, text: impl Into<String>
     if selected {
         StyledButton {
             text: text.into(),
-            font_size: 12.5,
+            font_size: 13.0,
             strong: true,
             icon: None,
             min_size: egui::vec2(0.0, 26.0),
@@ -583,7 +603,7 @@ pub fn pill_toggle(palette: &AppPalette, selected: bool, text: impl Into<String>
     } else {
         StyledButton {
             text: text.into(),
-            font_size: 12.5,
+            font_size: 13.0,
             strong: false,
             icon: None,
             min_size: egui::vec2(0.0, 26.0),
@@ -612,7 +632,7 @@ pub fn toolbar_toggle(
     if selected {
         StyledButton {
             text: text.into(),
-            font_size: 12.0,
+            font_size: 13.0,
             strong: true,
             icon: None,
             min_size: egui::vec2(0.0, 25.0),
@@ -631,7 +651,7 @@ pub fn toolbar_toggle(
     } else {
         StyledButton {
             text: text.into(),
-            font_size: 12.0,
+            font_size: 13.0,
             strong: false,
             icon: None,
             min_size: egui::vec2(0.0, 25.0),
@@ -648,6 +668,35 @@ pub fn toolbar_toggle(
             text_active: palette.text_primary,
         }
     }
+}
+
+/// A shared tab with a persistent baseline, including in keyboard navigation.
+pub fn board_tab(
+    ui: &mut egui::Ui,
+    pal: &AppPalette,
+    selected: bool,
+    label: &str,
+) -> egui::Response {
+    let color = if selected {
+        pal.accent
+    } else {
+        pal.text_secondary
+    };
+    let response = ui
+        .add(
+            egui::Button::selectable(selected, egui::RichText::new(label).color(color))
+                .frame_when_inactive(false)
+                .fill(egui::Color32::TRANSPARENT)
+                .min_size(egui::vec2(0.0, 26.0))
+                .truncate(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if selected || response.hovered() || response.has_focus() {
+        let r = response.rect.shrink2(egui::vec2(4.0, 1.0));
+        ui.painter()
+            .hline(r.x_range(), r.bottom(), egui::Stroke::new(2.0, color));
+    }
+    response
 }
 
 /// Compact square icon button (`28×28`, `4px` radius) for header utility controls
@@ -731,11 +780,11 @@ pub fn navigation_row(
         painter.rect(rect, 2.0, bg, border, egui::StrokeKind::Inside);
 
         let count = count.map(|count| {
-            painter.layout_no_wrap(count.to_string(), egui::FontId::monospace(11.0), count_col)
+            painter.layout_no_wrap(count.to_string(), egui::FontId::monospace(12.0), count_col)
         });
         let text_width =
             (rect.width() - 22.0 - count.as_ref().map_or(0.0, |count| count.size().x)).max(1.0);
-        let mut label = egui::RichText::new(label).size(12.5);
+        let mut label = egui::RichText::new(label).size(13.0);
         if selected {
             label = label.strong();
         }
@@ -746,7 +795,7 @@ pub fn navigation_row(
             egui::TextStyle::Button,
         );
         let text_pos = egui::pos2(rect.left() + 8.0, rect.center().y - label.size().y * 0.5);
-        painter.galley(text_pos, label, text_col);
+        painter.galley_with_override_text_color(text_pos, label, text_col);
 
         if let Some(count) = count {
             let pos = egui::pos2(
@@ -805,7 +854,7 @@ pub fn sidebar_disclosure_row(
             egui::pos2(rect.left() + 24.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             label,
-            egui::FontId::proportional(12.0),
+            egui::FontId::proportional(13.0),
             fg,
         );
 
@@ -821,7 +870,7 @@ pub fn sidebar_disclosure_row(
 pub fn section_header(ui: &mut egui::Ui, palette: &AppPalette, title: &str) {
     ui.label(
         egui::RichText::new(title)
-            .size(10.5)
+            .small()
             .strong()
             .color(palette.text_muted),
     );
@@ -834,7 +883,7 @@ pub fn badge_pill(ui: &mut egui::Ui, bg: egui::Color32, fg: egui::Color32, text:
         .corner_radius(egui::CornerRadius::same(3))
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
-            ui.add(egui::Label::new(egui::RichText::new(text).size(11.0).color(fg)).extend());
+            ui.add(egui::Label::new(egui::RichText::new(text).small().color(fg)).extend());
         });
 }
 
@@ -889,6 +938,10 @@ pub fn paint_monitor_glyph(
 /// Crisp vector icon identifiers painted via `egui::Painter` (zero font/glyph dependency).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarIcon {
+    /// Launch a connection.
+    Launch,
+    /// Quick connection parameters.
+    Sliders,
     /// Pushpin (pin / auto-hide toolbar).
     Pin,
     /// Upward chevron (collapse bar).
@@ -972,6 +1025,17 @@ pub fn paint_toolbar_icon(
     };
 
     match icon {
+        ToolbarIcon::Launch => {
+            line([-5.0, 5.0], [5.0, -5.0]);
+            path(&[[-4.0, -5.0], [5.0, -5.0], [5.0, 4.0]]);
+        }
+        ToolbarIcon::Sliders => {
+            for (x, y) in [(-2.5, -3.5), (2.5, 3.5)] {
+                line([-6.0, y], [x - 2.0, y]);
+                line([x + 2.0, y], [6.0, y]);
+                painter.circle_stroke(p(x, y), 2.0, stroke);
+            }
+        }
         ToolbarIcon::Pin => {
             outline(&[
                 [-3.5, -6.0],

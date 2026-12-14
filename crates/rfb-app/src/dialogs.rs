@@ -61,18 +61,28 @@ pub fn show_compact_modal<T>(
     let modal_id = egui::Id::unique(id);
     let modal_resp = egui::Modal::new(modal_id)
         .area(egui::Modal::default_area(modal_id).fade_in(false))
-        .backdrop_color(egui::Color32::from_black_alpha(135))
+        .backdrop_color(egui::Color32::from_black_alpha(155))
         .frame(
             egui::Frame::NONE
                 .fill(palette.card_bg)
                 .stroke(border_stroke)
-                .corner_radius(egui::CornerRadius::same(8))
+                .corner_radius(egui::CornerRadius::same(10))
                 .inner_margin(egui::Margin::same(18))
                 .shadow(ctx.global_style().visuals.window_shadow),
         )
         .show(ctx, |ui| {
-            ui.set_width(width);
-            content(ui)
+            let viewport = ctx.content_rect();
+            // A modal remembers its previous size. Measure against the viewport on
+            // every pass so opening a longer page or resizing can grow it again.
+            ui.set_max_size(egui::vec2(
+                width.min((viewport.width() - 60.0).max(1.0)),
+                (viewport.height() - 60.0).max(1.0),
+            ));
+            egui::ScrollArea::vertical()
+                .id_salt(id)
+                .auto_shrink([false, true])
+                .show(ui, content)
+                .inner
         });
 
     let escape = modal_resp.is_top_modal
@@ -138,10 +148,7 @@ pub fn render_signature_card(
         .corner_radius(egui::CornerRadius::same(5))
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
-            let inner_w = ui
-                .available_width()
-                .min(ui.max_rect().width())
-                .clamp(280.0, 440.0);
+            let inner_w = ui.available_width().min(440.0);
             ui.set_width(inner_w);
 
             if let Some(words_str) = words {
@@ -422,12 +429,15 @@ pub fn render_connecting_modal(
                             ui.painter()
                                 .circle_filled(dot_r.center(), 3.2, palette.accent);
                         }
-                        ui.label(
-                            egui::RichText::new(target)
-                                .size(13.5)
-                                .strong()
-                                .monospace()
-                                .color(palette.text_primary),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(target)
+                                    .size(13.5)
+                                    .strong()
+                                    .monospace()
+                                    .color(palette.text_primary),
+                            )
+                            .wrap(),
                         );
                     });
                 });
@@ -741,6 +751,28 @@ pub fn render_security_prompt_modal(
     decision
 }
 
+fn security_endpoint(
+    ui: &mut egui::Ui,
+    host: &str,
+    kind: &str,
+    background: egui::Color32,
+    foreground: egui::Color32,
+    palette: &AppPalette,
+) {
+    ui.horizontal(|ui| {
+        badge_pill(ui, background, foreground, kind);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(host)
+                    .size(12.0)
+                    .monospace()
+                    .color(palette.text_secondary),
+            )
+            .wrap(),
+        );
+    });
+}
+
 fn render_first_use_body(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
@@ -772,21 +804,14 @@ fn render_first_use_body(
                 .strong()
                 .color(palette.text_primary),
             );
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(
-                    egui::RichText::new(host)
-                        .size(12.0)
-                        .monospace()
-                        .color(palette.text_secondary),
-                );
-                badge_pill(
-                    ui,
-                    palette.accent_soft,
-                    palette.accent_soft_text,
-                    short_identity_kind(kind),
-                );
-            });
+            security_endpoint(
+                ui,
+                host,
+                short_identity_kind(kind),
+                palette.accent_soft,
+                palette.accent_soft_text,
+                palette,
+            );
         });
     });
 
@@ -887,25 +912,18 @@ fn render_identity_changed_body(
                 .strong()
                 .color(palette.danger),
             );
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(
-                    egui::RichText::new(host)
-                        .size(12.0)
-                        .monospace()
-                        .color(palette.text_secondary),
-                );
-                badge_pill(
-                    ui,
-                    palette.danger_soft,
-                    palette.danger,
-                    short_identity_kind(kind),
-                );
-            });
+            security_endpoint(
+                ui,
+                host,
+                short_identity_kind(kind),
+                palette.danger_soft,
+                palette.danger,
+                palette,
+            );
         });
     });
 
-    ui.add_space(10.0);
+    ui.add_space(6.0);
     egui::Frame::NONE
         .fill(palette.danger_soft)
         .stroke(egui::Stroke::new(1.0_f32, palette.danger))
@@ -924,7 +942,7 @@ fn render_identity_changed_body(
             );
         });
 
-    ui.add_space(10.0);
+    ui.add_space(6.0);
     render_signature_card(
         ui,
         ctx,
@@ -969,9 +987,9 @@ fn render_identity_changed_body(
             );
         });
 
-    ui.add_space(12.0);
+    ui.add_space(6.0);
     paint_hairline(ui, palette.border_subtle);
-    ui.add_space(10.0);
+    ui.add_space(6.0);
 
     ui.horizontal(|ui| {
         if ui
@@ -1027,21 +1045,14 @@ fn render_unencrypted_body(
                     .strong()
                     .color(palette.warning),
             );
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(
-                    egui::RichText::new(host)
-                        .size(12.0)
-                        .monospace()
-                        .color(palette.text_secondary),
-                );
-                badge_pill(
-                    ui,
-                    palette.warning_soft,
-                    palette.warning,
-                    &format!("{security_type:?}"),
-                );
-            });
+            security_endpoint(
+                ui,
+                host,
+                &format!("{security_type:?}"),
+                palette.warning_soft,
+                palette.warning,
+                palette,
+            );
         });
     });
 
@@ -1478,15 +1489,18 @@ fn render_update_available_body(
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical()
-                    .max_height(150.0)
-                    .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(update.release_notes.trim())
-                                .size(12.0)
-                                .color(palette.text_secondary),
-                        );
-                    });
+                let notes = egui::RichText::new(update.release_notes.trim())
+                    .size(12.0)
+                    .color(palette.text_secondary);
+                // Leave room for the footer. On short screens scroll only the dialog.
+                let height = ui.available_height() - 90.0;
+                if height >= 100.0 {
+                    egui::ScrollArea::vertical()
+                        .max_height(height)
+                        .show(ui, |ui| ui.label(notes));
+                } else {
+                    ui.label(notes);
+                }
             });
     }
 

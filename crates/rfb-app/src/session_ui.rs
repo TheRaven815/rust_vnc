@@ -134,7 +134,7 @@ pub fn render_session_view(
 
     // 3. Central Viewport Panel (Remote Framebuffer + Cursor + Annotations + Scrollbars)
     egui::CentralPanel::default()
-        .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(10, 12, 16)))
+        .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(16, 16, 18)))
         .show(root_ui, |ui| {
             session.viewport_layer_id = Some(ui.layer_id());
             let full_avail = ui.available_rect_before_wrap();
@@ -308,8 +308,8 @@ fn render_docked_toolbar(
     egui::Panel::top(format!("docked_tb_{}", session.id))
         .frame(
             egui::Frame::NONE
-                .fill(palette.sidebar_bg)
-                .inner_margin(egui::Margin::symmetric(6, 2)),
+                .fill(palette.canvas_bg)
+                .inner_margin(egui::Margin::symmetric(8, 3)),
         )
         .show(root_ui, |ui| {
             if session.toolbar_pinned {
@@ -350,9 +350,9 @@ fn render_floating_toolbar(
             egui::Frame::NONE
                 .fill(palette.toolbar_bg)
                 .stroke(egui::Stroke::new(1.0_f32, palette.card_stroke))
-                .corner_radius(egui::CornerRadius::same(5))
+                .corner_radius(egui::CornerRadius::same(9))
                 .shadow(ctx.global_style().visuals.popup_shadow)
-                .inner_margin(egui::Margin::symmetric(6, 2))
+                .inner_margin(egui::Margin::symmetric(8, 5))
                 .show(ui, |ui| {
                     render_toolbar_row(ui, session, is_detached, true, locale, palette, actions);
                 });
@@ -381,6 +381,24 @@ fn render_connection_indicator(
         (palette.warning, session.info.security_detail.as_str())
     };
     paint_status_dot(ui, color, tooltip);
+    if ui.available_width() >= 800.0 && !show_title {
+        let status = if session.closed_reason.is_some() {
+            t(locale, "Bağlantı kesildi", "Disconnected")
+        } else if session.info.encrypted {
+            t(locale, "Şifreli", "Encrypted")
+        } else {
+            t(locale, "Şifresiz", "Unencrypted")
+        };
+        ui.label(egui::RichText::new(status).size(12.5).color(color))
+            .on_hover_text(tooltip);
+        ui.add_space(5.0);
+        ui.label(
+            egui::RichText::new(format!("{} × {}", session.info.width, session.info.height))
+                .monospace()
+                .size(12.0)
+                .color(palette.text_muted),
+        );
+    }
     if show_title {
         let title = session.display_title();
         ui.scope(|ui| {
@@ -730,7 +748,9 @@ fn render_toolbar_row(
             || session.keyboard_grab
             || session.audio.enabled;
         let tools_label = t(locale, "Araçlar", "Tools");
-        let tools = ui.add(toolbar_toggle(palette, tools_active, tools_label));
+        let tools = ui.add(
+            toolbar_toggle(palette, tools_active, tools_label).with_icon(ToolbarIcon::ChevronDown),
+        );
         tools.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tools_label)
         });
@@ -1314,7 +1334,8 @@ fn render_annotation_bar(
                 .shadow(ctx.global_style().visuals.popup_shadow)
                 .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.set_max_width((ctx.content_rect().width() - 38.0).max(1.0));
+                    ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         for (tool, lbl) in [
                             (AnnotationTool::Pen, t(locale, "Kalem", "Pen")),
@@ -1405,7 +1426,7 @@ fn render_f8_menu(
     let ((), escape) = show_compact_modal(
         ctx,
         "f8_session_menu_modal",
-        290.0,
+        320.0,
         egui::Stroke::new(1.0_f32, palette.card_stroke),
         palette,
         |ui| {
@@ -1432,7 +1453,14 @@ fn render_f8_menu(
             paint_hairline(ui, palette.border_subtle);
             ui.add_space(8.0);
 
-            let full_w = 290.0;
+            let button_size = egui::vec2(
+                ui.available_width(),
+                if ctx.content_rect().height() < 350.0 {
+                    28.0
+                } else {
+                    32.0
+                },
+            );
             if ui
                 .add(
                     secondary_button(
@@ -1443,7 +1471,7 @@ fn render_f8_menu(
                             "Toggle Fullscreen (F11)",
                         ),
                     )
-                    .min_size(egui::vec2(full_w, 32.0)),
+                    .min_size(button_size),
                 )
                 .clicked()
             {
@@ -1460,7 +1488,7 @@ fn render_f8_menu(
                             "Toggle Keyboard Grab (Ctrl+Shift+G)",
                         ),
                     )
-                    .min_size(egui::vec2(full_w, 32.0)),
+                    .min_size(button_size),
                 )
                 .clicked()
             {
@@ -1468,10 +1496,7 @@ fn render_f8_menu(
                 session.f8_menu_open = false;
             }
             if ui
-                .add(
-                    secondary_button(palette, "Ctrl + Alt + Del")
-                        .min_size(egui::vec2(full_w, 32.0)),
-                )
+                .add(secondary_button(palette, "Ctrl + Alt + Del").min_size(button_size))
                 .clicked()
             {
                 actions.send_special_keys = Some(SpecialKeyCombo::CtrlAltDel);
@@ -1480,7 +1505,7 @@ fn render_f8_menu(
             if ui
                 .add(
                     secondary_button(palette, t(locale, "Ekranı Yenile", "Refresh Screen"))
-                        .min_size(egui::vec2(full_w, 32.0)),
+                        .min_size(button_size),
                 )
                 .clicked()
             {
@@ -1501,7 +1526,7 @@ fn render_f8_menu(
                             t(locale, "Bağımsız Pencereye Ayır", "Detach Window")
                         },
                     )
-                    .min_size(egui::vec2(full_w, 32.0)),
+                    .min_size(button_size),
                 )
                 .clicked()
             {
@@ -1514,7 +1539,7 @@ fn render_f8_menu(
             if ui
                 .add(
                     danger_button(palette, t(locale, "Bağlantıyı Kes", "Disconnect"))
-                        .min_size(egui::vec2(full_w, 32.0)),
+                        .min_size(button_size),
                 )
                 .clicked()
             {
@@ -1542,181 +1567,196 @@ fn render_session_info_window(
         .collapsible(false)
         .resizable(false)
         .fade_in(false)
-        .auto_sized()
-        .max_width(428.0)
+        .default_size([490.0, 680.0])
         .frame(
             egui::Frame::window(&ctx.global_style())
                 .fill(palette.card_bg)
                 .stroke(egui::Stroke::new(1.0_f32, palette.card_stroke)),
         )
         .show(ctx, |ui| {
-            ui.set_width(396.0);
-            ui.set_max_width(396.0);
-            egui::Grid::new(format!("info_grid_{}", session.id))
-                .num_columns(2)
-                .spacing([14.0, 6.0])
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new(t(locale, "Hedef:", "Target:"))
-                            .color(palette.text_secondary),
-                    );
-                    ui.label(
-                        egui::RichText::new(&session.target)
-                            .strong()
-                            .monospace()
-                            .color(palette.text_primary),
-                    );
-                    ui.end_row();
+                    egui::Grid::new(format!("info_grid_{}", session.id))
+                        .num_columns(2)
+                        .max_col_width(ui.available_width())
+                        .spacing([14.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(t(locale, "Hedef:", "Target:"))
+                                    .color(palette.text_secondary),
+                            );
+                            ui.label(
+                                egui::RichText::new(&session.target)
+                                    .strong()
+                                    .monospace()
+                                    .color(palette.text_primary),
+                            );
+                            ui.end_row();
 
-                    ui.label(
-                        egui::RichText::new(t(locale, "RFB Sürümü:", "RFB Version:"))
-                            .color(palette.text_secondary),
-                    );
-                    ui.label(session.info.version.to_string());
-                    ui.end_row();
+                            ui.label(
+                                egui::RichText::new(t(locale, "RFB Sürümü:", "RFB Version:"))
+                                    .color(palette.text_secondary),
+                            );
+                            ui.label(session.info.version.to_string());
+                            ui.end_row();
 
-                    ui.label(
-                        egui::RichText::new(t(
-                            locale,
-                            "Şifreleme / Güvenlik:",
-                            "Encryption / Security:",
-                        ))
-                        .color(palette.text_secondary),
-                    );
-                    let (bg, fg) = if session.info.encrypted {
-                        (palette.success_soft, palette.success)
-                    } else {
-                        (palette.warning_soft, palette.warning)
-                    };
-                    badge_pill(ui, bg, fg, &session.info.security_detail);
-                    ui.end_row();
-
-                    ui.label(
-                        egui::RichText::new(t(locale, "Çözünürlük:", "Resolution:"))
-                            .color(palette.text_secondary),
-                    );
-                    ui.label(format!(
-                        "{} × {} ({} {})",
-                        session.info.width,
-                        session.info.height,
-                        session.screens.len().max(1),
-                        t(locale, "monitör", "monitor(s)"),
-                    ));
-                    ui.end_row();
-
-                    if let Some(ref st) = session.stats {
-                        ui.label(
-                            egui::RichText::new(t(locale, "Son Encoding:", "Last Encoding:"))
+                            ui.label(
+                                egui::RichText::new(t(
+                                    locale,
+                                    "Şifreleme / Güvenlik:",
+                                    "Encryption / Security:",
+                                ))
                                 .color(palette.text_secondary),
-                        );
-                        ui.label(
-                            st.last_encoding
-                                .map_or_else(|| "—".to_owned(), |e| format!("{e:?}")),
-                        );
-                        ui.end_row();
+                            );
+                            let (bg, fg) = if session.info.encrypted {
+                                (palette.success_soft, palette.success)
+                            } else {
+                                (palette.warning_soft, palette.warning)
+                            };
+                            ui.label(
+                                egui::RichText::new(&session.info.security_detail)
+                                    .background_color(bg)
+                                    .color(fg),
+                            );
+                            ui.end_row();
 
-                        ui.label(egui::RichText::new("FPS:").color(palette.text_secondary));
-                        ui.label(format!("{:.1} FPS", f32::from(st.fps_tenths) / 10.0));
-                        ui.end_row();
+                            ui.label(
+                                egui::RichText::new(t(locale, "Çözünürlük:", "Resolution:"))
+                                    .color(palette.text_secondary),
+                            );
+                            ui.label(format!(
+                                "{} × {} ({} {})",
+                                session.info.width,
+                                session.info.height,
+                                session.screens.len().max(1),
+                                t(locale, "monitör", "monitor(s)"),
+                            ));
+                            ui.end_row();
 
-                        ui.label(
-                            egui::RichText::new(t(locale, "Bant Genişliği:", "Bandwidth:"))
-                                .color(palette.text_secondary),
-                        );
-                        ui.label(format!("{} kbit/s", st.bandwidth_kbps));
-                        ui.end_row();
+                            if let Some(ref st) = session.stats {
+                                ui.label(
+                                    egui::RichText::new(t(
+                                        locale,
+                                        "Son Encoding:",
+                                        "Last Encoding:",
+                                    ))
+                                    .color(palette.text_secondary),
+                                );
+                                ui.label(
+                                    st.last_encoding
+                                        .map_or_else(|| "—".to_owned(), |e| format!("{e:?}")),
+                                );
+                                ui.end_row();
 
-                        ui.label(
-                            egui::RichText::new(t(
-                                locale,
-                                "Gecikme (Fence RTT):",
-                                "Latency (Fence RTT):",
-                            ))
-                            .color(palette.text_secondary),
-                        );
-                        ui.label(
-                            st.rtt_ms
-                                .map_or_else(|| "—".to_owned(), |ms| format!("{ms} ms")),
-                        );
-                        ui.end_row();
+                                ui.label(egui::RichText::new("FPS:").color(palette.text_secondary));
+                                ui.label(format!("{:.1} FPS", f32::from(st.fps_tenths) / 10.0));
+                                ui.end_row();
 
-                        ui.label(
-                            egui::RichText::new(t(
-                                locale,
-                                "Aktif Uzantılar:",
-                                "Negotiated Extensions:",
-                            ))
-                            .color(palette.text_secondary),
-                        );
-                        let mut exts = Vec::new();
-                        if st.continuous_updates {
-                            exts.push("ContinuousUpdates");
-                        }
-                        if st.extended_desktop_size {
-                            exts.push("ExtendedDesktop");
-                        }
-                        if st.extended_clipboard {
-                            exts.push("ExtClipboard");
-                        }
-                        if st.qemu_extended_keys {
-                            exts.push("QEMU-Keys");
-                        }
-                        if st.xvp_supported {
-                            exts.push("XVP");
-                        }
-                        if st.audio_active {
-                            exts.push("Audio");
-                        }
-                        ui.label(if exts.is_empty() {
-                            "Standard RFB".to_owned()
-                        } else {
-                            exts.join(", ")
+                                ui.label(
+                                    egui::RichText::new(t(locale, "Bant Genişliği:", "Bandwidth:"))
+                                        .color(palette.text_secondary),
+                                );
+                                ui.label(format!("{} kbit/s", st.bandwidth_kbps));
+                                ui.end_row();
+
+                                ui.label(
+                                    egui::RichText::new(t(
+                                        locale,
+                                        "Gecikme (Fence RTT):",
+                                        "Latency (Fence RTT):",
+                                    ))
+                                    .color(palette.text_secondary),
+                                );
+                                ui.label(
+                                    st.rtt_ms
+                                        .map_or_else(|| "—".to_owned(), |ms| format!("{ms} ms")),
+                                );
+                                ui.end_row();
+
+                                ui.label(
+                                    egui::RichText::new(t(
+                                        locale,
+                                        "Aktif Uzantılar:",
+                                        "Negotiated Extensions:",
+                                    ))
+                                    .color(palette.text_secondary),
+                                );
+                                let mut exts = Vec::new();
+                                if st.continuous_updates {
+                                    exts.push("ContinuousUpdates");
+                                }
+                                if st.extended_desktop_size {
+                                    exts.push("ExtendedDesktop");
+                                }
+                                if st.extended_clipboard {
+                                    exts.push("ExtClipboard");
+                                }
+                                if st.qemu_extended_keys {
+                                    exts.push("QEMU-Keys");
+                                }
+                                if st.xvp_supported {
+                                    exts.push("XVP");
+                                }
+                                if st.audio_active {
+                                    exts.push("Audio");
+                                }
+                                ui.label(if exts.is_empty() {
+                                    "Standard RFB".to_owned()
+                                } else {
+                                    exts.join(", ")
+                                });
+                                ui.end_row();
+                            }
+
+                            ui.label(egui::RichText::new("LEDs:").color(palette.text_secondary));
+                            ui.horizontal(|ui| {
+                                if (session.led_state & led_state::CAPS_LOCK) != 0 {
+                                    badge_pill(ui, palette.warning_soft, palette.warning, "CAPS");
+                                }
+                                if (session.led_state & led_state::NUM_LOCK) != 0 {
+                                    badge_pill(
+                                        ui,
+                                        palette.accent_soft,
+                                        palette.accent_soft_text,
+                                        "NUM",
+                                    );
+                                }
+                                if (session.led_state & led_state::SCROLL_LOCK) != 0 {
+                                    badge_pill(ui, palette.success_soft, palette.success, "SCRL");
+                                }
+                                if session.led_state == 0 {
+                                    ui.label(egui::RichText::new("—").color(palette.text_muted));
+                                }
+                            });
+                            ui.end_row();
                         });
-                        ui.end_row();
+
+                    if let Some(ref fp) = session.info.host_fingerprint {
+                        ui.add_space(10.0);
+                        render_signature_card(
+                            ui,
+                            ctx,
+                            &format!("session_info_{}", session.id),
+                            locale,
+                            palette,
+                            Some(&fp.words),
+                            &fp.sha256_hex,
+                            Some(t(
+                                locale,
+                                "SUNUCU İMZASI (6 KELİME)",
+                                "SERVER SIGNATURE (6 WORDS)",
+                            )),
+                            palette.accent_soft,
+                            palette.accent_soft_text,
+                        );
                     }
 
-                    ui.label(egui::RichText::new("LEDs:").color(palette.text_secondary));
-                    ui.horizontal(|ui| {
-                        if (session.led_state & led_state::CAPS_LOCK) != 0 {
-                            badge_pill(ui, palette.warning_soft, palette.warning, "CAPS");
-                        }
-                        if (session.led_state & led_state::NUM_LOCK) != 0 {
-                            badge_pill(ui, palette.accent_soft, palette.accent_soft_text, "NUM");
-                        }
-                        if (session.led_state & led_state::SCROLL_LOCK) != 0 {
-                            badge_pill(ui, palette.success_soft, palette.success, "SCRL");
-                        }
-                        if session.led_state == 0 {
-                            ui.label(egui::RichText::new("—").color(palette.text_muted));
-                        }
-                    });
-                    ui.end_row();
+                    if let Some(ref note) = session.status_note {
+                        ui.add_space(10.0);
+                        ui.label(egui::RichText::new(note).color(palette.accent_soft_text));
+                    }
                 });
-
-            if let Some(ref fp) = session.info.host_fingerprint {
-                ui.add_space(10.0);
-                render_signature_card(
-                    ui,
-                    ctx,
-                    &format!("session_info_{}", session.id),
-                    locale,
-                    palette,
-                    Some(&fp.words),
-                    &fp.sha256_hex,
-                    Some(t(
-                        locale,
-                        "SUNUCU İMZASI (6 KELİME)",
-                        "SERVER SIGNATURE (6 WORDS)",
-                    )),
-                    palette.accent_soft,
-                    palette.accent_soft_text,
-                );
-            }
-
-            if let Some(ref note) = session.status_note {
-                ui.add_space(10.0);
-                ui.label(egui::RichText::new(note).color(palette.accent_soft_text));
-            }
         });
     session.info_panel_open = open;
 }
@@ -1729,7 +1769,7 @@ fn render_chat_window(
     actions: &mut SessionUiActions,
 ) {
     let mut open = session.chat_open;
-    egui::Window::new(t(locale, "Oturum İçi Sohbet (Chat)", "In-Session Chat"))
+    egui::Window::new(t(locale, "Oturum sohbeti", "Session chat"))
         .open(&mut open)
         .collapsible(false)
         .fade_in(false)
@@ -1746,15 +1786,22 @@ fn render_chat_window(
                 &mut session.auto_launch_chat,
                 t(
                     locale,
-                    "Mesaj gelince otomatik aç (AutoLaunchChat)",
+                    "Yeni mesaj geldiğinde aç",
                     "Auto-open on incoming message",
                 ),
             );
             ui.separator();
             egui::ScrollArea::vertical()
-                .max_height(230.0)
+                .max_height((ui.available_height() - 52.0).max(100.0))
+                .auto_shrink([false, false])
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
+                    if session.chat_messages.is_empty() {
+                        ui.label(
+                            egui::RichText::new(t(locale, "Henüz mesaj yok.", "No messages yet."))
+                                .color(palette.text_muted),
+                        );
+                    }
                     for msg in &session.chat_messages {
                         let prefix = if msg.from_local {
                             t(locale, "Siz", "You")
@@ -1766,19 +1813,17 @@ fn render_chat_window(
                         } else {
                             palette.success
                         };
-                        ui.horizontal_wrapped(|ui| {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(prefix).strong().color(col));
                             ui.label(
                                 egui::RichText::new(&msg.timestamp)
+                                    .monospace()
                                     .size(12.0)
                                     .color(palette.text_muted),
                             );
-                            ui.label(
-                                egui::RichText::new(format!("{prefix}:"))
-                                    .strong()
-                                    .color(col),
-                            );
-                            ui.label(&msg.text);
                         });
+                        ui.label(&msg.text);
                     }
                 });
             ui.separator();
@@ -1803,6 +1848,7 @@ fn render_chat_window(
                 {
                     let text = session.chat_draft.trim().to_owned();
                     session.chat_draft.clear();
+                    resp.request_focus();
                     session.chat_messages.push(ChatMessage {
                         from_local: true,
                         text: text.clone(),
@@ -1826,365 +1872,415 @@ fn render_file_manager_window(
     actions: &mut SessionUiActions,
 ) {
     let mut open = session.file_manager.open;
-    egui::Window::new(t(
-        locale,
-        "Dosya Yöneticisi (Çift Panel)",
-        "File Manager (Dual-Pane)",
-    ))
-    .open(&mut open)
-    .collapsible(false)
-    .fade_in(false)
-    .default_size([720.0, 440.0])
-    .min_size([540.0, 340.0])
-    .max_size([1080.0, 720.0])
-    .frame(
-        egui::Frame::window(&ctx.global_style())
-            .fill(palette.card_bg)
-            .stroke(egui::Stroke::new(1.0_f32, palette.card_stroke)),
-    )
-    .show(ctx, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(
-                &mut session.file_manager.enabled,
-                t(locale, "Dosya Transferine İzin Ver", "Allow File Transfer"),
-            );
-            ui.label(
-                egui::RichText::new(t(
-                    locale,
-                    "İpucu: Yerel dosyaları pencereye sürükleyip bırakarak da yükleyebilirsiniz.",
-                    "Tip: Drag & drop files onto the window to upload directly.",
-                ))
-                .size(12.5)
-                .color(palette.text_muted),
-            );
-        });
-        if let Some(ref msg) = session.file_manager.status_message {
-            ui.label(egui::RichText::new(msg).color(palette.warning));
-        }
-        ui.separator();
-
-        ui.columns(2, |cols| {
-            // Left Pane: Local Filesystem
-            cols[0].label(
-                egui::RichText::new(t(locale, "Yerel Bilgisayar", "Local Computer"))
-                    .size(15.0)
-                    .strong()
-                    .color(palette.text_primary),
-            );
-            cols[0].horizontal(|ui| {
-                if ui
-                    .add(secondary_button(palette, "..").min_size(egui::vec2(34.0, 28.0)))
-                    .on_hover_text(t(locale, "Üst klasör", "Parent folder"))
-                    .clicked()
-                    && let Some(parent) = session.file_manager.local_dir.parent()
-                {
-                    session.file_manager.local_dir = parent.to_path_buf();
-                    session.file_manager.refresh_local();
-                }
-                if ui
-                    .add(
-                        secondary_button(palette, t(locale, "Yenile", "Refresh"))
-                            .min_size(egui::vec2(0.0, 28.0)),
-                    )
-                    .clicked()
-                {
-                    session.file_manager.refresh_local();
-                }
+    egui::Window::new(t(locale, "Dosya yöneticisi", "File manager"))
+        .open(&mut open)
+        .collapsible(false)
+        .fade_in(false)
+        .default_size([720.0, 490.0])
+        .min_size([360.0, 300.0])
+        .vscroll(true)
+        .max_size([1080.0, 720.0])
+        .frame(
+            egui::Frame::window(&ctx.global_style())
+                .fill(palette.card_bg)
+                .stroke(egui::Stroke::new(1.0_f32, palette.card_stroke)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(
+                    &mut session.file_manager.enabled,
+                    t(locale, "Dosya Transferine İzin Ver", "Allow File Transfer"),
+                );
                 ui.label(
-                    egui::RichText::new(session.file_manager.local_dir.display().to_string())
-                        .size(12.0)
-                        .monospace()
-                        .color(palette.text_secondary),
+                    egui::RichText::new(t(
+                        locale,
+                        "Yüklemek için dosyaları buraya sürükleyin.",
+                        "Drop files here to upload.",
+                    ))
+                    .size(12.5)
+                    .color(palette.text_muted),
                 );
             });
-            let mut open_local_dir = None;
-            let mut upload_path = None;
-            egui::Frame::NONE
-                .fill(palette.input_bg)
-                .stroke(egui::Stroke::new(1.0_f32, palette.border_subtle))
-                .corner_radius(egui::CornerRadius::same(4))
-                .inner_margin(egui::Margin::same(6))
-                .show(&mut cols[0], |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("fm_local_scroll")
-                        .max_height(220.0)
-                        .show(ui, |ui| {
-                            for entry in &session.file_manager.local_entries {
-                                let prefix = if entry.is_dir { "[DIR]" } else { "     " };
-                                let selected = session.file_manager.selected_local.as_ref()
-                                    == Some(&entry.path);
-                                let lbl = if entry.is_dir {
-                                    format!("{prefix} {}", entry.name)
-                                } else {
-                                    format!("{prefix} {} ({} B)", entry.name, entry.size)
-                                };
-                                let resp = ui.selectable_label(selected, lbl);
-                                if resp.clicked() {
-                                    session.file_manager.selected_local = Some(entry.path.clone());
-                                }
-                                if resp.double_clicked() {
-                                    if entry.is_dir {
-                                        open_local_dir = Some(entry.path.clone());
-                                    } else {
-                                        upload_path = Some(entry.path.clone());
-                                    }
-                                }
-                            }
-                        });
-                });
-            if let Some(dir) = open_local_dir {
-                session.file_manager.local_dir = dir;
-                session.file_manager.refresh_local();
+            if let Some(ref msg) = session.file_manager.status_message {
+                ui.label(egui::RichText::new(msg).color(palette.warning));
             }
-            cols[0].add_space(6.0);
-            if cols[0]
-                .add_enabled(
-                    session.file_manager.enabled && session.file_manager.selected_local.is_some(),
-                    primary_button(palette, t(locale, "Uzağa Yükle ->", "Upload to Remote ->"))
-                        .min_size(egui::vec2(140.0, 32.0)),
-                )
-                .clicked()
-            {
-                upload_path.clone_from(&session.file_manager.selected_local);
-            }
-            if let Some(p) = upload_path {
-                match session.file_manager.enqueue_upload(&p) {
-                    Ok(pkts) => actions.extra_inputs.extend(pkts),
-                    Err(e) => session.file_manager.status_message = Some(e),
-                }
-            }
-
-            // Right Pane: Remote Filesystem
-            cols[1].label(
-                egui::RichText::new(t(locale, "Uzak Bilgisayar", "Remote Computer"))
-                    .size(15.0)
-                    .strong()
-                    .color(palette.text_primary),
-            );
-            cols[1].horizontal(|ui| {
-                if ui
-                    .add(secondary_button(palette, "..").min_size(egui::vec2(34.0, 28.0)))
-                    .on_hover_text(t(locale, "Üst klasör", "Parent folder"))
-                    .clicked()
-                {
-                    session.file_manager.remote_dir =
-                        parent_remote(&session.file_manager.remote_dir);
-                    actions
-                        .extra_inputs
-                        .push(session.file_manager.build_list_remote());
-                }
-                if ui
-                    .add(
-                        secondary_button(palette, t(locale, "Yenile", "Refresh"))
-                            .min_size(egui::vec2(0.0, 28.0)),
-                    )
-                    .clicked()
-                {
-                    actions
-                        .extra_inputs
-                        .push(session.file_manager.build_list_remote());
-                }
-                ui.label(
-                    egui::RichText::new(&session.file_manager.remote_dir)
-                        .size(12.0)
-                        .monospace()
-                        .color(palette.text_secondary),
-                );
-            });
-            let mut open_remote_dir = None;
-            let mut download_entry = None;
-            egui::Frame::NONE
-                .fill(palette.input_bg)
-                .stroke(egui::Stroke::new(1.0_f32, palette.border_subtle))
-                .corner_radius(egui::CornerRadius::same(4))
-                .inner_margin(egui::Margin::same(6))
-                .show(&mut cols[1], |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("fm_remote_scroll")
-                        .max_height(220.0)
-                        .show(ui, |ui| {
-                            for entry in &session.file_manager.remote_entries {
-                                let prefix = if entry.is_dir { "[DIR]" } else { "     " };
-                                let selected = session.file_manager.selected_remote.as_deref()
-                                    == Some(entry.name.as_str());
-                                let lbl = if entry.is_dir {
-                                    format!("{prefix} {}", entry.name)
-                                } else {
-                                    format!("{prefix} {} ({} B)", entry.name, entry.size)
-                                };
-                                let resp = ui.selectable_label(selected, lbl);
-                                if resp.clicked() {
-                                    session.file_manager.selected_remote = Some(entry.name.clone());
-                                }
-                                if resp.double_clicked() {
-                                    if entry.is_dir {
-                                        open_remote_dir = Some(join_remote(
-                                            &session.file_manager.remote_dir,
-                                            &entry.name,
-                                        ));
-                                    } else {
-                                        download_entry = Some(entry.clone());
-                                    }
-                                }
-                            }
-                        });
-                });
-            if let Some(rdir) = open_remote_dir {
-                session.file_manager.remote_dir = rdir;
-                actions
-                    .extra_inputs
-                    .push(session.file_manager.build_list_remote());
-            }
-            cols[1].add_space(6.0);
-            cols[1].horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        session.file_manager.enabled
-                            && session.file_manager.selected_remote.is_some(),
-                        primary_button(palette, t(locale, "<- İndir", "<- Download"))
-                            .min_size(egui::vec2(100.0, 32.0)),
-                    )
-                    .clicked()
-                    && let Some(ref name) = session.file_manager.selected_remote
-                {
-                    download_entry = session
-                        .file_manager
-                        .remote_entries
-                        .iter()
-                        .find(|e| &e.name == name)
-                        .cloned();
-                }
-                ui.add_sized(
-                    [130.0, 32.0],
-                    egui::TextEdit::singleline(&mut session.file_manager.new_folder_name)
-                        .align(egui::Align2::LEFT_CENTER)
-                        .margin(egui::Margin::symmetric(8, 5))
-                        .hint_text(t(locale, "Yeni klasör", "New folder")),
-                );
-                if ui
-                    .add(secondary_button(palette, "+").min_size(egui::vec2(34.0, 32.0)))
-                    .clicked()
-                    && !session.file_manager.new_folder_name.trim().is_empty()
-                {
-                    let target = join_remote(
-                        &session.file_manager.remote_dir,
-                        session.file_manager.new_folder_name.trim(),
-                    );
-                    session.file_manager.new_folder_name.clear();
-                    actions.extra_inputs.push(SessionInput::SendFileTransfer {
-                        op: FileTransferOp::MkdirRequest,
-                        flags: 0,
-                        payload: target.into_bytes(),
-                    });
-                }
-            });
-            if let Some(ent) = download_entry {
-                match session.file_manager.enqueue_download(&ent) {
-                    Ok(pkt) => actions.extra_inputs.push(pkt),
-                    Err(e) => session.file_manager.status_message = Some(e),
-                }
-            }
-        });
-
-        // Transfer Queue with progress bars & cancel/pause/resume
-        if !session.file_manager.transfers.is_empty() {
-            ui.add_space(8.0);
             ui.separator();
-            ui.label(
-                egui::RichText::new(t(locale, "Transfer Kuyruğu", "Transfer Queue"))
-                    .strong()
-                    .color(palette.text_primary),
-            );
-            let mut cancel_id = None;
-            let mut resume_id = None;
-            for item in &mut session.file_manager.transfers {
-                ui.horizontal(|ui| {
-                    let arrow = match item.direction {
-                        TransferDirection::Upload => "UP",
-                        TransferDirection::Download => "DN",
-                    };
-                    badge_pill(ui, palette.accent_soft, palette.accent_soft_text, arrow);
-                    ui.label(&item.name);
-                    ui.add(
-                        egui::ProgressBar::new(item.progress())
-                            .fill(palette.accent_solid)
-                            .show_percentage()
-                            .desired_width(180.0),
-                    );
-                    match &item.status {
-                        TransferStatus::Active => {
-                            if ui
-                                .add(
-                                    secondary_button(palette, t(locale, "Duraklat", "Pause"))
-                                        .min_size(egui::vec2(0.0, 28.0)),
-                                )
-                                .clicked()
-                            {
-                                item.status = TransferStatus::Paused;
-                            }
-                            if ui
-                                .add(
-                                    danger_button(palette, t(locale, "İptal", "Cancel"))
-                                        .min_size(egui::vec2(0.0, 28.0)),
-                                )
-                                .clicked()
-                            {
-                                cancel_id = Some(item.id);
-                            }
-                        }
-                        TransferStatus::Paused => {
-                            if ui
-                                .add(
-                                    primary_button(palette, t(locale, "Devam", "Resume"))
-                                        .min_size(egui::vec2(0.0, 28.0)),
-                                )
-                                .clicked()
-                            {
-                                item.status = TransferStatus::Active;
-                                resume_id = Some(item.id);
-                            }
-                            if ui
-                                .add(
-                                    danger_button(palette, t(locale, "İptal", "Cancel"))
-                                        .min_size(egui::vec2(0.0, 28.0)),
-                                )
-                                .clicked()
-                            {
-                                cancel_id = Some(item.id);
-                            }
-                        }
-                        TransferStatus::Completed => {
-                            badge_pill(
-                                ui,
-                                palette.success_soft,
-                                palette.success,
-                                t(locale, "Tamamlandı", "Done"),
-                            );
-                        }
-                        TransferStatus::Cancelled => {
-                            ui.label(
-                                egui::RichText::new(t(locale, "İptal", "Cancelled"))
-                                    .color(palette.text_muted),
-                            );
-                        }
-                        TransferStatus::Failed(err) => {
-                            ui.label(egui::RichText::new(err).color(palette.danger));
-                        }
+
+            // Both panes share the remaining space, even when one directory is empty.
+            let pane_width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
+            let stacked = pane_width < 280.0;
+            let footer = if stacked { 68.0 } else { 32.0 };
+            let queue_space = if session.file_manager.transfers.is_empty() {
+                0.0
+            } else if stacked {
+                110.0
+            } else {
+                76.0
+            };
+            let list_height = (ui.available_height() - 110.0 - footer - queue_space).max(68.0);
+            ui.columns(2, |cols| {
+                // Left Pane: Local Filesystem
+                cols[0].label(
+                    egui::RichText::new(t(locale, "Yerel Bilgisayar", "Local Computer"))
+                        .size(15.0)
+                        .strong()
+                        .color(palette.text_primary),
+                );
+                cols[0].horizontal(|ui| {
+                    if ui
+                        .add(secondary_button(palette, "..").min_size(egui::vec2(34.0, 28.0)))
+                        .on_hover_text(t(locale, "Üst klasör", "Parent folder"))
+                        .clicked()
+                        && let Some(parent) = session.file_manager.local_dir.parent()
+                    {
+                        session.file_manager.local_dir = parent.to_path_buf();
+                        session.file_manager.refresh_local();
+                    }
+                    if ui
+                        .add(
+                            secondary_button(palette, t(locale, "Yenile", "Refresh"))
+                                .min_size(egui::vec2(0.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        session.file_manager.refresh_local();
                     }
                 });
+                let local = session.file_manager.local_dir.display().to_string();
+                cols[0]
+                    .add(
+                        egui::Label::new(
+                            egui::RichText::new(&local)
+                                .monospace()
+                                .color(palette.text_secondary),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&local);
+                let mut open_local_dir = None;
+                let mut upload_path = None;
+                egui::Frame::NONE
+                    .fill(palette.input_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, palette.border_subtle))
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(&mut cols[0], |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("fm_local_scroll")
+                            .auto_shrink([false, false])
+                            .max_height(list_height)
+                            .show(ui, |ui| {
+                                for entry in &session.file_manager.local_entries {
+                                    let prefix = if entry.is_dir { "[DIR]" } else { "     " };
+                                    let selected = session.file_manager.selected_local.as_ref()
+                                        == Some(&entry.path);
+                                    let lbl = if entry.is_dir {
+                                        format!("{prefix} {}", entry.name)
+                                    } else {
+                                        format!("{prefix} {} ({} B)", entry.name, entry.size)
+                                    };
+                                    let resp = ui
+                                        .add(
+                                            egui::Button::selectable(
+                                                selected,
+                                                egui::RichText::new(&lbl).monospace(),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(lbl);
+                                    if resp.clicked() {
+                                        session.file_manager.selected_local =
+                                            Some(entry.path.clone());
+                                    }
+                                    if resp.double_clicked() {
+                                        if entry.is_dir {
+                                            open_local_dir = Some(entry.path.clone());
+                                        } else {
+                                            upload_path = Some(entry.path.clone());
+                                        }
+                                    }
+                                }
+                            });
+                    });
+                if let Some(dir) = open_local_dir {
+                    session.file_manager.local_dir = dir;
+                    session.file_manager.refresh_local();
+                }
+                cols[0].add_space(6.0);
+                if cols[0]
+                    .add_enabled(
+                        session.file_manager.enabled
+                            && session.file_manager.selected_local.is_some(),
+                        primary_button(palette, t(locale, "Yükle", "Upload"))
+                            .min_size(egui::vec2(140.0, 32.0)),
+                    )
+                    .clicked()
+                {
+                    upload_path.clone_from(&session.file_manager.selected_local);
+                }
+                if let Some(p) = upload_path {
+                    match session.file_manager.enqueue_upload(&p) {
+                        Ok(pkts) => actions.extra_inputs.extend(pkts),
+                        Err(e) => session.file_manager.status_message = Some(e),
+                    }
+                }
+
+                // Right Pane: Remote Filesystem
+                cols[1].label(
+                    egui::RichText::new(t(locale, "Uzak Bilgisayar", "Remote Computer"))
+                        .size(15.0)
+                        .strong()
+                        .color(palette.text_primary),
+                );
+                cols[1].horizontal(|ui| {
+                    if ui
+                        .add(secondary_button(palette, "..").min_size(egui::vec2(34.0, 28.0)))
+                        .on_hover_text(t(locale, "Üst klasör", "Parent folder"))
+                        .clicked()
+                    {
+                        session.file_manager.remote_dir =
+                            parent_remote(&session.file_manager.remote_dir);
+                        actions
+                            .extra_inputs
+                            .push(session.file_manager.build_list_remote());
+                    }
+                    if ui
+                        .add(
+                            secondary_button(palette, t(locale, "Yenile", "Refresh"))
+                                .min_size(egui::vec2(0.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        actions
+                            .extra_inputs
+                            .push(session.file_manager.build_list_remote());
+                    }
+                });
+                let remote = &session.file_manager.remote_dir;
+                cols[1]
+                    .add(
+                        egui::Label::new(
+                            egui::RichText::new(remote)
+                                .monospace()
+                                .color(palette.text_secondary),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(remote);
+                let mut open_remote_dir = None;
+                let mut download_entry = None;
+                egui::Frame::NONE
+                    .fill(palette.input_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, palette.border_subtle))
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(&mut cols[1], |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("fm_remote_scroll")
+                            .auto_shrink([false, false])
+                            .max_height(list_height)
+                            .show(ui, |ui| {
+                                for entry in &session.file_manager.remote_entries {
+                                    let prefix = if entry.is_dir { "[DIR]" } else { "     " };
+                                    let selected = session.file_manager.selected_remote.as_deref()
+                                        == Some(entry.name.as_str());
+                                    let lbl = if entry.is_dir {
+                                        format!("{prefix} {}", entry.name)
+                                    } else {
+                                        format!("{prefix} {} ({} B)", entry.name, entry.size)
+                                    };
+                                    let resp = ui
+                                        .add(
+                                            egui::Button::selectable(
+                                                selected,
+                                                egui::RichText::new(&lbl).monospace(),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(lbl);
+                                    if resp.clicked() {
+                                        session.file_manager.selected_remote =
+                                            Some(entry.name.clone());
+                                    }
+                                    if resp.double_clicked() {
+                                        if entry.is_dir {
+                                            open_remote_dir = Some(join_remote(
+                                                &session.file_manager.remote_dir,
+                                                &entry.name,
+                                            ));
+                                        } else {
+                                            download_entry = Some(entry.clone());
+                                        }
+                                    }
+                                }
+                            });
+                    });
+                if let Some(rdir) = open_remote_dir {
+                    session.file_manager.remote_dir = rdir;
+                    actions
+                        .extra_inputs
+                        .push(session.file_manager.build_list_remote());
+                }
+                cols[1].add_space(6.0);
+                cols[1].horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            session.file_manager.enabled
+                                && session.file_manager.selected_remote.is_some(),
+                            primary_button(palette, t(locale, "İndir", "Download")).min_size(
+                                egui::vec2(if stacked { pane_width } else { 100.0 }, 32.0),
+                            ),
+                        )
+                        .clicked()
+                        && let Some(ref name) = session.file_manager.selected_remote
+                    {
+                        download_entry = session
+                            .file_manager
+                            .remote_entries
+                            .iter()
+                            .find(|e| &e.name == name)
+                            .cloned();
+                    }
+                    ui.add_sized(
+                        [if stacked { pane_width - 40.0 } else { 130.0 }, 32.0],
+                        egui::TextEdit::singleline(&mut session.file_manager.new_folder_name)
+                            .align(egui::Align2::LEFT_CENTER)
+                            .margin(egui::Margin::symmetric(8, 5))
+                            .hint_text(t(locale, "Yeni klasör", "New folder")),
+                    );
+                    if ui
+                        .add(secondary_button(palette, "+").min_size(egui::vec2(34.0, 32.0)))
+                        .clicked()
+                        && !session.file_manager.new_folder_name.trim().is_empty()
+                    {
+                        let target = join_remote(
+                            &session.file_manager.remote_dir,
+                            session.file_manager.new_folder_name.trim(),
+                        );
+                        session.file_manager.new_folder_name.clear();
+                        actions.extra_inputs.push(SessionInput::SendFileTransfer {
+                            op: FileTransferOp::MkdirRequest,
+                            flags: 0,
+                            payload: target.into_bytes(),
+                        });
+                    }
+                });
+                if let Some(ent) = download_entry {
+                    match session.file_manager.enqueue_download(&ent) {
+                        Ok(pkt) => actions.extra_inputs.push(pkt),
+                        Err(e) => session.file_manager.status_message = Some(e),
+                    }
+                }
+            });
+
+            // Transfer Queue with progress bars & cancel/pause/resume
+            if !session.file_manager.transfers.is_empty() {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(t(locale, "Transfer Kuyruğu", "Transfer Queue"))
+                        .strong()
+                        .color(palette.text_primary),
+                );
+                let mut cancel_id = None;
+                let mut resume_id = None;
+                for item in &mut session.file_manager.transfers {
+                    ui.horizontal_wrapped(|ui| {
+                        let arrow = match item.direction {
+                            TransferDirection::Upload => "UP",
+                            TransferDirection::Download => "DN",
+                        };
+                        badge_pill(ui, palette.accent_soft, palette.accent_soft_text, arrow);
+                        let name_width = (ui.max_rect().width()
+                            - if stacked { 184.0 } else { 390.0 })
+                        .max(100.0);
+                        ui.add_sized([name_width, 24.0], egui::Label::new(&item.name).truncate())
+                            .on_hover_text(&item.name);
+                        ui.add(
+                            egui::ProgressBar::new(item.progress())
+                                .fill(palette.accent_solid)
+                                .show_percentage()
+                                .desired_width(if stacked { 130.0 } else { 180.0 }),
+                        );
+                        match &item.status {
+                            TransferStatus::Active => {
+                                if ui
+                                    .add(
+                                        secondary_button(palette, t(locale, "Duraklat", "Pause"))
+                                            .min_size(egui::vec2(0.0, 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    item.status = TransferStatus::Paused;
+                                }
+                                if ui
+                                    .add(
+                                        danger_button(palette, t(locale, "İptal", "Cancel"))
+                                            .min_size(egui::vec2(0.0, 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    cancel_id = Some(item.id);
+                                }
+                            }
+                            TransferStatus::Paused => {
+                                if ui
+                                    .add(
+                                        primary_button(palette, t(locale, "Devam", "Resume"))
+                                            .min_size(egui::vec2(0.0, 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    item.status = TransferStatus::Active;
+                                    resume_id = Some(item.id);
+                                }
+                                if ui
+                                    .add(
+                                        danger_button(palette, t(locale, "İptal", "Cancel"))
+                                            .min_size(egui::vec2(0.0, 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    cancel_id = Some(item.id);
+                                }
+                            }
+                            TransferStatus::Completed => {
+                                badge_pill(
+                                    ui,
+                                    palette.success_soft,
+                                    palette.success,
+                                    t(locale, "Tamamlandı", "Done"),
+                                );
+                            }
+                            TransferStatus::Cancelled => {
+                                ui.label(
+                                    egui::RichText::new(t(locale, "İptal", "Cancelled"))
+                                        .color(palette.text_muted),
+                                );
+                            }
+                            TransferStatus::Failed(err) => {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(err).color(palette.danger),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
+                    });
+                }
+                if let Some(id) = cancel_id {
+                    actions
+                        .extra_inputs
+                        .push(session.file_manager.cancel_transfer(id));
+                }
+                if let Some(id) = resume_id
+                    && let Ok(Some(pkt)) = session.file_manager.pump_upload_chunk(id)
+                {
+                    actions.extra_inputs.push(pkt);
+                }
             }
-            if let Some(id) = cancel_id {
-                actions
-                    .extra_inputs
-                    .push(session.file_manager.cancel_transfer(id));
-            }
-            if let Some(id) = resume_id
-                && let Ok(Some(pkt)) = session.file_manager.pump_upload_chunk(id)
-            {
-                actions.extra_inputs.push(pkt);
-            }
-        }
-    });
+        });
     session.file_manager.open = open;
 }
 
@@ -2355,33 +2451,25 @@ fn render_print_queue_modal(
                     .color(palette.text_muted),
                 );
             } else {
-                egui::ScrollArea::vertical()
-                    .max_height(200.0)
-                    .show(ui, |ui| {
-                        for job in &session.printing.jobs {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "#{} {} [{} • {} B] — {:?}",
-                                        job.id,
-                                        job.document_name,
-                                        job.format,
-                                        job.size_bytes,
-                                        job.status
-                                    ))
-                                    .size(12.0),
-                                );
-                                if job.status == PrintJobStatus::Ready {
-                                    if ui.button(t(locale, "Yazdır", "Print")).clicked() {
-                                        print_id = Some(job.id);
-                                    }
-                                    if ui.button(t(locale, "İptal", "Cancel")).clicked() {
-                                        cancel_id = Some(job.id);
-                                    }
-                                }
-                            });
+                for job in &session.printing.jobs {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "#{} {} [{} • {} B] — {:?}",
+                                job.id, job.document_name, job.format, job.size_bytes, job.status
+                            ))
+                            .size(12.0),
+                        );
+                        if job.status == PrintJobStatus::Ready {
+                            if ui.button(t(locale, "Yazdır", "Print")).clicked() {
+                                print_id = Some(job.id);
+                            }
+                            if ui.button(t(locale, "İptal", "Cancel")).clicked() {
+                                cancel_id = Some(job.id);
+                            }
                         }
                     });
+                }
             }
             if let Some(id) = print_id {
                 session.printing.print_job(id);

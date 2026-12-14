@@ -387,197 +387,182 @@ pub fn render_inbound_panel(
 ) -> InboundPanelActions {
     let mut actions = InboundPanelActions::default();
 
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        // Header row with Start / Stop CTA
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
+    egui::ScrollArea::vertical()
+        .id_salt("local_server")
+        .show(ui, |ui| {
+            // Header row with Start / Stop CTA
+            ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(t(
-                        locale,
-                        "Bu Cihaz — Gelen VNC Sunucusu",
-                        "This Device — Inbound VNC Server",
-                    ))
-                    .size(18.0)
-                    .strong()
-                    .color(pal.text_primary),
+                    egui::RichText::new(t(locale, "VNC sunucusu", "VNC server"))
+                        .size(19.0)
+                        .strong(),
                 );
-                ui.label(
-                    egui::RichText::new(t(
-                        locale,
-                        "Diğer VNC istemcilerinin bu bilgisayara şifreli (VeNCrypt TLS 1.3 / RA256) bağlanmasını yönetin.",
-                        "Allow other VNC viewers to connect securely to this computer (VeNCrypt TLS 1.3 / RA256).",
-                    ))
-                    .size(12.5)
-                    .color(pal.text_muted),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if state.is_running() {
-                    if ui
-                        .add(
-                            danger_button(pal, t(locale, "Sunucuyu Durdur", "Stop Server"))
-                                .min_size(egui::vec2(124.0, 28.0)),
-                        )
-                        .clicked()
-                    {
-                        actions.stop_server = true;
-                    }
-                    ui.add_space(8.0);
-                    badge_pill(
-                        ui,
-                        pal.success_soft,
-                        pal.success,
-                        t(locale, "ÇALIŞIYOR", "RUNNING"),
-                    );
-                } else {
-                    if ui
-                        .add(
-                            primary_button(pal, t(locale, "Sunucuyu Başlat", "Start Server"))
-                                .min_size(egui::vec2(124.0, 28.0)),
-                        )
-                        .clicked()
-                    {
-                        actions.start_server = true;
-                    }
-                    ui.add_space(8.0);
-                    badge_pill(
-                        ui,
-                        pal.card_bg,
-                        pal.text_muted,
-                        t(locale, "DURDURULDU", "STOPPED"),
-                    );
-                }
-            });
-        });
-
-        ui.add_space(12.0);
-        paint_hairline(ui, pal.border_subtle);
-        ui.add_space(12.0);
-
-        if let Some(ref err) = state.last_error {
-            egui::Frame::NONE
-                .fill(pal.danger_soft)
-                .stroke(egui::Stroke::new(1.0_f32, pal.danger))
-                .corner_radius(egui::CornerRadius::same(5))
-                .inner_margin(egui::Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    ui.label(egui::RichText::new(err).color(pal.danger).strong());
-                });
-            ui.add_space(10.0);
-        }
-
-        // Live status card when running
-        if let Some(addr) = state.bound_address() {
-            egui::Frame::NONE
-                .fill(pal.card_bg)
-                .stroke(egui::Stroke::new(1.0_f32, pal.success))
-                .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(egui::Margin::same(14))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        paint_status_dot(
-                            ui,
-                            pal.success,
-                            t(locale, "Dinleniyor", "Listening"),
-                        );
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} {addr}",
-                                t(locale, "Dinlenen Adres:", "Listening on:")
-                            ))
-                            .strong()
-                            .color(pal.text_primary),
-                        );
-                        ui.add_space(12.0);
-                        badge_pill(
-                            ui,
-                            pal.accent_soft,
-                            pal.accent,
-                            &format!(
-                                "{}: {}",
-                                t(locale, "İzleyici", "Viewers"),
-                                state.active_viewer_count()
-                            ),
-                        );
-                    });
-                    if let Some(fp) = state.tls_fingerprint() {
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                egui::RichText::new("TLS SHA-256:")
-                                    .size(12.0)
-                                    .color(pal.text_muted),
-                            );
-                            ui.label(
-                                egui::RichText::new(fp)
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(pal.text_secondary),
-                            );
-                        });
-                    }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if state.is_running() {
                         if ui
                             .add(
-                                secondary_button(
-                                    pal,
-                                    t(
-                                        locale,
-                                        "Tek Seferlik Kod Üret (Code Connect)",
-                                        "Generate One-Time Code",
-                                    ),
-                                )
-                                .min_size(egui::vec2(0.0, 28.0)),
+                                danger_button(pal, t(locale, "Sunucuyu Durdur", "Stop Server"))
+                                    .min_size(egui::vec2(124.0, 28.0)),
                             )
                             .clicked()
                         {
-                            actions.generate_code = true;
+                            actions.stop_server = true;
                         }
-                        if let Some(ref code) = state.active_code_connect {
-                            ui.add_space(8.0);
-                            badge_pill(ui, pal.accent_soft, pal.accent, code);
+                        ui.add_space(8.0);
+                        badge_pill(
+                            ui,
+                            pal.success_soft,
+                            pal.success,
+                            t(locale, "Açık", "Running"),
+                        );
+                    } else {
+                        if ui
+                            .add(
+                                primary_button(pal, t(locale, "Sunucuyu Başlat", "Start Server"))
+                                    .min_size(egui::vec2(124.0, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            actions.start_server = true;
                         }
-                    });
+                        ui.add_space(8.0);
+                        badge_pill(
+                            ui,
+                            pal.card_bg,
+                            pal.text_muted,
+                            t(locale, "Kapalı", "Stopped"),
+                        );
+                    }
                 });
-            ui.add_space(12.0);
-        }
+            });
 
-        // Configuration card (editable while stopped; privacy editable live)
-        let editable = !state.is_running();
-        egui::Frame::NONE
-            .fill(pal.card_bg)
-            .stroke(egui::Stroke::new(1.0_f32, pal.border_subtle))
-            .corner_radius(egui::CornerRadius::same(6))
-            .inner_margin(egui::Margin::same(14))
-            .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(t(
+                    locale,
+                    "Bu bilgisayara kimlerin bağlanabileceğini ve erişim düzeyini yönetin.",
+                    "Manage who can connect to this computer and what they can do.",
+                ))
+                .color(pal.text_secondary),
+            );
+            ui.add_space(12.0);
+            paint_hairline(ui, pal.border_subtle);
+            ui.add_space(12.0);
+
+            if let Some(ref err) = state.last_error {
+                egui::Frame::NONE
+                    .fill(pal.danger_soft)
+                    .stroke(egui::Stroke::new(1.0_f32, pal.danger))
+                    .corner_radius(egui::CornerRadius::same(5))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(err).color(pal.danger).strong());
+                    });
+                ui.add_space(10.0);
+            }
+
+            // Live status card when running
+            if let Some(addr) = state.bound_address() {
+                egui::Frame::NONE
+                    .fill(pal.card_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, pal.success))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            paint_status_dot(ui, pal.success, t(locale, "Dinleniyor", "Listening"));
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} {addr}",
+                                    t(locale, "Dinlenen Adres:", "Listening on:")
+                                ))
+                                .monospace()
+                                .strong()
+                                .color(pal.text_primary),
+                            );
+                            ui.add_space(12.0);
+                            badge_pill(
+                                ui,
+                                pal.accent_soft,
+                                pal.accent,
+                                &format!(
+                                    "{}: {}",
+                                    t(locale, "İzleyici", "Viewers"),
+                                    state.active_viewer_count()
+                                ),
+                            );
+                        });
+                        if let Some(fp) = state.tls_fingerprint() {
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new("TLS SHA-256:")
+                                        .size(12.0)
+                                        .color(pal.text_muted),
+                                );
+                                ui.label(
+                                    egui::RichText::new(fp)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(pal.text_secondary),
+                                );
+                            });
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add(
+                                    secondary_button(
+                                        pal,
+                                        t(
+                                            locale,
+                                            "Tek kullanımlık kod üret",
+                                            "Generate One-Time Code",
+                                        ),
+                                    )
+                                    .min_size(egui::vec2(0.0, 28.0)),
+                                )
+                                .clicked()
+                            {
+                                actions.generate_code = true;
+                            }
+                            if let Some(ref code) = state.active_code_connect {
+                                ui.add_space(8.0);
+                                badge_pill(ui, pal.accent_soft, pal.accent, code);
+                            }
+                        });
+                    });
+                ui.add_space(12.0);
+            }
+
+            // Configuration is locked during a session; privacy controls stay live.
+            let editable = !state.is_running();
+            egui::Frame::NONE.show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(
-                    egui::RichText::new(t(
-                        locale,
-                        "Sunucu & Güvenlik Ayarları",
-                        "Server & Security Settings",
-                    ))
-                    .size(14.0)
-                    .strong()
-                    .color(pal.text_primary),
+                    egui::RichText::new(t(locale, "Erişim ve güvenlik", "Access and security"))
+                        .size(14.0)
+                        .strong()
+                        .color(pal.text_primary),
                 );
                 ui.add_space(8.0);
 
                 ui.add_enabled_ui(editable, |ui| {
+                    let field_width = (ui.available_width() - 148.0).clamp(140.0, 320.0);
                     egui::Grid::new("inbound_settings_grid")
                         .num_columns(2)
                         .spacing([12.0, 8.0])
                         .show(ui, |ui| {
                             ui.label(t(locale, "Dinleme Adresi:", "Bind Address:"));
                             ui.add_sized(
-                                [240.0, 28.0],
-                                egui::TextEdit::singleline(&mut state.bind_addr),
+                                [field_width, 30.0],
+                                egui::TextEdit::singleline(&mut state.bind_addr)
+                                    .font(egui::TextStyle::Monospace),
                             );
                             ui.end_row();
 
                             ui.label(t(locale, "Masaüstü Adı:", "Desktop Name:"));
                             ui.add_sized(
-                                [240.0, 28.0],
+                                [field_width, 30.0],
                                 egui::TextEdit::singleline(&mut state.desktop_name),
                             );
                             ui.end_row();
@@ -585,7 +570,7 @@ pub fn render_inbound_panel(
                             ui.label(t(locale, "Erişim Parolası:", "Access Password:"));
                             ui.horizontal(|ui| {
                                 ui.add_sized(
-                                    [190.0, 28.0],
+                                    [field_width - 72.0, 30.0],
                                     egui::TextEdit::singleline(&mut state.password)
                                         .password(!state.show_password)
                                         .hint_text(t(
@@ -604,26 +589,24 @@ pub fn render_inbound_panel(
                                 }
                             });
                             ui.end_row();
-
-                            ui.label(t(locale, "Varsayılan Rol (RBAC):", "Default Role (RBAC):"));
-                            ui.horizontal(|ui| {
-                                for (role, lbl) in [
-                                    (Role::Admin, t(locale, "Yönetici", "Admin")),
-                                    (Role::Standard, t(locale, "Standart", "Standard")),
-                                    (Role::ViewOnly, t(locale, "Sadece İzle", "ViewOnly")),
-                                    (Role::InputOnly, t(locale, "Sadece Girdi", "InputOnly")),
-                                ] {
-                                    if ui
-                                        .add(pill_toggle(pal, state.default_role == role, lbl))
-                                        .clicked()
-                                    {
-                                        state.default_role = role;
-                                    }
-                                }
-                            });
-                            ui.end_row();
                         });
-
+                    ui.add_space(8.0);
+                    ui.label(t(locale, "Varsayılan rol (RBAC)", "Default role (RBAC)"));
+                    ui.horizontal_wrapped(|ui| {
+                        for (role, lbl) in [
+                            (Role::Admin, t(locale, "Yönetici", "Admin")),
+                            (Role::Standard, t(locale, "Standart", "Standard")),
+                            (Role::ViewOnly, t(locale, "Sadece İzle", "ViewOnly")),
+                            (Role::InputOnly, t(locale, "Sadece Girdi", "InputOnly")),
+                        ] {
+                            if ui
+                                .add(pill_toggle(pal, state.default_role == role, lbl))
+                                .clicked()
+                            {
+                                state.default_role = role;
+                            }
+                        }
+                    });
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut state.enable_vencrypt_tls, "VeNCrypt TLS 1.3");
@@ -648,14 +631,10 @@ pub fn render_inbound_panel(
                 ui.add_space(8.0);
 
                 ui.label(
-                    egui::RichText::new(t(
-                        locale,
-                        "Gizlilik Modu (Privacy Mode)",
-                        "Privacy Mode",
-                    ))
-                    .size(13.5)
-                    .strong()
-                    .color(pal.text_primary),
+                    egui::RichText::new(t(locale, "Gizlilik modu", "Privacy Mode"))
+                        .size(13.5)
+                        .strong()
+                        .color(pal.text_primary),
                 );
                 ui.add_space(4.0);
                 let mut priv_changed = false;
@@ -681,7 +660,7 @@ pub fn render_inbound_panel(
                         )
                         .changed();
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(t(
                         locale,
                         "Özel Karartma Görseli (.jpg/.jpeg):",
@@ -698,78 +677,72 @@ pub fn render_inbound_panel(
                 }
             });
 
-        ui.add_space(12.0);
+            ui.add_space(12.0);
 
-        // Connected viewers + recent server event log
-        egui::Frame::NONE
-            .fill(pal.card_bg)
-            .stroke(egui::Stroke::new(1.0_f32, pal.border_subtle))
-            .corner_radius(egui::CornerRadius::same(6))
-            .inner_margin(egui::Margin::same(14))
-            .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(t(
-                        locale,
-                        "Bağlı İzleyiciler ve Olay Günlüğü",
-                        "Connected Viewers & Event Log",
-                    ))
-                    .size(14.0)
-                    .strong()
-                    .color(pal.text_primary),
-                );
-                ui.add_space(6.0);
-                if state.connected_viewers.is_empty() {
+            // Connected viewers + recent server event log
+            egui::Frame::NONE
+                .fill(pal.input_bg)
+                .stroke(egui::Stroke::new(1.0_f32, pal.border_subtle))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.label(
                         egui::RichText::new(t(
                             locale,
-                            "Şu an bağlı uzak izleyici yok.",
-                            "No remote viewers currently connected.",
+                            "İzleyiciler ve olay günlüğü",
+                            "Viewers and event log",
                         ))
-                        .size(12.5)
-                        .color(pal.text_muted),
+                        .size(14.0)
+                        .strong()
+                        .color(pal.text_primary),
                     );
-                } else {
-                    for v in &state.connected_viewers {
-                        ui.horizontal(|ui| {
-                            paint_status_dot(
-                                ui,
-                                pal.success,
-                                t(locale, "Bağlı", "Connected"),
-                            );
-                            let user_suffix = v
-                                .username
-                                .as_deref()
-                                .map(|u| format!(" [{u}]"))
-                                .unwrap_or_default();
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "#{} {}{user_suffix} ({:?}) — {}",
-                                    v.connection_id,
-                                    v.peer,
-                                    v.role,
-                                    v.security_detail
-                                ))
-                                .size(12.5)
-                                .color(pal.text_primary),
-                            );
-                        });
-                    }
-                }
-                if !state.event_log.is_empty() {
-                    ui.add_space(8.0);
-                    paint_hairline(ui, pal.border_subtle);
                     ui.add_space(6.0);
-                    for line in state.event_log.iter().take(8) {
+                    if state.connected_viewers.is_empty() {
                         ui.label(
-                            egui::RichText::new(line)
-                                .monospace()
-                                .size(11.5)
-                                .color(pal.text_secondary),
+                            egui::RichText::new(t(
+                                locale,
+                                "Şu an bağlı uzak izleyici yok.",
+                                "No remote viewers currently connected.",
+                            ))
+                            .size(12.5)
+                            .color(pal.text_muted),
                         );
+                    } else {
+                        for v in &state.connected_viewers {
+                            ui.horizontal(|ui| {
+                                paint_status_dot(ui, pal.success, t(locale, "Bağlı", "Connected"));
+                                let user_suffix = v
+                                    .username
+                                    .as_deref()
+                                    .map(|u| format!(" [{u}]"))
+                                    .unwrap_or_default();
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "#{} {}{user_suffix} ({:?}) — {}",
+                                        v.connection_id, v.peer, v.role, v.security_detail
+                                    ))
+                                    .size(12.5)
+                                    .color(pal.text_primary),
+                                );
+                            });
+                        }
                     }
-                }
-            });
-    });
+                    if !state.event_log.is_empty() {
+                        ui.add_space(8.0);
+                        paint_hairline(ui, pal.border_subtle);
+                        ui.add_space(6.0);
+                        for line in state.event_log.iter().take(8) {
+                            ui.label(
+                                egui::RichText::new(line)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(pal.text_secondary),
+                            );
+                        }
+                    }
+                });
+        });
 
     actions
 }

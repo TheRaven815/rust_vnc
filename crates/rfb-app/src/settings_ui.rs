@@ -1,5 +1,4 @@
-//! Standalone popup dialogs for Application Settings (Language, Theme, Default Connection,
-//! System & Maintenance Tools) and About (`RustVNC Viewer`).
+//! Native Settings window content and the About dialog (`RustVNC Viewer`).
 
 use rfb_config::AppPaths;
 use rfb_core::branding;
@@ -23,7 +22,7 @@ const DEVELOPER_NAME: &str = "Enes Eliağır";
 /// Repository HTTPS URL opened from the About dialog.
 const GITHUB_REPO_URL: &str = "https://github.com/TheRaven815/rust_vnc";
 
-/// Active category tab inside the Settings popup dialog.
+/// Active category tab inside the Settings window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SettingsTab {
     /// Language and appearance theme.
@@ -47,19 +46,21 @@ impl SettingsTab {
     }
 }
 
-/// Interactive state for the Settings workspace.
+/// Interactive state for the Settings window.
 #[derive(Debug, Default)]
 pub struct SettingsDialogState {
-    /// Whether the Settings workspace is currently open.
-    pub open: bool,
     /// Active category inside Settings.
     pub tab: SettingsTab,
+    /// About was opened from this window.
+    pub about_open: bool,
 }
 
 /// Actions emitted by one frame of the Settings popup window.
 #[derive(Debug, Default, Clone, Copy)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct SettingsActions {
+    /// Close only the Settings window.
+    pub close: bool,
     /// Selected a new UI locale.
     pub set_locale: Option<Locale>,
     /// Selected a new theme preference.
@@ -76,8 +77,6 @@ pub struct SettingsActions {
     pub export_diagnostics_zip: bool,
     /// Clear cached desktop preview thumbnails from SQLite.
     pub clear_thumbnails: bool,
-    /// Open the About popup window.
-    pub open_about: bool,
 }
 
 /// Actions emitted by one frame of the About popup window.
@@ -105,7 +104,7 @@ pub struct SettingsView<'a> {
     pub update_available_version: Option<&'a str>,
 }
 
-/// Renders Settings in the main window, below the session tab strip.
+/// Renders the contents of the independent Settings window.
 pub fn render_settings_page(
     root_ui: &mut egui::Ui,
     state: &mut SettingsDialogState,
@@ -113,21 +112,17 @@ pub fn render_settings_page(
     view: &SettingsView<'_>,
 ) -> SettingsActions {
     let mut actions = SettingsActions::default();
-    if !state.open {
-        return actions;
-    }
-
     let loc = view.locale;
     let pal = view.palette;
     egui::Panel::top("settings_header")
         .frame(
             egui::Frame::NONE
                 .fill(pal.topbar_bg)
-                .inner_margin(egui::Margin::symmetric(12, 4)),
+                .inner_margin(egui::Margin::symmetric(16, 7)),
         )
         .show(root_ui, |ui| {
             ui.horizontal(|ui| {
-                heading(ui, pal, tr(loc, TextKey::SettingsTitle), 14.0);
+                heading(ui, pal, tr(loc, TextKey::SettingsTitle), 18.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add(
@@ -136,7 +131,7 @@ pub fn render_settings_page(
                         )
                         .clicked()
                     {
-                        state.open = false;
+                        actions.close = true;
                     }
                     if ui
                         .add(
@@ -145,30 +140,29 @@ pub fn render_settings_page(
                         )
                         .clicked()
                     {
-                        actions.open_about = true;
-                        state.open = false;
+                        state.about_open = true;
                     }
                 });
             });
         });
 
-    let use_sidebar = root_ui.available_width() >= 540.0;
-    let category_frame = egui::Frame::NONE
-        .fill(pal.sidebar_bg)
-        .inner_margin(egui::Margin::same(8));
-    if use_sidebar {
-        egui::Panel::left("settings_navigation")
-            .exact_size(180.0)
-            .resizable(false)
-            .frame(category_frame)
-            .show(root_ui, |ui| render_category_buttons(ui, state, view, true));
-    } else {
-        egui::Panel::top("settings_navigation_compact")
-            .frame(category_frame)
-            .show(root_ui, |ui| {
-                ui.horizontal_wrapped(|ui| render_category_buttons(ui, state, view, false));
+    egui::Panel::top("settings_navigation")
+        .frame(
+            egui::Frame::NONE
+                .fill(pal.canvas_bg)
+                .inner_margin(egui::Margin::symmetric(16, 9)),
+        )
+        .show(root_ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for tab in SettingsTab::ALL {
+                    if crate::theme::board_tab(ui, pal, state.tab == tab, tr(loc, tab.label()))
+                        .clicked()
+                    {
+                        state.tab = tab;
+                    }
+                }
             });
-    }
+        });
     egui::CentralPanel::default()
         .frame(
             egui::Frame::NONE
@@ -176,30 +170,13 @@ pub fn render_settings_page(
                 .inner_margin(egui::Margin::symmetric(16, 12)),
         )
         .show(root_ui, |ui| {
-            render_category(ui, state.tab, defaults, view, &mut actions);
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(ui.available_width().min(760.0));
+                ui.vertical(|ui| render_category(ui, state.tab, defaults, view, &mut actions));
+            });
         });
 
     actions
-}
-
-fn render_category_buttons(
-    ui: &mut egui::Ui,
-    state: &mut SettingsDialogState,
-    view: &SettingsView<'_>,
-    sidebar: bool,
-) {
-    for tab in SettingsTab::ALL {
-        let selected = state.tab == tab;
-        let label = tr(view.locale, tab.label());
-        let response = if sidebar {
-            crate::theme::navigation_row(ui, view.palette, selected, label, None)
-        } else {
-            ui.add(toolbar_toggle(view.palette, selected, label).min_size(egui::vec2(0.0, 27.0)))
-        };
-        if response.clicked() {
-            state.tab = tab;
-        }
-    }
 }
 
 fn render_category(
@@ -209,18 +186,18 @@ fn render_category(
     view: &SettingsView<'_>,
     actions: &mut SettingsActions,
 ) {
-    let width = ui.available_width().min(760.0);
-    egui::ScrollArea::vertical().id_salt(tab).show(ui, |ui| {
-        ui.set_width(width);
-        ui.spacing_mut().item_spacing.x = 8.0;
-        heading(ui, view.palette, tr(view.locale, tab.label()), 20.0);
-        ui.add_space(10.0);
-        match tab {
-            SettingsTab::General => render_general_tab(ui, view, actions),
-            SettingsTab::Connection => render_connection_tab(ui, defaults, view, actions),
-            SettingsTab::System => render_system_tab(ui, view, actions),
-        }
-    });
+    egui::ScrollArea::vertical()
+        .id_salt(tab)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.add_space(6.0);
+            match tab {
+                SettingsTab::General => render_general_tab(ui, view, actions),
+                SettingsTab::Connection => render_connection_tab(ui, defaults, view, actions),
+                SettingsTab::System => render_system_tab(ui, view, actions),
+            }
+        });
 }
 
 fn heading(ui: &mut egui::Ui, pal: &AppPalette, title: &str, size: f32) -> egui::Response {
@@ -241,9 +218,9 @@ fn description(ui: &mut egui::Ui, pal: &AppPalette, text: &str) {
 }
 
 fn row_divider(ui: &mut egui::Ui, pal: &AppPalette) {
-    ui.add_space(3.0);
+    ui.add_space(8.0);
     paint_hairline(ui, pal.border_subtle);
-    ui.add_space(3.0);
+    ui.add_space(8.0);
 }
 
 fn render_general_tab(ui: &mut egui::Ui, view: &SettingsView<'_>, actions: &mut SettingsActions) {
@@ -465,7 +442,15 @@ fn connection_field(
     label: &str,
     control: impl FnOnce(&mut egui::Ui, f32) -> egui::Response,
 ) -> bool {
-    let changed = setting_row(ui, 224.0, |ui| heading(ui, pal, label, 13.0), control).changed();
+    // Leave room for the label, then use spare width for long localized presets.
+    let control_width = (ui.available_width() - 156.0).clamp(224.0, 340.0);
+    let changed = setting_row(
+        ui,
+        control_width,
+        |ui| heading(ui, pal, label, 13.0),
+        control,
+    )
+    .changed();
     row_divider(ui, pal);
     changed
 }
@@ -672,6 +657,7 @@ pub fn render_about_modal(
                     ui.set_width(ui.available_width());
                     egui::Grid::new("about_info_grid")
                         .num_columns(2)
+                        .max_col_width(ui.available_width())
                         .spacing([16.0, 7.0])
                         .show(ui, |ui| {
                             ui.label(
