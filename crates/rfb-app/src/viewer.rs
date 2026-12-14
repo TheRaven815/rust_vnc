@@ -370,6 +370,66 @@ struct GpuShared {
     queue: wgpu::Queue,
 }
 
+impl GpuShared {
+    fn initialize(
+        event_loop: &ActiveEventLoop,
+        rt_handle: &RuntimeHandle,
+        window: &Arc<Window>,
+    ) -> Result<(Self, wgpu::Surface<'static>), String> {
+        let try_backends = |backends| {
+            let mut descriptor = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
+                event_loop.owned_display_handle(),
+            ));
+            descriptor.backends = backends;
+            let instance = wgpu::Instance::new(descriptor);
+            let surface = instance
+                .create_surface(Arc::clone(window))
+                .map_err(|e| format!("failed to create wgpu surface: {e}"))?;
+            let adapter = rt_handle
+                .block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: false,
+                    apply_limit_buckets: false,
+                }))
+                .map_err(|e| format!("no compatible GPU adapter found: {e}"))?;
+            let (device, queue) = rt_handle
+                .block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .map_err(|e| format!("failed to request GPU device: {e}"))?;
+            let gpu = Self {
+                instance,
+                adapter,
+                device,
+                queue,
+            };
+            Ok((gpu, surface))
+        };
+
+        let available = wgpu::Instance::enabled_backend_features();
+        if let Some(requested) = wgpu::Backends::from_env().filter(|b| b.intersects(available)) {
+            return try_backends(requested);
+        }
+        // Avoid probing the Vulkan loader on Windows when native DX12 is available.
+        // Let wgpu compare all adapters if DX12 offers only software rendering.
+        #[cfg(windows)]
+        if available.contains(wgpu::Backends::DX12) {
+            match try_backends(wgpu::Backends::DX12) {
+                Ok((gpu, surface))
+                    if gpu.adapter.get_info().device_type != wgpu::DeviceType::Cpu =>
+                {
+                    return Ok((gpu, surface));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::debug!(target: "Viewer", %err, "DX12 unavailable, trying other GPU backends");
+                    return try_backends(available - wgpu::Backends::DX12);
+                }
+            }
+        }
+        try_backends(available)
+    }
+}
+
 struct FbTexture {
     texture: wgpu::Texture,
     id: egui::TextureId,
@@ -406,31 +466,10 @@ impl WindowSurface {
                 .create_surface(Arc::clone(&window))
                 .map_err(|e| format!("failed to create wgpu surface: {e}"))?
         } else {
-            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
-                Box::new(event_loop.owned_display_handle()),
-            ));
-            let surface = instance
-                .create_surface(Arc::clone(&window))
-                .map_err(|e| format!("failed to create wgpu surface: {e}"))?;
-            let adapter = rt_handle
-                .block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::HighPerformance,
-                    compatible_surface: Some(&surface),
-                    force_fallback_adapter: false,
-                    apply_limit_buckets: false,
-                }))
-                .map_err(|e| format!("no compatible GPU adapter found: {e}"))?;
-            let adapter_info = adapter.get_info();
+            let (gpu, surface) = GpuShared::initialize(event_loop, rt_handle, &window)?;
+            let adapter_info = gpu.adapter.get_info();
             tracing::debug!(target: "Viewer", adapter = %adapter_info.name, backend = ?adapter_info.backend, "Selected GPU adapter");
-            let (device, queue) = rt_handle
-                .block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .map_err(|e| format!("failed to request GPU device: {e}"))?;
-            *shared = Some(GpuShared {
-                instance,
-                adapter,
-                device,
-                queue,
-            });
+            *shared = Some(gpu);
             surface
         };
         let gpu = shared
@@ -439,13 +478,9 @@ impl WindowSurface {
 
         let phys = window.inner_size();
         let caps = surface.get_capabilities(&gpu.adapter);
-        let surface_format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(wgpu::TextureFormat::is_srgb)
-            .or_else(|| caps.formats.first().copied())
-            .ok_or_else(|| "surface reports no supported texture formats".to_owned())?;
+        let surface_format = egui_wgpu::preferred_framebuffer_format(&caps.formats)
+            .map_err(|e| format!("failed to select framebuffer format: {e}"))?;
+        tracing::debug!(target: "Viewer", ?surface_format, "Selected framebuffer format");
 
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
