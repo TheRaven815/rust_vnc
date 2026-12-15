@@ -123,10 +123,9 @@ jobs:
           $tag = "${{ needs.meta.outputs.tag }}"
           $msiVer = "${{ needs.meta.outputs.msi_version }}"
 
-          New-Item -ItemType Directory -Force -Path dist, staging | Out-Null
+          New-Item -ItemType Directory -Force -Path dist, staging, msi-work | Out-Null
 
           Copy-Item target/release/rustvnc.exe "dist/rustvnc-$tag-x86_64-windows.exe"
-          Copy-Item target/release/rustvnc-server.exe "dist/rustvnc-server-$tag-x86_64-windows.exe"
 
           Copy-Item target/release/rustvnc.exe staging/
           Copy-Item target/release/rustvnc-server.exe staging/
@@ -140,7 +139,9 @@ jobs:
             -d "BinaryPath=target/release/rustvnc.exe" `
             -d "ServerBinaryPath=target/release/rustvnc-server.exe" `
             -d "IconPath=packaging/windows/rustvnc.ico" `
-            -o "dist/rustvnc-$tag-x64.msi"
+            -o "msi-work/rustvnc-$tag-x64.msi"
+          # Keep the MSI output dir separate so WiX's .wixpdb debug symbols never enter dist/.
+          Move-Item "msi-work/rustvnc-$tag-x64.msi" "dist/rustvnc-$tag-x64.msi" -Force
 
       - name: Optional Authenticode signing (MSI)
         shell: pwsh
@@ -166,7 +167,7 @@ jobs:
           path: dist/*
 
   build-linux:
-    name: Build Linux x64 (Binaries & Tarball)
+    name: Build Linux x64 (Tarball)
     needs: meta
     runs-on: ubuntu-latest
     steps:
@@ -213,12 +214,9 @@ jobs:
           TAG="${{ needs.meta.outputs.tag }}"
           mkdir -p dist "staging/rustvnc-${TAG}-x86_64-linux"
 
-          cp target/release/rustvnc "dist/rustvnc-${TAG}-x86_64-linux"
-          cp target/release/rustvnc-server "dist/rustvnc-server-${TAG}-x86_64-linux"
-          chmod +x "dist/rustvnc-${TAG}-x86_64-linux" "dist/rustvnc-server-${TAG}-x86_64-linux"
-
           BUNDLE="staging/rustvnc-${TAG}-x86_64-linux"
           cp target/release/rustvnc target/release/rustvnc-server "${BUNDLE}/"
+          chmod +x "${BUNDLE}/rustvnc" "${BUNDLE}/rustvnc-server"
           cp packaging/linux/rustvnc.desktop packaging/linux/rustvnc-mime.xml packaging/linux/io.github.rustvnc.Viewer.metainfo.xml "${BUNDLE}/"
           cp README.md README.tr.md LICENSE-MIT LICENSE-APACHE "${BUNDLE}/"
           tar -czf "dist/rustvnc-${TAG}-x86_64-linux.tar.gz" -C staging "rustvnc-${TAG}-x86_64-linux"
