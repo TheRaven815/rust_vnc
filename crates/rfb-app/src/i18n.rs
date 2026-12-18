@@ -173,12 +173,18 @@ pub enum TextKey {
     AboutOpenGithub,
     AboutCheckUpdates,
 
-    // System tray
+    // System tray (only built for Windows and macOS).
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     TrayShowWindow,
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     TrayToggleServer,
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     TrayQuit,
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     TrayReady,
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     TrayServerRunning,
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     TrayActiveSessions,
 
     // Error & status messages

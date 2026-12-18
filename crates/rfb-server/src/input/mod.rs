@@ -1,7 +1,7 @@
 //! Cross-platform OS input injection (`P6.3`):
 //! - **Windows:** Win32 `SendInput` (absolute virtual desktop pointer, wheel, XT Set 1 scancodes,
 //!   reverse `KeySym -> VK` mapping, `KEYEVENTF_UNICODE` for full Turkish/Unicode text) + `SendSAS`
-//! - **Linux:** `uinput` / xdg-desktop-portal `RemoteDesktop` / `XTest` descriptor
+//! - **Linux:** `xdg-desktop-portal` `RemoteDesktop` or X11 `xdotool`
 //! - **macOS:** `CGEventPost` descriptor
 //! - **Recording:** In-memory deterministic injector for CI & unit tests
 
@@ -16,6 +16,9 @@ use crate::error::ServerError;
 
 /// Platform-independent OS input injector trait consumed by [`crate::RfbServer`].
 pub trait InputInjector: Send {
+    /// Release held keys and buttons when the last viewer leaves.
+    fn release_all(&mut self) {}
+
     /// Injects a pointer move, button transition, or scroll wheel event in framebuffer coordinates.
     fn inject_pointer(
         &mut self,

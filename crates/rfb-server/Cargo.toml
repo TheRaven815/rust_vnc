@@ -23,7 +23,6 @@ flate2.workspace = true
 hex.workspace = true
 rand.workspace = true
 rcgen.workspace = true
-rfb-config.workspace = true
 rfb-core.workspace = true
 rfb-crypto.workspace = true
 rfb-framebuffer.workspace = true
@@ -44,6 +43,11 @@ tokio-util.workspace = true
 tracing.workspace = true
 zeroize.workspace = true
 zune-jpeg.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd.workspace = true
+futures-util.workspace = true
+pipewire.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = [

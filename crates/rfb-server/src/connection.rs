@@ -9,8 +9,9 @@ use rfb_core::protocol::{
     MAX_FILE_TRANSFER_LEN,
 };
 use rfb_core::{
-    ClientInit, ClientMessage, FileTransferOp, PixelFormat, Rect, RfbError, ServerInit,
-    ServerMessage, TextChatPayload, XvpCode, fence_flags, pointer_buttons,
+    ClientInit, ClientMessage, EncodingId, FileTransferOp, PixelFormat, PseudoEncoding, Rect,
+    RectHeader, RfbError, Screen, ServerInit, ServerMessage, TextChatPayload, XvpCode, fence_flags,
+    pointer_buttons,
 };
 use rfb_transport::{BoxedStream, BufferedStream};
 use tokio::sync::{broadcast, watch};
@@ -81,6 +82,9 @@ pub enum ServerEvent {
     },
 }
 
+/// A full snapshot with damage relative to the previous sequence number.
+pub type FrameUpdate = (u64, Arc<CapturedFrame>);
+
 /// Shared context injected into each [`SConnection`] task.
 pub struct ConnectionContext {
     /// Unique connection identifier.
@@ -97,8 +101,8 @@ pub struct ConnectionContext {
     pub approver: Arc<dyn ConnectionApprover>,
     /// Shared input injector mutex.
     pub injector: Arc<Mutex<Box<dyn InputInjector>>>,
-    /// Latest captured desktop frame broadcast via `tokio::sync::watch`.
-    pub frame_rx: watch::Receiver<Arc<CapturedFrame>>,
+    /// Latest snapshot, or `None` while the source is suspended.
+    pub frame_rx: watch::Receiver<Option<FrameUpdate>>,
     /// Broadcast sideband events (clipboard/chat/exclusive takeover).
     pub sideband_tx: broadcast::Sender<SidebandEvent>,
     /// Allow `ClientInit.shared == false` to disconnect other viewers (`AlwaysShared` if `false`).
@@ -115,6 +119,23 @@ impl std::fmt::Debug for ConnectionContext {
             .field("desktop_name", &self.desktop_name)
             .finish_non_exhaustive()
     }
+}
+
+async fn current_frame(
+    rx: &mut watch::Receiver<Option<FrameUpdate>>,
+) -> Result<FrameUpdate, ServerError> {
+    if let Some(frame) = rx.borrow_and_update().clone() {
+        return Ok(frame);
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        rx.wait_for(Option::is_some),
+    )
+    .await
+    .map_err(|_| ServerError::Capture("timed out resuming screen capture".into()))?
+    .ok()
+    .and_then(|frame| frame.clone())
+    .ok_or_else(|| ServerError::Capture("capture ended during connection".into()))
 }
 
 /// Runs a complete RFB 3.3 / 3.7 / 3.8 server connection lifecycle on `raw_stream` (`SConnection`).
@@ -153,8 +174,11 @@ pub async fn run_server_connection(
         });
     }
 
-    // 3. Send `ServerInit` matching the capturer's native pixel format & dimensions.
-    let initial_frame = ctx.frame_rx.borrow().clone();
+    // Authentication wakes suspended sources. Wait for current geometry and pixels
+    // rather than disclosing the desktop as it appeared before the idle period.
+    on_authenticated(&principal, &auth_out.security_detail);
+    let mut sideband_rx = ctx.sideband_tx.subscribe();
+    let (_, initial_frame) = current_frame(&mut ctx.frame_rx).await?;
     let native_pf = initial_frame.order.native_rfb_format();
     let server_init = ServerInit {
         framebuffer_width: initial_frame.width,
@@ -166,14 +190,12 @@ pub async fn run_server_connection(
     server_init.encode(&mut out_buf)?;
     stream.write_and_flush(&out_buf).await?;
 
-    on_authenticated(&principal, &auth_out.security_detail);
-
     // 4. Main `SProto` per-client loop.
     let mut encoder = ClientEncoderState::new(native_pf);
-    let mut sideband_rx = ctx.sideband_tx.subscribe();
     let mut pending_fbur: Option<(bool, Rect)> = None;
-    let mut last_sent_frame_addr = Arc::as_ptr(&initial_frame) as usize;
-    let mut first_frame_sent = false;
+    let mut desktop_size = (initial_frame.width, initial_frame.height);
+    drop(initial_frame);
+    let mut last_sent = None;
     let mut xvp_announced = false;
 
     loop {
@@ -182,18 +204,28 @@ pub async fn run_server_connection(
         // - either a `FramebufferUpdateRequest` is pending OR `ContinuousUpdates` is enabled, AND
         // - either it's a non-incremental request, the first frame hasn't been sent yet, or a newer
         //   captured frame arrived.
-        let latest_frame = ctx.frame_rx.borrow().clone();
-        let latest_addr = Arc::as_ptr(&latest_frame) as usize;
-        let has_new_frame = latest_addr != last_sent_frame_addr;
+        let (sequence, latest_frame) = current_frame(&mut ctx.frame_rx).await?;
+        let has_new_frame = last_sent != Some(sequence);
 
         if principal.permissions.view_screen {
             let should_send = match pending_fbur {
                 Some((false, _)) => true, // explicit full refresh
-                Some((true, _)) => !first_frame_sent || has_new_frame,
-                None => encoder.continuous_updates_enabled && (!first_frame_sent || has_new_frame),
+                Some((true, _)) => has_new_frame,
+                None => encoder.continuous_updates_enabled && has_new_frame,
             };
             if should_send {
-                let force_full = matches!(pending_fbur, Some((false, _))) || !first_frame_sent;
+                let size = (latest_frame.width, latest_frame.height);
+                if size != desktop_size {
+                    send_resize(&mut stream, &encoder, size).await?;
+                    desktop_size = size;
+                    last_sent = None;
+                    pending_fbur = None;
+                    continue;
+                }
+                // A watch channel skips intermediate frames under load. Deltas alone
+                // cannot reconstruct damage from an update this viewer never received.
+                let force_full = matches!(pending_fbur, Some((false, _)))
+                    || last_sent != Some(sequence.wrapping_sub(1));
                 pending_fbur = None;
                 let dirty_storage;
                 let (moves, dirties): (&[_], &[_]) = if force_full {
@@ -215,8 +247,7 @@ pub async fn run_server_connection(
                 )?;
                 if sent_rects > 0 {
                     stream.write_and_flush(&out_buf).await?;
-                    last_sent_frame_addr = latest_addr;
-                    first_frame_sent = true;
+                    last_sent = Some(sequence);
                 }
             }
         }
@@ -233,6 +264,7 @@ pub async fn run_server_connection(
             stream.write_and_flush(&out_buf).await?;
         }
 
+        drop(latest_frame);
         tokio::select! {
             biased;
             () = ctx.server_cancel.cancelled() => {
@@ -263,7 +295,13 @@ pub async fn run_server_connection(
                     break;
                 }
             }
-            msg_res = read_client_message(&mut stream) => {
+            // Only race the first byte with frame notifications. Dropping a partial
+            // read of a multi-byte input event would desynchronize the RFB stream.
+            first = stream.read_u8() => {
+                let msg_res = match first {
+                    Ok(kind) => read_client_message(&mut stream, kind).await,
+                    Err(err) => Err(ServerError::Rfb(err)),
+                };
                 match msg_res {
                     Ok(msg) => {
                         handle_client_msg(
@@ -297,6 +335,51 @@ pub async fn run_server_connection(
     Ok(())
 }
 
+async fn send_resize(
+    stream: &mut BufferedStream,
+    encoder: &ClientEncoderState,
+    (width, height): (u16, u16),
+) -> Result<(), ServerError> {
+    let encoding = if encoder.supports_extended_desktop_size {
+        PseudoEncoding::ExtendedDesktopSize
+    } else if encoder.supports_desktop_size {
+        PseudoEncoding::DesktopSize
+    } else {
+        return Err(ServerError::Capture(
+            "display size changed; reconnect the viewer".into(),
+        ));
+    };
+    let mut out = BytesMut::with_capacity(36);
+    out.extend_from_slice(&[0, 0, 0, 1]);
+    RectHeader {
+        rect: Rect::new(0, 0, width, height),
+        encoding: EncodingId::Pseudo(encoding),
+    }
+    .encode(&mut out);
+    if encoder.supports_extended_desktop_size {
+        out.extend_from_slice(&[1, 0, 0, 0]);
+        Screen {
+            id: 0,
+            x: 0,
+            y: 0,
+            width,
+            height,
+            flags: 0,
+        }
+        .encode(&mut out);
+    }
+    stream.write_and_flush(&out).await?;
+    Ok(())
+}
+
+// Individual OS events can fail transiently, e.g. when a protected window gains
+// focus. Only a backend losing the session should cancel the entire connection.
+fn report_input(result: Result<(), ServerError>) {
+    if let Err(err) = result {
+        tracing::debug!(%err, "Input event was not delivered");
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn handle_client_msg(
     msg: ClientMessage,
@@ -326,7 +409,7 @@ async fn handle_client_msg(
             if principal.permissions.keyevents
                 && let Ok(mut inj) = ctx.injector.lock()
             {
-                let _ = inj.inject_key(down, key, None);
+                report_input(inj.inject_key(down, key, None));
             }
         }
         ClientMessage::QemuExtendedKeyEvent {
@@ -337,14 +420,23 @@ async fn handle_client_msg(
             if principal.permissions.keyevents
                 && let Ok(mut inj) = ctx.injector.lock()
             {
-                let _ = inj.inject_key(down, keysym, Some(keycode));
+                report_input(inj.inject_key(down, keysym, Some(keycode)));
             }
         }
         ClientMessage::PointerEvent { button_mask, x, y } => {
             if principal.permissions.pointerevents {
-                let frame = ctx.frame_rx.borrow();
-                if let Ok(mut inj) = ctx.injector.lock() {
-                    let _ = inj.inject_pointer(button_mask, 0, x, y, frame.width, frame.height);
+                let frame = ctx.frame_rx.borrow().clone();
+                if let Some((_, frame)) = frame
+                    && let Ok(mut inj) = ctx.injector.lock()
+                {
+                    report_input(inj.inject_pointer(
+                        button_mask,
+                        0,
+                        x,
+                        y,
+                        frame.width,
+                        frame.height,
+                    ));
                 }
             }
         }
@@ -355,16 +447,18 @@ async fn handle_client_msg(
             y,
         } => {
             if principal.permissions.pointerevents {
-                let frame = ctx.frame_rx.borrow();
-                if let Ok(mut inj) = ctx.injector.lock() {
-                    let _ = inj.inject_pointer(
+                let frame = ctx.frame_rx.borrow().clone();
+                if let Some((_, frame)) = frame
+                    && let Ok(mut inj) = ctx.injector.lock()
+                {
+                    report_input(inj.inject_pointer(
                         button_mask,
                         extended_buttons,
                         x,
                         y,
                         frame.width,
                         frame.height,
-                    );
+                    ));
                 }
             }
         }
@@ -449,8 +543,10 @@ async fn handle_client_msg(
 
 /// Reads and decodes a single RFB [`ClientMessage`] from `stream`.
 #[allow(clippy::too_many_lines)]
-async fn read_client_message(stream: &mut BufferedStream) -> Result<ClientMessage, ServerError> {
-    let msg_type = stream.read_u8().await?;
+async fn read_client_message(
+    stream: &mut BufferedStream,
+    msg_type: u8,
+) -> Result<ClientMessage, ServerError> {
     let mut raw = BytesMut::with_capacity(64);
     raw.put_u8(msg_type);
 
@@ -596,4 +692,89 @@ async fn read_client_message(stream: &mut BufferedStream) -> Result<ClientMessag
     // Touch PixelFormat to keep import tidy.
     let _ = PixelFormat::WIRE_LEN;
     Ok(decoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NoopInputInjector, ScreenCapturer, StaticApprover, SyntheticCapturer};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn resumed_source_skipped_damage_and_resize() -> Result<(), Box<dyn std::error::Error>> {
+        let auth = AuthConfig {
+            allow_none: true,
+            enable_vencrypt_tls: false,
+            ..AuthConfig::default()
+        };
+        let (frames, frame_rx) = watch::channel(None);
+        let (server, mut peer) = tokio::io::duplex(4096);
+        let (ready, authenticated) = tokio::sync::oneshot::channel();
+        let ctx = ConnectionContext {
+            connection_id: 1,
+            peer_addr: None,
+            desktop_name: "test".into(),
+            identity: Arc::new(ServerIdentity::generate(&auth.tls_subject_alt_names, 1024)?),
+            auth: Arc::new(auth),
+            approver: Arc::new(StaticApprover::allow()),
+            injector: Arc::new(Mutex::new(Box::new(NoopInputInjector))),
+            frame_rx,
+            sideband_tx: broadcast::channel(1).0,
+            disconnect_others_on_non_shared: false,
+            server_cancel: CancellationToken::new(),
+        };
+        let task = tokio::spawn(run_server_connection(
+            BoxedStream::new(server, "test"),
+            ctx,
+            move |_, _| {
+                let _ = ready.send(());
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            peer.write_all(b"RFB 003.008\n\x01\x01").await?;
+            let mut handshake = [0; 18];
+            peer.read_exact(&mut handshake).await?;
+            authenticated.await?;
+            let mut source = SyntheticCapturer::new(128, 1);
+            frames.send(Some((
+                1,
+                Arc::new(source.capture_frame(true)?.ok_or("first")?),
+            )))?;
+            let mut init = [0; 28];
+            peer.read_exact(&mut init).await?;
+            assert_eq!(&init[..4], &[0, 128, 0, 1]);
+            // Raw and DesktopSize (-223).
+            peer.write_all(&[2, 0, 0, 2, 0, 0, 0, 0, 255, 255, 255, 33])
+                .await?;
+            let request = [3, 1, 0, 0, 0, 0, 0, 128, 0, 1];
+            peer.write_all(&request).await?;
+            let mut update = [0; 16 + 128 * 4];
+            peer.read_exact(&mut update).await?;
+            // Two different tiles change while this viewer isn't requesting updates.
+            for (seq, x) in [(2, 0), (3, 64)] {
+                source.paint_rect(Rect::new(x, 0, 1, 1), [9, 8, 7, 255]);
+                let frame = source.capture_frame(false)?.ok_or("delta")?;
+                frames.send(Some((seq, Arc::new(frame))))?;
+            }
+            peer.write_all(&request).await?;
+            peer.read_exact(&mut update).await?;
+            assert_eq!(&update[16..19], &[9, 8, 7]);
+            assert_eq!(&update[272..275], &[9, 8, 7]);
+            let resized = SyntheticCapturer::new(2, 1)
+                .capture_frame(true)?
+                .ok_or("resize")?;
+            frames.send(Some((4, Arc::new(resized))))?;
+            peer.write_all(&request).await?;
+            peer.read_exact(&mut update[..16]).await?;
+            assert_eq!(&update[8..16], &[0, 2, 0, 1, 255, 255, 255, 33]);
+            peer.write_all(&[3, 1, 0, 0, 0, 0, 0, 2, 0, 1]).await?;
+            peer.read_exact(&mut update[..24]).await?;
+            assert_eq!(&update[8..16], &[0, 2, 0, 1, 0, 0, 0, 0]);
+            drop(peer);
+            task.await??;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+        .await?
+    }
 }

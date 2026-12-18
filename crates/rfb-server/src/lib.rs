@@ -29,6 +29,8 @@ pub mod privacy;
 pub mod rbac;
 pub mod server;
 pub mod service;
+#[cfg(target_os = "linux")]
+mod wayland;
 
 pub use auth::{AuthConfig, ServerAuthOutcome, ServerIdentity};
 pub use broker::{

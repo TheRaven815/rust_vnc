@@ -3686,7 +3686,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                         }
                     }
                     TrayAction::ToggleInboundServer => {
-                        if self.inbound_server.is_running() {
+                        if self.inbound_server.is_running() || self.inbound_server.is_starting() {
                             self.inbound_server.stop(&self.rt_handle);
                         } else {
                             self.inbound_server.start(&self.rt_handle);
@@ -3721,6 +3721,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
         let now = Instant::now();
         let mut wake_at = (!self.sessions.is_empty()
             || self.inbound_server.is_running()
+            || self.inbound_server.is_starting()
             || self.tray.is_some()
             || self.placement_dirty_at.is_some())
         .then(|| now + Duration::from_millis(200));

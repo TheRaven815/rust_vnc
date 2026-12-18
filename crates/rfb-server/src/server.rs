@@ -18,9 +18,11 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{AuthConfig, ServerIdentity};
-use crate::capture::{CapturedFrame, ScreenCapturer, create_default_capturer};
+use crate::capture::{CaptureBackendKind, ScreenCapturer, create_default_capturer};
 use crate::cloud_inbound::CodeConnectRegistry;
-use crate::connection::{ConnectionContext, ServerEvent, SidebandEvent, run_server_connection};
+use crate::connection::{
+    ConnectionContext, FrameUpdate, ServerEvent, SidebandEvent, run_server_connection,
+};
 use crate::error::ServerError;
 use crate::input::{InputInjector, create_default_injector};
 use crate::privacy::{PrivacyConfig, PrivacyController};
@@ -105,10 +107,16 @@ impl ServerHandle {
     }
 
     /// Gracefully stops the server, releases Privacy Mode, and waits for the listener task.
-    pub async fn shutdown(self) {
+    pub async fn shutdown(mut self) {
         self.cancel.cancel();
         self.privacy.release_all();
-        let _ = self.task.await;
+        let _ = (&mut self.task).await;
+    }
+}
+
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        self.cancel.cancel();
     }
 }
 
@@ -117,7 +125,7 @@ struct ServerRuntime {
     identity: Arc<ServerIdentity>,
     approver: Arc<dyn ConnectionApprover>,
     injector: Arc<Mutex<Box<dyn InputInjector>>>,
-    frame_rx: watch::Receiver<Arc<CapturedFrame>>,
+    frame_rx: watch::Receiver<Option<FrameUpdate>>,
     sideband_tx: broadcast::Sender<SidebandEvent>,
     events_tx: mpsc::Sender<ServerEvent>,
     privacy: Arc<PrivacyController>,
@@ -167,7 +175,7 @@ impl ServerRuntime {
             let priv_cfg = rt.config.privacy.clone();
             let peer_for_cb = peer_label.clone();
 
-            let res = run_server_connection(stream, ctx, |principal, sec_detail| {
+            let connection = run_server_connection(stream, ctx, |principal, sec_detail| {
                 counted = true;
                 let prev = active_viewers.fetch_add(1, Ordering::SeqCst);
                 if prev == 0 && (priv_cfg.blank_screen || priv_cfg.lock_local_input) {
@@ -186,14 +194,22 @@ impl ServerRuntime {
                     role: principal.role,
                     security_detail: sec_detail.to_owned(),
                 });
-            })
-            .await;
+            });
+            // Revocation must interrupt pending handshakes, approval and blocked writes too.
+            let res = tokio::select! {
+                biased;
+                () = rt.cancel.cancelled() => Ok(()),
+                result = connection => result,
+            };
 
             if counted {
                 let remaining = active_viewers
                     .fetch_sub(1, Ordering::SeqCst)
                     .saturating_sub(1);
                 if remaining == 0 {
+                    if let Ok(mut injector) = rt.injector.lock() {
+                        injector.release_all();
+                    }
                     // Always release Privacy Mode automatically when the last viewer disconnects!
                     privacy.release_all();
                 }
@@ -215,17 +231,73 @@ impl ServerRuntime {
     }
 }
 
+fn spawn_capture_pump(
+    mut capturer: Box<dyn ScreenCapturer>,
+    frame_tx: watch::Sender<Option<FrameUpdate>>,
+    viewers: Arc<AtomicUsize>,
+    interval: Duration,
+    cancel: CancellationToken,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("rfb-server-capture".to_owned())
+        .spawn(move || {
+            let _guard = cancel.clone().drop_guard();
+            let suspend = capturer.backend_kind() == CaptureBackendKind::LinuxPipeWire;
+            let mut active = true;
+            let mut sequence = 0u64;
+            while !cancel.is_cancelled() {
+                let needed = viewers.load(Ordering::Relaxed) > 0;
+                if active != needed {
+                    if suspend && !needed {
+                        // Never serve an old desktop snapshot to a later viewer.
+                        let _ = frame_tx.send(None);
+                    }
+                    capturer.set_active(needed);
+                    active = needed;
+                }
+                if active {
+                    match capturer.capture_frame(false) {
+                        Ok(Some(frame)) => {
+                            sequence = sequence.wrapping_add(1);
+                            if frame_tx.send(Some((sequence, Arc::new(frame)))).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            tracing::warn!(target: "RfbServerCapture", %err, "Screen capture tick error");
+                        }
+                    }
+                }
+                std::thread::sleep(interval);
+            }
+        })?;
+    Ok(())
+}
+
 /// Builder / entry point for launching a pure-Rust inbound RFB server (`RfbServer`).
 #[derive(Debug, Default)]
 pub struct RfbServer;
 
 impl RfbServer {
-    /// Starts an inbound RFB server using the default platform capturer (`DXGI`/`GDI`), default
-    /// OS input injector (`SendInput`/`SendSAS`), and automatic policy approver.
+    /// Starts the platform capture and input backends with automatic connection approval.
     pub async fn start_default(config: ServerConfig) -> Result<ServerHandle, ServerError> {
+        Self::start_with_approver(config, Arc::new(StaticApprover::allow())).await
+    }
+
+    /// Starts the platform capture and input backends together. On Wayland both must use
+    /// the same user-approved session and the same monitor node.
+    pub async fn start_with_approver(
+        config: ServerConfig,
+        approver: Arc<dyn ConnectionApprover>,
+    ) -> Result<ServerHandle, ServerError> {
+        #[cfg(target_os = "linux")]
+        if crate::wayland::is_session() {
+            let (capturer, injector) = crate::wayland::open(&config.auth).await?;
+            return Self::start_with_backends(config, capturer, injector, approver).await;
+        }
         let capturer = create_default_capturer()?;
         let injector = create_default_injector();
-        let approver: Arc<dyn ConnectionApprover> = Arc::new(StaticApprover::allow());
         Self::start_with_backends(config, capturer, injector, approver).await
     }
 
@@ -237,49 +309,41 @@ impl RfbServer {
         injector: Box<dyn InputInjector>,
         approver: Arc<dyn ConnectionApprover>,
     ) -> Result<ServerHandle, ServerError> {
-        let identity = Arc::new(ServerIdentity::generate(
-            &config.auth.tls_subject_alt_names,
-            config.rsa_bits,
-        )?);
+        let names = config.auth.tls_subject_alt_names.clone();
+        let bits = config.rsa_bits;
+        let identity = tokio::task::spawn_blocking(move || ServerIdentity::generate(&names, bits))
+            .await
+            .map_err(|err| ServerError::Tls(err.to_string()))??;
+        let identity = Arc::new(identity);
 
         // Capture initial frame so `ServerInit` always has valid geometry.
         let initial_frame = capturer.capture_frame(true)?.ok_or_else(|| {
             ServerError::Capture("initial screen capture returned empty frame".into())
         })?;
-        let (frame_tx, frame_rx) = watch::channel(Arc::new(initial_frame));
+        let (frame_tx, frame_rx) = watch::channel(Some((0u64, Arc::new(initial_frame))));
 
         let listener = TcpListener::bind(&config.bind_addr).await?;
         let local_addr = listener.local_addr()?;
 
         let (sideband_tx, _sideband_rx) = broadcast::channel(64);
         let (events_tx, events_rx) = mpsc::channel(64);
-        let cancel = CancellationToken::new();
+        let cancel = capturer.session_cancel().unwrap_or_default();
+        if cancel.is_cancelled() {
+            return Err(ServerError::Capture(
+                "screen sharing ended during startup".into(),
+            ));
+        }
         let privacy = Arc::new(PrivacyController::new(config.privacy.clone()));
         let active_viewers = Arc::new(AtomicUsize::new(0));
         let code_connect = Arc::new(CodeConnectRegistry::new());
 
-        // Spawn dedicated blocking capture pump thread (only captures while >= 1 viewer connected).
-        let cap_cancel = cancel.clone();
-        let cap_viewers = Arc::clone(&active_viewers);
-        let cap_interval = config.capture_interval;
-        let _ = std::thread::Builder::new()
-            .name("rfb-server-capture".to_owned())
-            .spawn(move || {
-                while !cap_cancel.is_cancelled() {
-                    if cap_viewers.load(Ordering::Relaxed) > 0 {
-                        match capturer.capture_frame(false) {
-                            Ok(Some(frame)) => {
-                                let _ = frame_tx.send(Arc::new(frame));
-                            }
-                            Ok(None) => {}
-                            Err(err) => {
-                                tracing::warn!(target: "RfbServerCapture", %err, "Screen capture tick error");
-                            }
-                        }
-                    }
-                    std::thread::sleep(cap_interval);
-                }
-            });
+        spawn_capture_pump(
+            capturer,
+            frame_tx,
+            Arc::clone(&active_viewers),
+            config.capture_interval,
+            cancel.clone(),
+        )?;
 
         let runtime = Arc::new(ServerRuntime {
             config,

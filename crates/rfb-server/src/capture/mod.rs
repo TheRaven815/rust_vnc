@@ -1,7 +1,7 @@
 //! Cross-platform screen capture abstraction (`P6.2`):
 //! - **Windows:** Hardware-accelerated DXGI Desktop Duplication (`dirty_rects` + `move_rects` for
 //!   `CopyRect`) with automatic Win32 GDI `BitBlt` fallback (`EnumDisplayMonitors` multi-monitor)
-//! - **Linux:** Wayland (`xdg-desktop-portal` + `PipeWire`) / X11 (`XShm` + `XDamage`) backend selector
+//! - **Linux:** Wayland (`xdg-desktop-portal` + `PipeWire`) / X11 (`import`)
 //! - **macOS:** `ScreenCaptureKit` backend selector
 //! - **Synthetic:** Deterministic offscreen test capturer for CI & headless benchmarks
 
@@ -25,7 +25,7 @@ pub enum CaptureBackendKind {
     WindowsGdi,
     /// Linux Wayland `xdg-desktop-portal` + `PipeWire`.
     LinuxPipeWire,
-    /// Linux X11 `XShm` + `XDamage`.
+    /// Linux X11.
     LinuxX11,
     /// macOS `ScreenCaptureKit`.
     MacOsScreenCaptureKit,
@@ -95,6 +95,14 @@ pub struct CapturedFrame {
 
 /// Platform-independent screen capture trait consumed by [`crate::RfbServer`].
 pub trait ScreenCapturer: Send {
+    /// Suspend push-based video sources while no viewers are connected.
+    fn set_active(&mut self, _active: bool) {}
+
+    /// A revocable capture grant must stop the listener even when no viewer is connected.
+    fn session_cancel(&self) -> Option<tokio_util::sync::CancellationToken> {
+        None
+    }
+
     /// Returns the active capture backend kind.
     fn backend_kind(&self) -> CaptureBackendKind;
 
@@ -120,6 +128,7 @@ pub trait ScreenCapturer: Send {
 ///
 /// On Windows, tries hardware DXGI Desktop Duplication first and automatically falls back to
 /// Win32 GDI `BitBlt` if DXGI is unavailable (e.g. headless/RDP/Winlogon session).
+/// On Wayland use [`crate::RfbServer::start_with_approver`] to request a paired portal session.
 pub fn create_default_capturer() -> Result<Box<dyn ScreenCapturer>, ServerError> {
     #[cfg(windows)]
     {

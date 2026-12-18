@@ -4,7 +4,7 @@
 
 # RustVNC
 
-**A modern, pure-Rust, cross-platform VNC Viewer & Inbound Host Server**
+**VNC viewer and server in one Rust desktop app**
 
 [![English](https://img.shields.io/badge/Language-English-2F6FED?style=for-the-badge)](README.md)
 [![Türkçe](https://img.shields.io/badge/Dil-T%C3%BCrk%C3%A7e-E0823D?style=for-the-badge)](README.tr.md)
@@ -15,7 +15,7 @@
 [![Rust 1.95+](https://img.shields.io/badge/Rust-1.95%2B%20(Edition%202024)-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-10B981.svg)](LICENSE-MIT)
 [![Unsafe Code](https://img.shields.io/badge/Core-forbid(unsafe__code)-0EA5E9)](Cargo.toml)
-[![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux%20%7C%20macOS-475569)](#quick-start)
+[![Downloads](https://img.shields.io/badge/Downloads-Windows%20%7C%20Linux-475569)](https://github.com/TheRaven815/rust_vnc/releases/latest)
 
 <br />
 
@@ -27,14 +27,26 @@
 
 ## Overview
 
-**RustVNC** (`rustvnc` & `rustvnc-server`) is a high-performance, security-first remote desktop suite written in **100% pure Rust by default**—requiring no CMake, NASM, or OpenSSL to compile. Powered by `winit`, `wgpu`, and `egui`, it delivers GPU-accelerated multi-session viewing, enterprise encryption (`VeNCrypt` TLS 1.3, `RA256`/`RA2`, Apple `ARD`), and an integrated inbound VNC server inside a clean modular workspace.
+**RustVNC** lets you connect to remote desktops and share your own screen from the same app (`rustvnc`). You can manage multiple sessions in tabs or separate windows. The optional `rustvnc-server` executable runs the server independently of the desktop app.
 
-| Pillar | What It Means in Practice |
-| :--- | :--- |
-| **Pure-Rust Zero-C Defaults** | Single `cargo build` on Windows, Linux, and macOS using `rustls`, `zlib-rs`, `zune-jpeg`, and `jpeg-encoder`. Optional `turbojpeg` / `h264` Cargo features available. |
-| **Memory & Process Safety** | `#![forbid(unsafe_code)]` enforced across all 9 protocol, codec, crypto, config, IPC, and GUI crates. OS FFI is strictly isolated inside `rfb-hardening` and `rfb-server`. |
-| **GPU-Accelerated Desktop UX** | Dirty-region `wgpu` texture uploads, hybrid tabs + detached multi-monitor windows, cached SQLite thumbnails, adaptive `QualSelector`, and docked/auto-hiding toolbars. |
-| **Viewer + Inbound Server** | Connect to any standard VNC server **and** share your own screen directly from the built-in **This Device** panel or standalone `rustvnc-server` CLI / Windows Service. |
+## Download
+
+All [Windows and Linux x64 releases](https://github.com/TheRaven815/rust_vnc/releases/latest) include **both viewer and server**, even the single Windows EXE.
+
+| Package | How to start | Standalone `rustvnc-server` |
+| :--- | :--- | :---: |
+| Windows `.exe` | Run the downloaded file directly. | No |
+| Windows portable `.zip` | Extract the archive and run `rustvnc.exe`. | Yes |
+| Windows `.msi` | Install and open **RustVNC Viewer** from the Start menu. | Yes |
+| Linux `.tar.gz` | Extract the archive and run `./rustvnc` in the extracted folder. | Yes |
+
+Both Linux executables link to `libpipewire-0.3.so.0`, including when running on X11. Install your distribution’s PipeWire runtime if the loader reports that file is missing.
+
+**Connect:** Open **Connections** and enter the remote computer's address, for example `192.168.1.20:5900`.
+
+**Share your screen:** Open **This device**, set an **Access Password**, keep connection approval enabled, then select **Start Server**. The default bind address `0.0.0.0:5900` listens on all IPv4 interfaces. Give the viewer your computer's LAN address, not `0.0.0.0`.
+
+> Leaving the password blank allows connections without a password and offers unencrypted `None` authentication. Local approval is a separate setting.
 
 ---
 
@@ -42,7 +54,7 @@
 
 ### Desktop Viewer (`rustvnc`)
 - **Modern Multi-Session UI:** Address Book with favorites, tags, search, live mDNS/Bonjour LAN discovery (`_rfb._tcp.local.`), cached SQLite desktop thumbnails, hybrid tab bar + detachable OS windows (`MultiSurface`), and full **English / Turkish** localization with dark & light themes.
-- **High-Throughput Pure-Rust Codecs:** `Tight` + `zune-jpeg`, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`, `CopyRect`, `Raw`, plus H.264/OpenH264 Annex-B framing with pluggable decoder support.
+- **Pixel encodings:** `Tight` + JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`, `CopyRect`, and `Raw`. H.264/OpenH264 framing is implemented, but the default build has no H.264 decoder backend.
 - **Low-Latency Frame Pacing:** Dedicated CPU decode worker thread, `Fence` RTT estimation, `ContinuousUpdates`, `ExtendedDesktopSize`, `ClientRedirect (-311)` confirmation, and fast-path `BGRA`/`RGBA`/`RGB565` pixel blitting.
 - **Rich Remote Productivity:**
   - **Clipboard Sync:** Bidirectional `ExtendedClipboard` + legacy Latin-1/UTF-8 with echo suppression.
@@ -51,11 +63,20 @@
   - **Collaboration & Tools:** File Manager, live Chat panel, on-screen Annotations, Remote Print Spooler (`RemotePrinting -322`), XVP power controls, OS System Tray, and single-instance `rustvnc://` URI / `.vnc` file handling.
 - **Flexible Networking:** Direct TCP, HTTP `CONNECT`, SOCKS5, **Windows WinHTTP** automatic system proxy (WPAD/PAC & IE settings), and Reverse VNC (`rustvnc listen`).
 
-### Inbound Host Server (`rustvnc-server` & In-App "This Device")
-- **Cross-Platform Capture & Input:** Windows DXGI Desktop Duplication / GDI + `SendInput` (Unicode & Turkish layout aware), plus zero-C-dep Unix capture (`grim`/`import`/`screencapture`) and input (`xdotool`/`ydotool`) adapters.
-- **Encrypted by Default:** Ephemeral or configured `VeNCrypt` TLS 1.3 (`X509Plain`, `TLSPlain`), `RA256` (RSA-2048 + AES-256-EAX), and optional `VncAuth` fallback.
+### Server (built-in or standalone)
+- **Windows:** DXGI Desktop Duplication with GDI fallback for capture and `SendInput` for keyboard and mouse control.
+- **Linux / Wayland:** Share one monitor through the desktop’s `ScreenCast` portal and PipeWire. With `RemoteDesktop` permission, viewers can use the keyboard, move the pointer, click, drag and scroll.
+- **Linux / X11:** Capture uses `import` (ImageMagick) and input uses `xdotool`.
+- **macOS:** The capture adapter uses `screencapture`. The current release workflow does not publish a macOS package.
+- **Authentication:** `VeNCrypt` over TLS 1.3 supports `X509Plain`, `X509Vnc`, or `X509None` depending on the configured credentials. Setting a password also enables `RA256` by default. Legacy unencrypted `VncAuth` is optional.
 - **Access Control & Privacy Mode:** Role-Based Access Control (`Admin`, `Standard`, `ViewOnly`, `InputOnly`), interactive `AllowConnection` approval dialog, 9-digit **Code Connect** ticket minting, and Windows Privacy Curtain (`WDA_EXCLUDEFROMCAPTURE`) supporting **custom JPEG curtain images**.
-- **Enterprise Hosting Ready:** Runs in User Mode (no admin required) or as a **Windows Session 0 Service** via Win32 SCM paired with a User-Session Named Pipe Broker.
+- **Standalone mode:** `rustvnc-server run` starts a user-mode server. Windows service and session broker commands are separate from the MSI installation.
+
+#### Sharing a Wayland desktop
+
+Start the server from the logged-in graphical session and select a monitor in the system dialog. The desktop needs PipeWire, `xdg-desktop-portal` and a compatible portal backend. If only `ScreenCast` is available, select **ViewOnly** (`--role viewonly` in the CLI) before starting. This mode requests no keyboard or mouse access.
+
+The server starts listening only after approval and the first video frame. Denying access cancels startup. Ending the share from the desktop stops the server and disconnects viewers. Restarting requires a new sharing session.
 
 ---
 
@@ -65,9 +86,10 @@
   <img src="docs/assets/security-stack.svg" alt="RustVNC Defense-in-Depth Security Stack" width="960" />
 </div>
 
-- **TOFU Host Verification (`SecVerifier`):** Every RSA/X.509 server identity is fingerprinted with SHA-256 + a 6-word mnemonic. Key changes trigger an immediate MITM block (`DeviceIdentityChanged`).
-- **Zeroized Credentials:** Secrets are stored in the native OS Keyring (Windows Credential Manager, macOS Keychain, Linux Secret Service) or an optional **Argon2id + AES-256-GCM Master Password Vault** with auto-lock timeout.
-- **OS Process Mitigations (`rfb-hardening`):** Automatically enables Windows DEP, ASLR, strict handle checks, and ACG (or Linux Landlock + seccomp-bpf) at startup, paired with Ed25519 signed update verification and one-click secret-redacted Diagnostics ZIP export.
+- **Host verification:** The viewer displays a SHA-256 fingerprint and a six-word mnemonic for RSA/X.509 identities. If a saved identity changes, the viewer asks you to reject the connection or trust the new identity.
+- **Saved passwords:** The desktop app uses the operating system's credential store when you choose to save a password.
+- **Process hardening:** `rfb-hardening` attempts platform-specific protections at startup. The GUI allows dynamic code for GPU drivers.
+- **Downloads:** Compare the package's SHA-256 digest with `SHA256SUMS.txt` in the same release. The published `update-manifest.json` is unsigned. The separate `verify-update` command requires an Ed25519-signed manifest.
 
 ---
 
@@ -78,8 +100,8 @@
 | **RealVNC Server** | `3.8` *(clean downgrade from 5.x/6.x)* | `RA256`, `RA2`, `VeNCrypt` | `Tight`, `ZRLE`, `TRLE`, `Hextile`, `CopyRect`, `Raw` |
 | **WayVNC** *(wlroots / Raspberry Pi)* | `3.8` | `VeNCrypt` TLS, `RA256`, `VncAuth`, `None` | `Tight` + JPEG, `ZRLE`, `Hextile`, `Raw` |
 | **TigerVNC** *(`Xvnc` / `x0vncserver`)* | `3.8` | `VeNCrypt` (`TLS*`/`X509*`), `RA2`/`RA256`, `VncAuth` | `Tight`, `ZRLE`, `TRLE`, `Hextile`, `CopyRect`, `Raw` |
-| **TightVNC** | `3.8` | `VncAuth`, `None` | `Tight` + JPEG, `Hextile`, `CopyRect`, `CoRRE`, `RRE`, `Raw` |
-| **x11vnc** | `3.8` | `VeNCrypt`, `VncAuth`, `None` | `Tight`, `ZRLE`, `Zlib`, `ZlibHex`, `Hextile`, `Raw` |
+| **TightVNC** | `3.8` | `VncAuth`, `None` | `Tight` + JPEG, `Hextile`, `CopyRect`, `RRE`, `Raw` |
+| **x11vnc** | `3.8` | `VeNCrypt`, `VncAuth`, `None` | `Tight`, `ZRLE`, `Zlib`, `Hextile`, `CopyRect`, `Raw` |
 | **QEMU VNC** | `3.8` | `VeNCrypt` TLS/X.509, `VncAuth`, `None` | `Tight`, `ZRLE`, `Hextile`, `Raw` + QEMU Audio/Keys/LED |
 | **Apple Screen Sharing** | `3.8` | `ARD / DH (30)`, `VncAuth` | `ZRLE`, `Zlib`, `Hextile`, `Raw` |
 
@@ -101,7 +123,7 @@
 | `rfb-core` | `forbid` | RFB 3.3–3.8 wire types, security/encoding IDs, `PixelFormat`, errors, branding |
 | `rfb-transport` | `forbid` | Async TCP framing, HTTP `CONNECT` & SOCKS5 proxies, Reverse VNC listener, mDNS discovery |
 | `rfb-crypto` | `forbid` | `VeNCrypt` TLS/X.509 (`rustls`), `RA2`/`RA256` (RSA + AES-EAX), Apple `ARD`, `VncAuth`, `SecVerifier` |
-| `rfb-decode` | `forbid` | Pure-Rust decoders (`Tight`/JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`, `H264`) |
+| `rfb-decode` | `forbid` | Pixel decoders (`Tight`/JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`) and H.264 framing |
 | `rfb-framebuffer` | `forbid` | Dirty-region RGBA framebuffer, fast pixel format conversion, overlap-safe `CopyRect` |
 | `rfb-config` | `forbid` | Priority config registry, SQLite store, `.vnc` parser, OS Keyring, Argon2id vault, Ed25519 updater, diagnostics ZIP |
 | `rfb-ipc` | `forbid` | `EventBus`, single-instance loopback IPC, `rustvnc://` URI parser, ring-buffer structured logging |
@@ -116,25 +138,33 @@
 
 ## Quick Start
 
-### Prerequisites
+### Build prerequisites
 - **Rust `1.95+`** (Edition 2024) — install via [rustup.rs](https://rustup.rs/)
-- No C/C++ build dependencies required for default builds (`cargo build` works out of the box).
+- A native compiler and linker for your platform. On Ubuntu, install the development packages used by the [release workflow](.github/workflows/release.yml):
 
-### Build & Run the Viewer (`rustvnc`)
+```bash
+sudo apt-get update
+sudo apt-get install build-essential pkg-config libdbus-1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libclang-dev libpipewire-0.3-dev
+```
+
+### Build & run the desktop app (`rustvnc`)
+
+Run the examples individually. Replace `192.0.2.10` with the remote computer's address.
 
 ```bash
 # Clone the repository
 git clone https://github.com/TheRaven815/rust_vnc.git
 cd rust_vnc
 
-# Launch the Desktop Address Book GUI
+# Launch the viewer and built-in server UI
 cargo run --release -p rfb-app
 
 # Connect directly to a VNC server
 cargo run --release -p rfb-app -- connect 192.0.2.10:5900 --encryption always-maximum
 
-# Connect using a .vnc profile or rustvnc:// URI (supports single-instance wakeup)
+# Open a rustvnc:// URI or a .vnc profile
 cargo run --release -p rfb-app -- open "rustvnc://192.0.2.10:5900?encryption=PreferOn"
+cargo run --release -p rfb-app -- open "example.vnc"
 
 # Listen for an incoming Reverse VNC server connection
 cargo run --release -p rfb-app -- listen --bind 0.0.0.0:5500
@@ -148,17 +178,23 @@ cargo run --release -p rfb-app -- diagnostics
 
 ### Run the Standalone Inbound Server (`rustvnc-server`)
 
+For a local test, run this in Bash. It prompts for a password without echoing it and listens only on `127.0.0.1:5900`.
+
 ```bash
-# Start an encrypted inbound VNC server in User Mode with interactive connection approval
-cargo run --release -p rfb-server -- run \
-  --bind 0.0.0.0:5900 \
-  --username admin \
-  --password "change-me" \
-  --require-approval \
-  --privacy-mode
+(
+  read -rsp 'Server password: ' RUSTVNC_SERVER_PASSWORD || exit 1
+  echo
+  [[ -n "$RUSTVNC_SERVER_PASSWORD" ]] || exit 1
+  export RUSTVNC_SERVER_PASSWORD
+  cargo run --release -p rfb-server -- run --bind 127.0.0.1:5900 --username admin
+)
 ```
 
+For interactive approval on Windows or Linux, use **This device** in the desktop app. The standalone `--require-approval` option opens a Windows dialog; on other platforms it rejects every request.
+
 ### Quality Gates & Testing
+
+The last command requires `cargo-deny`.
 
 ```bash
 cargo fmt --all -- --check

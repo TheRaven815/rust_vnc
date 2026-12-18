@@ -327,37 +327,39 @@ fn main() -> ExitCode {
             };
 
             rt.block_on(async move {
-                let capturer = if synthetic {
-                    Box::new(SyntheticCapturer::new(1280, 720).with_animation(true))
-                } else {
-                    match create_default_capturer() {
-                        Ok(c) => c,
-                        Err(e) => {
-                            eprintln!("Capture init failed: {e}");
-                            return ExitCode::FAILURE;
-                        }
-                    }
-                };
-                let injector = create_default_injector();
                 let approver: Arc<dyn ConnectionApprover> = if require_approval {
                     Arc::new(NativePromptApprover::default())
                 } else {
                     Arc::new(StaticApprover::allow())
                 };
 
-                let mut handle =
-                    match RfbServer::start_with_backends(cfg, capturer, injector, approver).await {
-                        Ok(h) => h,
-                        Err(e) => {
-                            eprintln!("Failed to start rustvnc-server: {e}");
-                            return ExitCode::FAILURE;
-                        }
-                    };
+                let started = if synthetic {
+                    RfbServer::start_with_backends(
+                        cfg,
+                        Box::new(SyntheticCapturer::new(1280, 720).with_animation(true)),
+                        Box::new(rfb_server::NoopInputInjector),
+                        approver,
+                    )
+                    .await
+                } else {
+                    RfbServer::start_with_approver(cfg, approver).await
+                };
+                let mut handle = match started {
+                    Ok(h) => h,
+                    Err(e) => {
+                        eprintln!("Failed to start rustvnc-server: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
 
                 println!("rustvnc-server listening on {}", handle.local_addr);
                 println!("TLS X.509 SHA-256: {}", handle.tls_cert_sha256);
 
-                while let Some(ev) = handle.events_rx.recv().await {
+                loop {
+                    let ev = tokio::select! {
+                        () = handle.cancel.cancelled() => break,
+                        Some(ev) = handle.events_rx.recv() => ev,
+                    };
                     match ev {
                         ServerEvent::ViewerConnected {
                             connection_id,
@@ -381,6 +383,7 @@ fn main() -> ExitCode {
                         }
                     }
                 }
+                handle.shutdown().await;
                 ExitCode::SUCCESS
             })
         }

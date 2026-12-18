@@ -178,6 +178,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
+            libclang-dev libpipewire-0.3-dev \
             libdbus-1-dev \
             libxkbcommon-dev \
             libwayland-dev \
@@ -312,6 +313,13 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          DOWNLOAD_NOTES: |
+            **Viewer + Server** are built into the same app on Windows and Linux. To share your screen, open **This device → Start Server**.
+
+            - **Windows x64:** Run the `.exe` directly, extract the portable `.zip`, or install the `.msi`.
+            - **Linux x64:** Extract the `.tar.gz` and run `./rustvnc` inside the extracted folder.
+
+            The ZIP, MSI and Linux archive also include `rustvnc-server` for standalone use from the command line.
         run: |
           set -euo pipefail
           TAG="${{ needs.meta.outputs.tag }}"
@@ -321,7 +329,7 @@ jobs:
             echo "Release ${TAG} already exists; uploading/replacing assets..."
             gh release upload "${TAG}" --repo "${GH_REPO}" release-assets/* --clobber
           else
-            ARGS=(release create "${TAG}" --repo "${GH_REPO}" --title "RustVNC ${TAG}" --generate-notes)
+            ARGS=(release create "${TAG}" --repo "${GH_REPO}" --title "RustVNC ${TAG}" --notes "${DOWNLOAD_NOTES}" --generate-notes)
             if [[ "${IS_PRE}" == "true" ]]; then
               ARGS+=(--prerelease)
             fi

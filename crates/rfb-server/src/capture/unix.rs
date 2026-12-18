@@ -1,6 +1,4 @@
-//! Linux (Wayland `grim`/portal & X11 `xrandr`/PPM) and macOS (`screencapture` / CoreGraphics)
-//! pure-Rust screen capture adapters with automatic graceful fallback to [`SyntheticCapturer`]
-//! when running headless (e.g. CI containers without a display server).
+//! X11 and macOS capture adapters. Wayland requires a shared portal grant.
 
 use std::process::Command;
 
@@ -13,9 +11,7 @@ use crate::capture::{
 use crate::encoder::TileDiffer;
 use crate::error::ServerError;
 
-/// Platform screen capturer for Linux (Wayland/X11) and macOS (`ScreenCaptureKit`/`screencapture`),
-/// using zero C/unsafe build dependencies and falling back cleanly to a synthetic framebuffer
-/// when no live desktop session is present.
+/// Screen capturer for X11 and macOS.
 #[derive(Debug)]
 pub struct UnixScreenCapturer {
     kind: CaptureBackendKind,
@@ -30,9 +26,7 @@ pub struct UnixScreenCapturer {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UnixCaptureTool {
-    /// Wayland `grim -t ppm -` (wlroots / Sway / Hyprland / Raspberry Pi Wayfire).
-    WaylandGrim,
-    /// X11 `import -window root ppm:-` (`ImageMagick`) or `xwd` fallback.
+    /// X11 `import -window root ppm:-` (`ImageMagick`).
     X11Import,
     /// macOS `screencapture -x -t bmp` (works without native `ObjC` FFI).
     #[allow(dead_code)]
@@ -42,6 +36,12 @@ enum UnixCaptureTool {
 impl UnixScreenCapturer {
     /// Probes the host Unix desktop environment and constructs the best available capturer.
     pub fn new() -> Result<Self, ServerError> {
+        #[cfg(target_os = "linux")]
+        if crate::wayland::is_session() {
+            return Err(ServerError::Capture(
+                "Wayland requires a desktop portal session".into(),
+            ));
+        }
         let (kind, live_tool, monitors) = probe_unix_environment();
         let width = monitors.iter().map(|m| m.width).max().unwrap_or(1280);
         let height = monitors.iter().map(|m| m.height).max().unwrap_or(720);
@@ -69,20 +69,6 @@ impl UnixScreenCapturer {
     fn capture_live_ppm(&mut self) -> Option<(u16, u16, Vec<u8>)> {
         let tool = self.live_tool?;
         match tool {
-            UnixCaptureTool::WaylandGrim => {
-                let mut cmd = Command::new("grim");
-                cmd.args(["-t", "ppm", "-"]);
-                if let Some(idx) = self.selected_monitor
-                    && let Some(m) = self.monitors.get(idx)
-                {
-                    cmd.args(["-o", &m.name]);
-                }
-                let out = cmd.output().ok()?;
-                if !out.status.success() {
-                    return None;
-                }
-                parse_p6_ppm_to_rgba(&out.stdout)
-            }
             UnixCaptureTool::X11Import => {
                 let out = Command::new("import")
                     .args(["-window", "root", "ppm:-"])
@@ -192,17 +178,8 @@ fn probe_unix_environment() -> (
 
     #[cfg(not(target_os = "macos"))]
     {
-        let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
         let has_x11 = std::env::var_os("DISPLAY").is_some();
-        let kind = if is_wayland {
-            CaptureBackendKind::LinuxPipeWire
-        } else {
-            CaptureBackendKind::LinuxX11
-        };
-
-        let tool = if is_wayland && command_exists("grim") {
-            Some(UnixCaptureTool::WaylandGrim)
-        } else if has_x11 && command_exists("import") {
+        let tool = if has_x11 && command_exists("import") {
             Some(UnixCaptureTool::X11Import)
         } else {
             None
@@ -210,18 +187,14 @@ fn probe_unix_environment() -> (
 
         let monitors = vec![MonitorInfo {
             id: 1,
-            name: if is_wayland {
-                "Wayland-1".to_owned()
-            } else {
-                "X11-Display-0".to_owned()
-            },
+            name: "X11-Display-0".to_owned(),
             x: 0,
             y: 0,
             width: 1280,
             height: 720,
             primary: true,
         }];
-        (kind, tool, monitors)
+        (CaptureBackendKind::LinuxX11, tool, monitors)
     }
 }
 

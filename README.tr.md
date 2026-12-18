@@ -4,7 +4,7 @@
 
 # RustVNC
 
-**Modern, %100 Saf Rust, Çapraz Platform VNC İstemcisi ve Yerleşik VNC Sunucusu**
+**Rust ile yazılmış tek bir masaüstü uygulamasında VNC istemcisi ve sunucusu**
 
 [![English](https://img.shields.io/badge/Language-English-2F6FED?style=for-the-badge)](README.md)
 [![Türkçe](https://img.shields.io/badge/Dil-T%C3%BCrk%C3%A7e-E0823D?style=for-the-badge)](README.tr.md)
@@ -15,7 +15,7 @@
 [![Rust 1.95+](https://img.shields.io/badge/Rust-1.95%2B%20(Edition%202024)-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Lisans: MIT OR Apache-2.0](https://img.shields.io/badge/Lisans-MIT%20OR%20Apache--2.0-10B981.svg)](LICENSE-MIT)
 [![Güvenli Bellek](https://img.shields.io/badge/Core-forbid(unsafe__code)-0EA5E9)](Cargo.toml)
-[![Platformlar](https://img.shields.io/badge/Platformlar-Windows%20%7C%20Linux%20%7C%20macOS-475569)](#hızlı-başlangıç)
+[![İndir](https://img.shields.io/badge/%C4%B0ndir-Windows%20%7C%20Linux-475569)](https://github.com/TheRaven815/rust_vnc/releases/latest)
 
 <br />
 
@@ -27,14 +27,26 @@
 
 ## Genel Bakış
 
-**RustVNC** (`rustvnc` & `rustvnc-server`), varsayılan olarak **%100 saf Rust** ile yazılmış, derleme için CMake, NASM veya OpenSSL gerektirmeyen yüksek performanslı ve güvenlik odaklı bir uzak masaüstü uygulamasıdır. `winit`, `wgpu` ve `egui` üzerine kurulu modern arayüzüyle GPU hızlandırmalı çoklu oturum yönetimi, kurumsal şifreleme (`VeNCrypt` TLS 1.3, `RA256`/`RA2`, Apple `ARD`) ve yerleşik VNC sunucusunu modüler bir Cargo workspace içinde bir araya getirir.
+**RustVNC** ile aynı uygulamadan (`rustvnc`) uzak bilgisayarlara bağlanabilir ve kendi ekranınızı paylaşabilirsiniz. Birden fazla oturumu sekmelerde veya ayrı pencerelerde yönetebilirsiniz. Sunucuyu masaüstü uygulamasından bağımsız çalıştırmak isterseniz `rustvnc-server` dosyasını kullanabilirsiniz.
 
-| Temel İlke | Pratikte Ne Sağlar? |
-| :--- | :--- |
-| **Varsayılan %100 Saf Rust** | Windows, Linux ve macOS'ta harici C bağımlılığı olmadan tek `cargo build` ile derlenir (`rustls`, `zlib-rs`, `zune-jpeg`, `jpeg-encoder`). Opsiyonel `turbojpeg` / `h264` feature'ları desteklenir. |
-| **Bellek ve Süreç Güvenliği** | Tüm 9 protokol, kodek, kripto, ayar, IPC ve arayüz crate'inde `#![forbid(unsafe_code)]` zorunludur. OS FFI çağrıları yalnızca `rfb-hardening` ve `rfb-server` içinde izole edilir. |
-| **GPU Hızlandırmalı Arayüz** | Kirli bölge (`Region`) bazlı `wgpu` doku güncellemeleri, hibrit sekme + bağımsız çoklu monitör pencereleri, SQLite önbellekli önizlemeler ve uyarlanabilir `QualSelector`. |
-| **İstemci + Yerleşik Sunucu** | Tüm standart VNC sunucularına bağlanın **ve** uygulamadaki **Bu Cihaz** panelinden ya da bağımsız `rustvnc-server` CLI / Windows Servisi ile kendi ekranınızı güvenle paylaşın. |
+## İndirme
+
+Tek dosyalık Windows EXE’si dahil tüm [Windows ve Linux x64 paketleri](https://github.com/TheRaven815/rust_vnc/releases/latest) **hem istemciyi hem de sunucuyu** içerir.
+
+| Paket | Nasıl çalıştırılır? | Bağımsız `rustvnc-server` |
+| :--- | :--- | :---: |
+| Windows `.exe` | İndirdiğiniz dosyayı doğrudan çalıştırın. | Yok |
+| Windows taşınabilir `.zip` | Arşivi açıp `rustvnc.exe` dosyasını çalıştırın. | Var |
+| Windows `.msi` | Kurulumu tamamlayıp Başlat menüsünden **RustVNC Viewer**’ı açın. | Var |
+| Linux `.tar.gz` | Arşivi açıp çıkan klasörde `./rustvnc` komutunu çalıştırın. | Var |
+
+Linux’ta her iki çalıştırılabilir dosya da X11 dâhil tüm oturumlarda `libpipewire-0.3.so.0` kitaplığını kullanır. Bu dosyanın bulunamadığına dair hata alırsanız dağıtımınızın PipeWire çalışma zamanı paketini kurun.
+
+**Bağlanmak için** **Bağlantılar** sekmesini açıp uzak bilgisayarın adresini girin. Örnek: `192.168.1.20:5900`.
+
+**Ekranınızı paylaşmak için** **Bu cihaz** sekmesinde **Erişim Parolası** belirleyin, bağlantı onayını açık bırakın ve **Sunucuyu Başlat**’a tıklayın. Varsayılan `0.0.0.0:5900` adresi tüm IPv4 ağ arayüzlerini dinler. Bağlanacak kişiye `0.0.0.0` yerine bilgisayarınızın yerel ağdaki IP adresini verin.
+
+> Parolayı boş bırakırsanız sunucu parolasız bağlantıya izin verir ve şifrelenmemiş `None` seçeneğini de sunar. Her bağlantıda onay isteme ayarı bundan bağımsızdır.
 
 ---
 
@@ -42,7 +54,7 @@
 
 ### Masaüstü İstemcisi (`rustvnc`)
 - **Modern Çoklu Oturum Arayüzü:** Favoriler, etiketler, arama, yerel ağda mDNS/Bonjour keşfi (`_rfb._tcp.local.`), SQLite önbellekli masaüstü önizlemeleri, hibrit sekme çubuğu + ayrılabilir OS pencereleri (`MultiSurface`), tam **Türkçe / İngilizce** dil desteği ve koyu/açık tema.
-- **Yüksek Verimli Saf Rust Kodekleri:** `Tight` + `zune-jpeg`, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`, `CopyRect`, `Raw` ve takılabilir decoder destekli H.264/OpenH264 Annex-B çerçeveleme.
+- **Piksel kodlamaları:** `Tight` + JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`, `CopyRect` ve `Raw`. Uygulama H.264/OpenH264 veri çerçevelerini okuyabilir ancak varsayılan derlemede H.264 video çözücüsü yoktur.
 - **Düşük Gecikmeli Kare Akışı:** Adanmış CPU decode iş parçacığı, `Fence` RTT ölçümü, `ContinuousUpdates`, `ExtendedDesktopSize`, `ClientRedirect (-311)` yönlendirme onayı ve hızlı `BGRA`/`RGBA`/`RGB565` piksel dönüşümü.
 - **Zengin Üretkenlik Araçları:**
   - **Pano Senkronizasyonu:** Çift yönlü `ExtendedClipboard` + yankı engellemeli klasik Latin-1/UTF-8 pano aktarımı.
@@ -51,11 +63,20 @@
   - **İş Birliği ve Araçlar:** Dosya Yöneticisi, canlı Sohbet paneli, ekran üzeri Çizim/İşaretleme, Uzak Yazdırma (`RemotePrinting -322`), XVP güç kontrolü, Sistem Tepsisi (System Tray) ve tek örnekli `rustvnc://` URI / `.vnc` dosya açma.
 - **Esnek Ağ ve Proxy Desteği:** Doğrudan TCP, HTTP `CONNECT`, SOCKS5, **Windows WinHTTP** otomatik sistem proxy çözümlemesi (WPAD/PAC ve IE ayarları) ve Reverse VNC (`rustvnc listen`).
 
-### Yerleşik VNC Sunucusu (`rustvnc-server` & Uygulama İçi "Bu Cihaz")
-- **Çapraz Platform Ekran Yakalama ve Girdi:** Windows DXGI Desktop Duplication / GDI + Türkçe/Unicode uyumlu `SendInput`, ayrıca C bağımlılığı olmayan Linux/macOS yakalama (`grim`/`import`/`screencapture`) ve girdi (`xdotool`/`ydotool`) bağdaştırıcıları.
-- **Varsayılan Şifreli Erişim:** `VeNCrypt` TLS 1.3 (`X509Plain`, `TLSPlain`), `RA256` (RSA-2048 + AES-256-EAX) ve isteğe bağlı `VncAuth` desteği.
+### VNC sunucusu (yerleşik veya bağımsız)
+- **Windows:** Ekran yakalamak için DXGI Desktop Duplication, bu yöntem kullanılamazsa GDI devreye girer. Klavye ve fare denetimi için `SendInput` kullanılır.
+- **Linux / Wayland:** Masaüstünün `ScreenCast` portalı ve PipeWire üzerinden tek bir monitör paylaşılır. `RemoteDesktop` izniyle bağlanan kullanıcılar klavyeyi kullanabilir, imleci hareket ettirebilir, tıklayabilir, sürükleyebilir ve kaydırabilir.
+- **Linux / X11:** Ekran yakalamak için `import` (ImageMagick), klavye ve fare denetimi için `xdotool` gerekir.
+- **macOS:** Ekran yakalama için `screencapture` kullanılır. Mevcut sürüm süreci macOS paketi yayımlamıyor.
+- **Kimlik doğrulama:** `VeNCrypt` (TLS 1.3), tanımlanan kimlik bilgilerine göre `X509Plain`, `X509Vnc` veya `X509None` sunar. Parola belirlendiğinde varsayılan olarak `RA256` da etkinleşir. Şifrelenmemiş eski `VncAuth` yöntemi isteğe bağlıdır.
 - **Erişim Kontrolü ve Gizlilik Modu:** Rol Tabanlı Erişim Kontrolü (`Admin`, `Standard`, `ViewOnly`, `InputOnly`), etkileşimli `AllowConnection` bağlantı onay penceresi, 9 haneli **Code Connect** tek kullanımlık kod üretimi ve **özel JPEG perde görseli** destekli Windows Gizlilik Modu (`WDA_EXCLUDEFROMCAPTURE`).
-- **Kurumsal Barındırma:** Yönetici yetkisi gerektirmeyen Kullanıcı Modu'nda veya Win32 SCM üzerinden **Windows Session 0 Servisi** + Named Pipe Broker mimarisiyle çalışabilir.
+- **Bağımsız kullanım:** `rustvnc-server run` sunucuyu kullanıcı modunda başlatır. Windows hizmeti ve oturum aracısı için ayrı komutlar vardır. MSI kurulumu bunları otomatik olarak başlatmaz.
+
+#### Wayland masaüstünü paylaşma
+
+Sunucuyu açık masaüstü oturumundan başlatın ve sistemin açtığı pencerede bir monitör seçin. Bunun için PipeWire, `xdg-desktop-portal` ve masaüstünüzle uyumlu bir portal sağlayıcısı gerekir. Yalnızca `ScreenCast` kullanılabiliyorsa sunucuyu başlatmadan önce **Sadece İzle** rolünü seçin (komut satırında `--role viewonly`). Bu modda klavye veya fare izni istenmez.
+
+Sunucu, paylaşımı onaylayıp ilk görüntü karesi alındıktan sonra bağlantı kabul eder. İzni reddederseniz sunucu başlamaz. Masaüstünden paylaşımı sonlandırdığınızda sunucu durur ve bağlantılar kesilir. Yeniden başlatmak için yeni bir paylaşım oturumu gerekir.
 
 ---
 
@@ -65,9 +86,10 @@
   <img src="docs/assets/security-stack.svg" alt="RustVNC Çok Katmanlı Güvenlik Mimarisi" width="960" />
 </div>
 
-- **TOFU Sunucu Kimlik Doğrulama (`SecVerifier`):** Her RSA/X.509 sunucu anahtarı SHA-256 + 6 kelimelik parmak izi ile doğrulanır; anahtar değiştiğinde MITM saldırısına karşı bağlantı anında kesilir (`DeviceIdentityChanged`).
-- **Sıfırlanan Sırlar (`zeroize`):** Parolalar işletim sistemi kasasında (Windows Credential Manager, macOS Keychain, Linux Secret Service) veya otomatik kilitlemeli isteğe bağlı **Argon2id + AES-256-GCM Ana Parola Kasası**nda saklanır.
-- **İşletim Sistemi Süreç Sertleştirmesi (`rfb-hardening`):** Açılışta Windows DEP, ASLR, sıkı handle kontrolü ve ACG (Linux'ta Landlock + seccomp-bpf) politikalarını uygular; Ed25519 imzalı güncelleme doğrulaması ve tek tıkla sırları maskelenmiş Tanılama ZIP paketi sunar.
+- **Sunucu kimliği:** İstemci, RSA/X.509 kimlikleri için SHA-256 parmak izini ve altı kelimelik bir özeti gösterir. Kayıtlı kimlik değişirse bağlantıyı reddedebilir veya yeni kimliğe güvenebilirsiniz.
+- **Kayıtlı parolalar:** Parolanızı kaydetmeyi seçerseniz masaüstü uygulaması işletim sisteminin kimlik bilgisi deposunu kullanır.
+- **Süreç koruması:** `rfb-hardening`, açılışta platforma özgü korumaları etkinleştirmeyi dener. Grafik arayüzü, GPU sürücülerinin dinamik kod çalıştırmasına izin verir.
+- **İndirilen dosyalar:** Paketin SHA-256 değerini aynı sürümdeki `SHA256SUMS.txt` ile karşılaştırabilirsiniz. Yayımlanan `update-manifest.json` imzasızdır. Ayrı bir komut olan `verify-update` ise Ed25519 imzalı bir bildirim dosyası gerektirir.
 
 ---
 
@@ -78,12 +100,12 @@
 | **RealVNC Server** | `3.8` *(5.x/6.x'ten sorunsuz düşürme)* | `RA256`, `RA2`, `VeNCrypt` | `Tight`, `ZRLE`, `TRLE`, `Hextile`, `CopyRect`, `Raw` |
 | **WayVNC** *(wlroots / Raspberry Pi)* | `3.8` | `VeNCrypt` TLS, `RA256`, `VncAuth`, `None` | `Tight` + JPEG, `ZRLE`, `Hextile`, `Raw` |
 | **TigerVNC** *(`Xvnc` / `x0vncserver`)* | `3.8` | `VeNCrypt` (`TLS*`/`X509*`), `RA2`/`RA256`, `VncAuth` | `Tight`, `ZRLE`, `TRLE`, `Hextile`, `CopyRect`, `Raw` |
-| **TightVNC** | `3.8` | `VncAuth`, `None` | `Tight` + JPEG, `Hextile`, `CopyRect`, `CoRRE`, `RRE`, `Raw` |
-| **x11vnc** | `3.8` | `VeNCrypt`, `VncAuth`, `None` | `Tight`, `ZRLE`, `Zlib`, `ZlibHex`, `Hextile`, `Raw` |
+| **TightVNC** | `3.8` | `VncAuth`, `None` | `Tight` + JPEG, `Hextile`, `CopyRect`, `RRE`, `Raw` |
+| **x11vnc** | `3.8` | `VeNCrypt`, `VncAuth`, `None` | `Tight`, `ZRLE`, `Zlib`, `Hextile`, `CopyRect`, `Raw` |
 | **QEMU VNC** | `3.8` | `VeNCrypt` TLS/X.509, `VncAuth`, `None` | `Tight`, `ZRLE`, `Hextile`, `Raw` + QEMU Ses/Tuş/LED |
 | **Apple Screen Sharing** | `3.8` | `ARD / DH (30)`, `VncAuth` | `ZRLE`, `Zlib`, `Hextile`, `Raw` |
 
-> Detaylı uyumluluk tablosu için [`docs/COMPATIBILITY_MATRIX.md`](docs/COMPATIBILITY_MATRIX.md) ve tel protokolü notları için [`docs/RA2_RA256_PROTOCOL.md`](docs/RA2_RA256_PROTOCOL.md) belgelerine göz atabilirsiniz.
+> Ayrıntılar için [uyumluluk tablosuna](docs/COMPATIBILITY_MATRIX.md) ve [RA2/RA256 protokol notlarına](docs/RA2_RA256_PROTOCOL.md) bakın.
 
 ---
 
@@ -94,14 +116,14 @@
 </div>
 
 <details>
-<summary><strong>11 Cargo workspace crate'inin tamamını incele</strong></summary>
+<summary><strong>Çalışma alanındaki 11 Rust paketini incele</strong></summary>
 
 | Crate | Unsafe Politikası | Sorumluluk Alanı |
 | :--- | :---: | :--- |
 | `rfb-core` | `forbid` | RFB 3.3–3.8 protokol tipleri, güvenlik/encoding kimlikleri, `PixelFormat`, hata modeli |
 | `rfb-transport` | `forbid` | Asenkron TCP, HTTP `CONNECT` & SOCKS5 proxy, Reverse VNC dinleyici, mDNS keşfi |
 | `rfb-crypto` | `forbid` | `VeNCrypt` TLS/X.509 (`rustls`), `RA2`/`RA256` (RSA + AES-EAX), Apple `ARD`, `VncAuth`, `SecVerifier` |
-| `rfb-decode` | `forbid` | Saf Rust çözücüler (`Tight`/JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`, `H264`) |
+| `rfb-decode` | `forbid` | Piksel çözücüleri (`Tight`/JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`) ve H.264 çerçeve işleme |
 | `rfb-framebuffer` | `forbid` | Kirli bölge destekli RGBA tamponu, hızlı piksel dönüşümü, güvenli `CopyRect` |
 | `rfb-config` | `forbid` | Öncelikli ayar kayıt defteri, SQLite deposu, `.vnc` ayrıştırıcı, OS Keyring, Argon2id kasası, Ed25519 güncelleyici |
 | `rfb-ipc` | `forbid` | `EventBus`, tek örnekli yerel IPC, `rustvnc://` URI ayrıştırıcı, halka tamponlu yapısal loglama |
@@ -116,25 +138,33 @@
 
 ## Hızlı Başlangıç
 
-### Gereksinimler
+### Derleme gereksinimleri
 - **Rust `1.95+`** (Edition 2024) — [rustup.rs](https://rustup.rs/) üzerinden kurabilirsiniz.
-- Varsayılan derleme için ek C/C++ aracı gerekmez (`cargo build` doğrudan çalışır).
+- Platformunuza uygun bir derleyici ve bağlayıcı gerekir. Ubuntu’da [sürüm paketleri oluşturulurken](.github/workflows/release.yml) kullanılan geliştirme paketlerini şu komutlarla kurabilirsiniz:
 
-### İstemciyi Derleme ve Çalıştırma (`rustvnc`)
+```bash
+sudo apt-get update
+sudo apt-get install build-essential pkg-config libdbus-1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libclang-dev libpipewire-0.3-dev
+```
+
+### Masaüstü uygulamasını derleme ve çalıştırma (`rustvnc`)
+
+Örnekleri ayrı ayrı çalıştırın. `192.0.2.10` yerine uzak bilgisayarın adresini yazın.
 
 ```bash
 # Depoyu klonlayın
 git clone https://github.com/TheRaven815/rust_vnc.git
 cd rust_vnc
 
-# Masaüstü Adres Defteri arayüzünü başlatın
+# İstemciyi ve yerleşik sunucu panelini içeren uygulamayı açın
 cargo run --release -p rfb-app
 
 # Bir VNC sunucusuna doğrudan bağlanın
 cargo run --release -p rfb-app -- connect 192.0.2.10:5900 --encryption always-maximum
 
-# .vnc profili veya rustvnc:// URI ile açın (tek örnekli IPC destekli)
+# Bir rustvnc:// adresini veya .vnc profilini açın
 cargo run --release -p rfb-app -- open "rustvnc://192.0.2.10:5900?encryption=PreferOn"
+cargo run --release -p rfb-app -- open "example.vnc"
 
 # Gelen Reverse VNC sunucu bağlantısı için dinlemeye geçin
 cargo run --release -p rfb-app -- listen --bind 0.0.0.0:5500
@@ -142,23 +172,29 @@ cargo run --release -p rfb-app -- listen --bind 0.0.0.0:5500
 # Yerel ağdaki VNC sunucularını mDNS / Bonjour ile keşfedin
 cargo run --release -p rfb-app -- discover --timeout-secs 3
 
-# Sırları maskelenmiş Tanılama ZIP paketi dışa aktarın
+# Hassas bilgileri maskelenmiş bir tanılama ZIP dosyası oluşturun
 cargo run --release -p rfb-app -- diagnostics
 ```
 
 ### Bağımsız VNC Sunucusunu Çalıştırma (`rustvnc-server`)
 
+Yerel bir deneme için aşağıdaki örneği Bash’te çalıştırın. Parola yazarken ekranda görünmez. Sunucu yalnızca `127.0.0.1:5900` adresini dinler.
+
 ```bash
-# Etkileşimli bağlantı onayı ve gizlilik moduyla şifreli VNC sunucusu başlatın
-cargo run --release -p rfb-server -- run \
-  --bind 0.0.0.0:5900 \
-  --username admin \
-  --password "degistirin" \
-  --require-approval \
-  --privacy-mode
+(
+  read -rsp 'Sunucu parolası: ' RUSTVNC_SERVER_PASSWORD || exit 1
+  echo
+  [[ -n "$RUSTVNC_SERVER_PASSWORD" ]] || exit 1
+  export RUSTVNC_SERVER_PASSWORD
+  cargo run --release -p rfb-server -- run --bind 127.0.0.1:5900 --username admin
+)
 ```
 
+Windows veya Linux’ta her bağlantıyı elle onaylamak için uygulamadaki **Bu cihaz** sekmesini kullanın. Bağımsız sunucunun `--require-approval` seçeneği Windows’ta onay penceresi açar, diğer platformlarda ise tüm istekleri reddeder.
+
 ### Kalite Kontrolleri ve Testler
+
+Son komut için `cargo-deny` kurulu olmalıdır.
 
 ```bash
 cargo fmt --all -- --check
@@ -175,7 +211,7 @@ cargo deny check
 | :--- | :--- |
 | [Kullanım Kılavuzu](docs/USER_GUIDE.md) | Arayüz rehberi, kısayollar, CLI komutları, `.vnc` dosyaları ve URI kullanımı |
 | [Uyumluluk Matrisi](docs/COMPATIBILITY_MATRIX.md) | Desteklenen VNC sunucuları, güvenlik tipleri, kodekler ve RFB uzantıları |
-| [RA2 / RA256 Tel Protokolü](docs/RA2_RA256_PROTOCOL.md) | RSA-AES (`RA2`/`RA256`) ve `VeNCrypt 0.2` el sıkışma teknik notları |
+| [RA2 / RA256 Protokolü](docs/RA2_RA256_PROTOCOL.md) | RSA-AES (`RA2`/`RA256`) ve `VeNCrypt 0.2` bağlantı görüşmesine ilişkin teknik notlar |
 | [Geliştirici Kılavuzu](docs/DEVELOPER_GUIDE.md) | Workspace kuralları, fuzzing (`cargo-fuzz`) ve canlı sunucu testleri |
 | [Performans Ölçümleri](docs/PERFORMANCE_BENCHMARKS.md) | Criterion benchmark paketleri ve decoder performans profili |
 | [Paketleme ve İmzalama](docs/RELEASE_AND_SIGNING.md) | MSI / `.deb` / `.rpm` / AppImage / Flatpak / `.dmg` paketleme ve Ed25519 güncellemeleri |

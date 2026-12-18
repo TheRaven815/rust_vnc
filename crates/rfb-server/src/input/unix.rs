@@ -1,5 +1,4 @@
-//! Linux (`xdotool` / `ydotool`) and macOS input injection adapters with zero C build
-//! dependencies and safe headless no-op degradation.
+//! Legacy X11 input. Wayland input is tied to the desktop portal capture grant.
 
 use std::process::Command;
 
@@ -13,14 +12,11 @@ use crate::input::{InputInjector, keysym_to_unicode};
 enum UnixInputTool {
     /// Linux X11 `xdotool`.
     Xdotool,
-    /// Linux Wayland `ydotool` (uinput daemon).
-    Ydotool,
     /// Headless / unavailable (no-op).
     None,
 }
 
-/// Cross-platform Unix [`InputInjector`] supporting X11 (`xdotool`) and Wayland (`ydotool`),
-/// degrading cleanly to a no-op when running headless.
+/// X11 input injector, disabled on Wayland even when `XWayland` is present.
 #[derive(Debug)]
 pub struct UnixInputInjector {
     tool: UnixInputTool,
@@ -37,9 +33,11 @@ impl UnixInputInjector {
     /// Probes the host Unix desktop environment and initializes the best available injector.
     #[must_use]
     pub fn new() -> Self {
-        let tool = if std::env::var_os("WAYLAND_DISPLAY").is_some() && cmd_exists("ydotool") {
-            UnixInputTool::Ydotool
-        } else if std::env::var_os("DISPLAY").is_some() && cmd_exists("xdotool") {
+        #[cfg(target_os = "linux")]
+        let x11 = !crate::wayland::is_session();
+        #[cfg(not(target_os = "linux"))]
+        let x11 = true;
+        let tool = if x11 && std::env::var_os("DISPLAY").is_some() && cmd_exists("xdotool") {
             UnixInputTool::Xdotool
         } else {
             UnixInputTool::None
@@ -89,18 +87,6 @@ impl InputInjector for UnixInputInjector {
                 if (button_mask & pointer_buttons::WHEEL_DOWN) != 0 {
                     let _ = Command::new("xdotool").args(["click", "5"]).status();
                 }
-            }
-            UnixInputTool::Ydotool => {
-                let _ = Command::new("ydotool")
-                    .args([
-                        "mousemove",
-                        "--absolute",
-                        "-x",
-                        &x.to_string(),
-                        "-y",
-                        &y.to_string(),
-                    ])
-                    .status();
             }
             UnixInputTool::None => {}
         }

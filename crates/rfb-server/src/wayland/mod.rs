@@ -1,0 +1,220 @@
+//! One non-persistent desktop portal session per server, shared by video and input.
+
+mod input;
+mod video;
+
+use std::time::Duration;
+
+use ashpd::desktop::{
+    CreateSessionOptions, Session, SessionPortal,
+    remote_desktop::{DeviceType, RemoteDesktop, SelectDevicesOptions, StartOptions},
+    screencast::{
+        CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
+        StartCastOptions, Stream,
+    },
+};
+use futures_util::StreamExt;
+use tokio_util::sync::CancellationToken;
+
+use crate::{AuthConfig, InputInjector, NoopInputInjector, ScreenCapturer, ServerError};
+
+type Backends = (Box<dyn ScreenCapturer>, Box<dyn InputInjector>);
+
+pub(super) fn is_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v.eq_ignore_ascii_case("wayland"))
+}
+
+fn portal_error(error: impl std::fmt::Display) -> ServerError {
+    ServerError::Capture(format!("Wayland desktop portal: {error}"))
+}
+
+fn devices(auth: &AuthConfig) -> DeviceType {
+    let mut devices = DeviceType::empty();
+    let default_login = auth.users.is_empty() || auth.allow_none || auth.vnc_password.is_some();
+    for permissions in default_login
+        .then(|| auth.default_role.default_permissions())
+        .into_iter()
+        .chain(auth.users.iter().map(|user| user.permissions))
+    {
+        if permissions.keyevents {
+            devices.insert(DeviceType::KEYBOARD);
+        }
+        if permissions.pointerevents {
+            devices.insert(DeviceType::POINTER);
+        }
+    }
+    devices
+}
+
+pub(super) async fn open(auth: &AuthConfig) -> Result<Backends, ServerError> {
+    tokio::time::timeout(Duration::from_secs(120), request(devices(auth)))
+        .await
+        .map_err(|_| portal_error("screen selection timed out"))?
+}
+
+async fn request(required: DeviceType) -> Result<Backends, ServerError> {
+    // A private connection also releases pending requests if startup is cancelled.
+    let bus = ashpd::zbus::Connection::session()
+        .await
+        .map_err(portal_error)?;
+    let cast = Screencast::with_connection(bus.clone())
+        .await
+        .map_err(portal_error)?;
+    let mut options = SelectSourcesOptions::default()
+        .set_sources(SourceType::MONITOR)
+        .set_multiple(false);
+    if cast
+        .available_cursor_modes()
+        .await
+        .is_ok_and(|m| m.contains(CursorMode::EMBEDDED))
+    {
+        options = options.set_cursor_mode(CursorMode::EMBEDDED);
+    }
+
+    let cancel = CancellationToken::new();
+    let guard = cancel.clone().drop_guard();
+    let (stream, fd, injector): (_, _, Box<dyn InputInjector>) = if required.is_empty() {
+        let session = cast
+            .create_session(CreateSessionOptions::default())
+            .await
+            .map_err(portal_error)?;
+        let session = monitor_session(session, cancel.clone()).await?;
+        cast.select_sources(&session, options)
+            .await
+            .map_err(portal_error)?
+            .response()
+            .map_err(portal_error)?;
+        let result = cast
+            .start(&session, None, StartCastOptions::default())
+            .await
+            .map_err(portal_error)?
+            .response()
+            .map_err(portal_error)?;
+        let stream = selected(result.streams())?;
+        let fd = cast
+            .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
+            .await
+            .map_err(portal_error)?;
+        (stream, fd, Box::new(NoopInputInjector))
+    } else {
+        let remote = RemoteDesktop::with_connection(bus)
+            .await
+            .map_err(portal_error)?;
+        if !remote
+            .available_device_types()
+            .await
+            .map_err(portal_error)?
+            .contains(required)
+        {
+            return Err(portal_error(
+                "RemoteDesktop input unavailable; select ViewOnly for screen sharing",
+            ));
+        }
+        let session = remote
+            .create_session(CreateSessionOptions::default())
+            .await
+            .map_err(portal_error)?;
+        let session = monitor_session(session, cancel.clone()).await?;
+        remote
+            .select_devices(
+                &session,
+                SelectDevicesOptions::default().set_devices(required),
+            )
+            .await
+            .map_err(portal_error)?
+            .response()
+            .map_err(portal_error)?;
+        cast.select_sources(&session, options)
+            .await
+            .map_err(portal_error)?
+            .response()
+            .map_err(portal_error)?;
+        let result = remote
+            .start(&session, None, StartOptions::default())
+            .await
+            .map_err(portal_error)?
+            .response()
+            .map_err(portal_error)?;
+        if !result.devices().contains(required) {
+            return Err(portal_error(
+                "input permission denied; select ViewOnly to share without control",
+            ));
+        }
+        let stream = selected(result.streams())?;
+        let fd = cast
+            .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
+            .await
+            .map_err(portal_error)?;
+        let injector = input::start(remote, session, &stream, cancel.clone());
+        (stream, fd, injector)
+    };
+    let capture = video::start(fd, &stream, cancel).await?;
+    guard.disarm();
+    Ok((Box::new(capture), injector))
+}
+
+fn selected(streams: &[Stream]) -> Result<Stream, ServerError> {
+    match streams {
+        [stream]
+            if stream
+                .source_type()
+                .is_none_or(|source| source == SourceType::MONITOR)
+                && stream.pipe_wire_node_id() != u32::MAX =>
+        {
+            Ok(stream.clone())
+        }
+        _ => Err(portal_error("select exactly one monitor")),
+    }
+}
+
+async fn monitor_session<T: SessionPortal + Send + Sync + 'static>(
+    session: Session<T>,
+    cancel: CancellationToken,
+) -> Result<std::sync::Arc<Session<T>>, ServerError> {
+    let session = std::sync::Arc::new(session);
+    let owner = session.clone();
+    let (ready, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _guard = cancel.clone().drop_guard();
+        let closed = match owner.receive_closed().await {
+            Ok(closed) => closed,
+            Err(err) => {
+                let _ = ready.send(Err(portal_error(err)));
+                return;
+            }
+        };
+        let _ = ready.send(Ok(()));
+        tokio::pin!(closed);
+        tokio::select! {
+            _ = closed.next() => cancel.cancel(),
+            () = cancel.cancelled() => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), owner.close()).await;
+            }
+        }
+    });
+    rx.await.map_err(portal_error)??;
+    Ok(session)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Role, UserAccount};
+
+    #[test]
+    fn request_only_input_granted_by_host_policy() {
+        let mut auth = AuthConfig {
+            default_role: Role::ViewOnly,
+            ..AuthConfig::default()
+        };
+        assert!(devices(&auth).is_empty());
+        let mut user = UserAccount::new("test", "demo", Role::Standard);
+        user.permissions.keyevents = false;
+        auth.users.push(user);
+        auth.default_role = Role::Admin;
+        assert_eq!(devices(&auth), DeviceType::POINTER);
+        auth.allow_none = true;
+        assert_eq!(devices(&auth), DeviceType::KEYBOARD | DeviceType::POINTER);
+    }
+}

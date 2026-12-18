@@ -8,14 +8,13 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use rfb_server::input::create_default_injector;
 use rfb_server::{
     ApprovalDecision, AuthConfig, ChannelApprover, ConnectionApprover, PendingApproval,
-    PrivacyConfig, RfbServer, Role, ServerConfig, ServerEvent, ServerHandle, StaticApprover,
-    create_default_capturer,
+    PrivacyConfig, RfbServer, Role, ServerConfig, ServerError, ServerEvent, ServerHandle,
+    StaticApprover,
 };
 use tokio::runtime::Handle as RuntimeHandle;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
 use crate::dialogs::{paint_hairline, show_compact_modal};
@@ -38,6 +37,17 @@ pub struct ConnectedViewerEntry {
     pub role: Role,
     /// Negotiated security mechanism.
     pub security_detail: String,
+}
+
+struct Startup {
+    result: oneshot::Receiver<Result<ServerHandle, ServerError>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Startup {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 /// Interactive state for the in-process Inbound VNC Server embedded in `rfb-app`.
@@ -71,6 +81,7 @@ pub struct InboundServerState {
     pub curtain_jpeg_path: String,
     /// Running server handle, if active.
     handle: Option<ServerHandle>,
+    startup: Option<Startup>,
     /// Approval prompt receiver when `require_approval` is enabled.
     approval_rx: Option<mpsc::Receiver<PendingApproval>>,
     /// Queue of pending interactive `AllowConnection` requests.
@@ -114,6 +125,7 @@ impl Default for InboundServerState {
             lock_local_input: false,
             curtain_jpeg_path: String::new(),
             handle: None,
+            startup: None,
             approval_rx: None,
             pending_approvals: VecDeque::new(),
             connected_viewers: Vec::new(),
@@ -129,6 +141,10 @@ impl InboundServerState {
     #[must_use]
     pub const fn is_running(&self) -> bool {
         self.handle.is_some()
+    }
+
+    pub const fn is_starting(&self) -> bool {
+        self.startup.is_some()
     }
 
     /// Returns the number of currently connected remote viewers.
@@ -159,7 +175,7 @@ impl InboundServerState {
 
     /// Starts the embedded `rfb-server` instance on `rt_handle`.
     pub fn start(&mut self, rt_handle: &RuntimeHandle) {
-        if self.handle.is_some() {
+        if self.is_running() || self.is_starting() {
             return;
         }
         self.last_error = None;
@@ -212,15 +228,6 @@ impl InboundServerState {
             rsa_bits: 2048,
         };
 
-        let capturer = match create_default_capturer() {
-            Ok(c) => c,
-            Err(err) => {
-                self.last_error = Some(format!("Capture init failed: {err}"));
-                return;
-            }
-        };
-        let injector = create_default_injector();
-
         let (approver, approval_rx): (
             Arc<dyn ConnectionApprover>,
             Option<mpsc::Receiver<PendingApproval>>,
@@ -231,25 +238,46 @@ impl InboundServerState {
             (Arc::new(StaticApprover::allow()), None)
         };
 
-        match rt_handle.block_on(RfbServer::start_with_backends(
-            cfg, capturer, injector, approver,
-        )) {
+        // A portal grant can take minutes. Keep the UI and its Cancel button responsive.
+        let (tx, result) = oneshot::channel();
+        let task = rt_handle.spawn(async move {
+            let _ = tx.send(RfbServer::start_with_approver(cfg, approver).await);
+        });
+        self.approval_rx = approval_rx;
+        self.startup = Some(Startup { result, task });
+    }
+
+    fn poll_startup(&mut self) -> bool {
+        let Some(startup) = self.startup.as_mut() else {
+            return false;
+        };
+        let result = match startup.result.try_recv() {
+            Err(oneshot::error::TryRecvError::Empty) => return false,
+            Err(oneshot::error::TryRecvError::Closed) => {
+                Err(ServerError::Capture("startup cancelled".into()))
+            }
+            Ok(value) => value,
+        };
+        self.startup = None;
+        match result {
             Ok(handle) => {
                 let addr = handle.local_addr;
                 self.push_log(format!("Inbound VNC server started on {addr}"));
                 self.handle = Some(handle);
-                self.approval_rx = approval_rx;
                 self.connected_viewers.clear();
                 self.pending_approvals.clear();
             }
             Err(err) => {
+                self.approval_rx = None;
                 self.last_error = Some(format!("Failed to start inbound server: {err}"));
             }
         }
+        true
     }
 
     /// Stops the embedded `rfb-server` instance cleanly and releases Privacy Mode.
     pub fn stop(&mut self, rt_handle: &RuntimeHandle) {
+        self.startup = None;
         self.approval_rx = None;
         while let Some(pending) = self.pending_approvals.pop_front() {
             let _ = pending.respond.send(ApprovalDecision::Deny);
@@ -266,7 +294,20 @@ impl InboundServerState {
     ///
     /// Returns `true` if any state changed (so the caller can request a redraw).
     pub fn poll(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.poll_startup();
+        if self
+            .handle
+            .as_ref()
+            .is_some_and(|handle| handle.cancel.is_cancelled())
+        {
+            self.handle = None;
+            self.approval_rx = None;
+            self.pending_approvals.clear();
+            self.connected_viewers.clear();
+            self.active_code_connect = None;
+            self.push_log("Screen sharing ended; server stopped".into());
+            return true;
+        }
 
         let mut new_approvals = Vec::new();
         if let Some(ref mut rx) = self.approval_rx {
@@ -398,7 +439,15 @@ pub fn render_inbound_panel(
                         .strong(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if state.is_running() {
+                    if state.is_starting() {
+                        if ui
+                            .add(secondary_button(pal, t(locale, "İptal", "Cancel")))
+                            .clicked()
+                        {
+                            actions.stop_server = true;
+                        }
+                        ui.label(t(locale, "Başlatılıyor…", "Starting…"));
+                    } else if state.is_running() {
                         if ui
                             .add(
                                 danger_button(pal, t(locale, "Sunucuyu Durdur", "Stop Server"))
@@ -535,7 +584,7 @@ pub fn render_inbound_panel(
             }
 
             // Configuration is locked during a session; privacy controls stay live.
-            let editable = !state.is_running();
+            let editable = !state.is_running() && !state.is_starting();
             egui::Frame::NONE.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(

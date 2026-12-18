@@ -2,10 +2,29 @@
 **/*.rs.bk
 *.pdb
 *.log
+.DS_Store
+Thumbs.db
+
+# Local credentials and private keys
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+*.key
+*.p12
+*.pfx
+*.pem
+
+# RustVNC settings, saved connections and recordings
+/config.toml
+**/config/config.toml
+vault.json
+rustvnc.db
+rustvnc.db-*
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
-.env
-.env.local
-.DS_Store
-Thumbs.db
+*.vnc
+!/fuzz/corpus/fuzz_rfb_config/seed_sample.vnc
+rustvnc_*.avi
