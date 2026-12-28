@@ -41,6 +41,7 @@ use rfb_crypto::EncryptionLevel;
 use rfb_hardening::{HardeningConfig, HardeningReport, apply_process_hardening};
 use rfb_ipc::logging::{MemoryLogBuffer, current_hostname, init_logging};
 use rfb_ipc::{parse_vnc_uri, try_forward_to_primary};
+use rfb_platform::ParentConsole;
 use viewer::{EncodingPreset, LaunchOptions};
 use zeroize::Zeroizing;
 
@@ -377,13 +378,26 @@ fn subcommand_password_source(matches: &ArgMatches, subcmd: &str) -> Option<Valu
 
 fn main() -> ExitCode {
     updater::cleanup_previous_update_backup();
-    let matches = Cli::command().get_matches();
+    let matches = match Cli::command().try_get_matches() {
+        Ok(matches) => matches,
+        Err(err) => {
+            // Help, version and usage errors.
+            let _console = ParentConsole::attach();
+            err.exit()
+        }
+    };
     let connect_pw_source = subcommand_password_source(&matches, "connect");
     let listen_pw_source = subcommand_password_source(&matches, "listen");
     let cli = match Cli::from_arg_matches(&matches) {
         Ok(c) => c,
         Err(err) => err.exit(),
     };
+    // The windows must outlive a terminal they were started from, so commands that open one
+    // disconnect again before that.
+    let console = matches
+        .subcommand_name()
+        .is_some_and(|name| name != "gui")
+        .then(ParentConsole::attach);
     let log_buf = init_logging(&cli.log_level, 256);
 
     let is_gui_cmd = matches!(
@@ -396,8 +410,8 @@ fn main() -> ExitCode {
 
     match cli.command.unwrap_or(Command::Gui) {
         Command::Info => run_info(&log_buf, &hardening_report),
-        Command::Gui => run_gui(LaunchOptions::default(), log_buf, hardening_report),
-        Command::Open { target } => run_open(&target, log_buf, hardening_report),
+        Command::Gui => run_gui(LaunchOptions::default(), log_buf, hardening_report, console),
+        Command::Open { target } => run_open(&target, log_buf, hardening_report, console),
         Command::Connect {
             target,
             vnc_file,
@@ -425,6 +439,7 @@ fn main() -> ExitCode {
             },
             log_buf,
             hardening_report,
+            console,
         ),
         Command::Listen {
             bind,
@@ -445,6 +460,7 @@ fn main() -> ExitCode {
             },
             log_buf,
             hardening_report,
+            console,
         ),
         Command::Discover { timeout_secs } => run_discover(timeout_secs),
         Command::Diagnostics { output } => run_diagnostics(output, &log_buf, &hardening_report),
@@ -481,6 +497,7 @@ fn run_connect(
     args: ConnectCliArgs,
     log_buf: MemoryLogBuffer,
     hardening_report: HardeningReport,
+    console: Option<ParentConsole>,
 ) -> ExitCode {
     let mut stdin = std::io::stdin().lock();
     let (resolved_password, warnings) = match resolve_cli_password(
@@ -524,7 +541,7 @@ fn run_connect(
         eprintln!("Missing target address (provide <target> or --vnc-file <path>)");
         return ExitCode::FAILURE;
     }
-    run_gui(opts, log_buf, hardening_report)
+    run_gui(opts, log_buf, hardening_report, console)
 }
 
 struct ListenCliArgs {
@@ -541,6 +558,7 @@ fn run_listen(
     args: ListenCliArgs,
     log_buf: MemoryLogBuffer,
     hardening_report: HardeningReport,
+    console: Option<ParentConsole>,
 ) -> ExitCode {
     let mut stdin = std::io::stdin().lock();
     let (resolved_password, warnings) = match resolve_cli_password(
@@ -571,6 +589,7 @@ fn run_listen(
         },
         log_buf,
         hardening_report,
+        console,
     )
 }
 
@@ -889,7 +908,12 @@ const fn default_host_target() -> &'static str {
     }
 }
 
-fn run_open(target: &str, log_buf: MemoryLogBuffer, hardening_report: HardeningReport) -> ExitCode {
+fn run_open(
+    target: &str,
+    log_buf: MemoryLogBuffer,
+    hardening_report: HardeningReport,
+    console: Option<ParentConsole>,
+) -> ExitCode {
     let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -936,6 +960,7 @@ fn run_open(target: &str, log_buf: MemoryLogBuffer, hardening_report: HardeningR
         }
     }
 
+    drop(console);
     if let Err(err) = viewer::run_app_window(rt.handle(), opts, log_buf, hardening_report) {
         eprintln!("Viewer error: {err}");
         return ExitCode::FAILURE;
@@ -1012,6 +1037,7 @@ fn run_gui(
     options: LaunchOptions,
     log_buf: MemoryLogBuffer,
     hardening_report: HardeningReport,
+    console: Option<ParentConsole>,
 ) -> ExitCode {
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1024,6 +1050,7 @@ fn run_gui(
         }
     };
 
+    drop(console);
     if let Err(err) = viewer::run_app_window(rt.handle(), options, log_buf, hardening_report) {
         tracing::error!(target: "Viewer", %err, "Viewer exited with error");
         eprintln!("Viewer error: {err}");

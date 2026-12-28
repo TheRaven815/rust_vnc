@@ -243,6 +243,20 @@ mod tests {
             true,
         );
         assert_eq!(sub, Some(VeNCryptSubtype::X509Plain));
+
+        // What TigerVNC offers with its default settings: anonymous TLS and plain VncAuth.
+        let tigervnc = [258, 2].map(VeNCryptSubtype::from_u32);
+        assert_eq!(
+            prefer_on.select_vencrypt_subtype(&tigervnc, false, true),
+            Some(VeNCryptSubtype::VncAuth)
+        );
+        assert_eq!(strict.select_vencrypt_subtype(&tigervnc, false, true), None);
+        assert!(strict.without_vencrypt(true).is_none());
+        let fallback = prefer_on
+            .without_vencrypt(true)
+            .map(|policy| policy.allowed_security_types(true))
+            .unwrap_or_default();
+        assert_eq!(fallback[..], allowed_on[1..]);
     }
 
     #[tokio::test]

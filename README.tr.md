@@ -133,6 +133,7 @@ Sunucu, paylaşımı onaylayıp ilk görüntü karesi alındıktan sonra bağlan
 | `rfb-client` | `forbid` | Asenkron oturum durum makinesi, akış kontrolü (`Fence`, `ContinuousUpdates`), imleç ve pano yöneticileri |
 | `rfb-app` | `forbid` | Masaüstü arayüz (`winit` + `wgpu` + `egui`), CLI, canlı ses, MJPEG kaydedici, yazdırma, sistem tepsisi, sunucu paneli |
 | `rfb-hardening` | `deny` *(izole FFI)* | Windows Süreç Sertleştirmesi, Linux Landlock/seccomp-bpf, Windows WinHTTP proxy çözümleyici |
+| `rfb-platform` | `deny` *(izole FFI)* | Klavye kısayollarını yakalama (Windows, Wayland, X11) ve Windows arayüz programının terminal çıktısı |
 | `rfb-server` | `deny` *(izole FFI)* | Yerleşik VNC sunucusu (`rustvnc-server`), ekran yakalama ve girdi enjeksiyonu, RBAC, Gizlilik Modu, deneysel Win32 Servisi |
 
 </details>

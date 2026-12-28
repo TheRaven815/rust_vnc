@@ -30,7 +30,6 @@ use rfb_framebuffer::{
 use rfb_transport::{
     BoxedStream, BufferedStream, ProxyConfig, TcpConfig, connect_via_proxy, parse_target,
 };
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
@@ -39,9 +38,13 @@ use crate::cursor::{
     CursorShape, decode_cursor_rect, decode_cursor_with_alpha_rect, decode_xcursor_rect,
 };
 use crate::pipeline::{DecodeJob, DecoderPipeline};
+use crate::queue::{QueueReceiver, QueueSender, queue};
 
 /// Default minimum interval between consecutive move-only `PointerEvent` messages (~60 Hz).
 pub const DEFAULT_POINTER_EVENT_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Longest time a cancelled session may use to release keys and buttons on the server.
+const RELEASE_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Pseudo-encodings supported by `rfb-client` and advertised in `SetEncodings`.
 #[must_use]
@@ -555,9 +558,9 @@ pub struct SessionHandle {
     /// Shared 32-bit front buffer updated as frames arrive.
     pub framebuffer: Arc<SharedFramebuffer>,
     /// Channel for sending keyboard/pointer/clipboard/resize/quality/disconnect commands.
-    pub input_tx: mpsc::Sender<SessionInput>,
+    pub input_tx: QueueSender<SessionInput>,
     /// Channel receiving asynchronous session events (`FrameUpdated`, `StatsUpdated`, `Closed`, etc.).
-    pub event_rx: mpsc::Receiver<SessionEvent>,
+    pub event_rx: QueueReceiver<SessionEvent>,
     /// Token that cleanly cancels the background network task.
     pub cancel: CancellationToken,
     /// Background task join handle.
@@ -567,6 +570,30 @@ pub struct SessionHandle {
 /// Establishes a TCP (or proxied) connection to `config.target`, performs the RFB handshake,
 /// and spawns the background session I/O loop and dedicated CPU decoder thread.
 pub async fn connect(config: SessionConfig) -> Result<SessionHandle, RfbError> {
+    let fallback = config
+        .security_policy
+        .without_vencrypt(config.password.is_some())
+        .map(|security_policy| SessionConfig {
+            security_policy,
+            ..config.clone()
+        });
+    let anonymous_tls = match open_connection(config).await {
+        Err(err @ RfbError::AnonymousTlsOnly { .. }) => err,
+        other => return other,
+    };
+    let Some(fallback) = fallback else {
+        return Err(anonymous_tls);
+    };
+    // Selecting VeNCrypt cannot be undone, so the other types need a new connection. The user
+    // is still asked before an unencrypted one is used.
+    tracing::info!(target: "RfbClient", "Server only offers anonymous TLS, trying other security types");
+    match open_connection(fallback).await {
+        Err(RfbError::NoSecurityTypes { .. }) => Err(anonymous_tls),
+        other => other,
+    }
+}
+
+async fn open_connection(config: SessionConfig) -> Result<SessionHandle, RfbError> {
     let (host, port) = parse_target(&config.target, branding::DEFAULT_RFB_PORT)?;
     let (stream, peer_addr) = connect_via_proxy(&host, port, &config.tcp, &config.proxy).await?;
     tracing::info!(target: "RfbClient", %host, port, %peer_addr, "Starting RFB handshake");
@@ -593,11 +620,11 @@ pub async fn connect_with_stream(
         info.height,
         config.output_order,
     ));
-    let (input_tx, input_rx) = mpsc::channel(256);
-    let (event_tx, event_rx) = mpsc::channel(128);
+    let (input_tx, input_rx) = queue();
+    let (event_tx, event_rx) = queue();
     let cancel = CancellationToken::new();
 
-    let _ = event_tx.try_send(SessionEvent::Connected(info.clone()));
+    let _ = event_tx.send(SessionEvent::Connected(info.clone()));
 
     let pipeline = DecoderPipeline::spawn(local_fb, Arc::clone(&shared_fb), event_tx.clone())?;
 
@@ -1008,8 +1035,8 @@ async fn run_session_loop(
     pipeline: DecoderPipeline,
     info: SessionInfo,
     config: SessionConfig,
-    mut input_rx: mpsc::Receiver<SessionInput>,
-    event_tx: mpsc::Sender<SessionEvent>,
+    mut input_rx: QueueReceiver<SessionInput>,
+    event_tx: QueueSender<SessionEvent>,
     cancel: CancellationToken,
 ) -> CloseReason {
     let mut state = SessionRuntimeState::new(&info, &config);
@@ -1121,17 +1148,68 @@ async fn run_session_loop(
         }
     };
 
+    if close_reason == CloseReason::Cancelled {
+        // Without the queued releases, keys and buttons would stay pressed on the server.
+        let _ = tokio::time::timeout(
+            RELEASE_TIMEOUT,
+            send_queued_releases(
+                pending_input,
+                &mut input_rx,
+                &mut state,
+                &mut out_buf,
+                &mut stream,
+            ),
+        )
+        .await;
+    }
+
     // Ensure the CPU decoder thread shuts down cleanly before announcing closure.
     drop(pipeline);
     let _ = stream.shutdown().await;
     tracing::info!(target: "RfbClient", %close_reason, ?detail, "RFB session closed");
-    let _ = event_tx
-        .send(SessionEvent::Closed {
-            reason: close_reason,
-            detail,
-        })
-        .await;
+    let _ = event_tx.send(SessionEvent::Closed {
+        reason: close_reason,
+        detail,
+    });
     close_reason
+}
+
+/// Sends the key and button events that were queued before the session was cancelled.
+/// Anything else that is still queued no longer matters.
+async fn send_queued_releases(
+    pending: Option<SessionInput>,
+    input_rx: &mut QueueReceiver<SessionInput>,
+    state: &mut SessionRuntimeState,
+    out_buf: &mut BytesMut,
+    stream: &mut BufferedStream,
+) -> Result<(), RfbError> {
+    let mut next = pending;
+    while let Some(input) = next.take().or_else(|| input_rx.try_recv().ok()) {
+        match input {
+            SessionInput::KeyEvent { down: false, .. }
+            | SessionInput::ExtendedKeyEvent { down: false, .. } => {
+                handle_non_pointer_input(input, state, out_buf, stream).await?;
+            }
+            SessionInput::PointerEvent {
+                button_mask: 0,
+                x,
+                y,
+            }
+            | SessionInput::ExtendedPointerEvent {
+                button_mask: 0,
+                extended_buttons: 0,
+                x,
+                y,
+            } if state.last_pointer_mask != (0, 0) && !state.view_only => {
+                let x = x.min(state.fb_width.saturating_sub(1));
+                let y = y.min(state.fb_height.saturating_sub(1));
+                send_pointer_wire(0, 0, x, y, state, out_buf, stream).await?;
+            }
+            SessionInput::Disconnect => break,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Drains consecutive queued move-only `PointerEvent`s / `ExtendedPointerEvent`s that share
@@ -1139,7 +1217,7 @@ async fn run_session_loop(
 /// click, release, scroll pulse, keyboard, and clipboard event in exact order.
 fn coalesce_pointer_moves(
     first: SessionInput,
-    input_rx: &mut mpsc::Receiver<SessionInput>,
+    input_rx: &mut QueueReceiver<SessionInput>,
 ) -> (SessionInput, Option<SessionInput>) {
     let (button_mask, ext_buttons, mut x, mut y, is_extended) = match first {
         SessionInput::PointerEvent { button_mask, x, y } => (button_mask, 0u8, x, y, false),
@@ -1548,7 +1626,7 @@ async fn handle_telemetry_tick(
     state: &mut SessionRuntimeState,
     out_buf: &mut BytesMut,
     stream: &mut BufferedStream,
-    event_tx: &mpsc::Sender<SessionEvent>,
+    event_tx: &QueueSender<SessionEvent>,
 ) -> Result<(), RfbError> {
     let now = Instant::now();
 
@@ -1578,7 +1656,7 @@ async fn handle_telemetry_tick(
     }
 
     let telemetry = state.snapshot_stats(now);
-    let _ = event_tx.try_send(SessionEvent::StatsUpdated(telemetry));
+    event_tx.send_lossy(SessionEvent::StatsUpdated(telemetry));
     Ok(())
 }
 
@@ -1588,7 +1666,7 @@ async fn handle_framebuffer_update(
     pipeline: &DecoderPipeline,
     state: &mut SessionRuntimeState,
     out_buf: &mut BytesMut,
-    event_tx: &mpsc::Sender<SessionEvent>,
+    event_tx: &QueueSender<SessionEvent>,
 ) -> Result<(), RfbError> {
     let _pad = stream.read_u8().await?;
     let rect_count = usize::from(stream.read_u16_be().await?);
@@ -1620,7 +1698,7 @@ async fn handle_framebuffer_update(
                 })?;
                 request_full_refresh = true;
                 resized_this_update = true;
-                let _ = event_tx.try_send(SessionEvent::DesktopResized {
+                let _ = event_tx.send(SessionEvent::DesktopResized {
                     width: header.rect.width,
                     height: header.rect.height,
                 });
@@ -1647,12 +1725,12 @@ async fn handle_framebuffer_update(
                     })?;
                     request_full_refresh = true;
                     resized_this_update = true;
-                    let _ = event_tx.try_send(SessionEvent::DesktopResized {
+                    let _ = event_tx.send(SessionEvent::DesktopResized {
                         width: header.rect.width,
                         height: header.rect.height,
                     });
                 }
-                let _ = event_tx.try_send(SessionEvent::ExtendedDesktopResized {
+                let _ = event_tx.send(SessionEvent::ExtendedDesktopResized {
                     width: header.rect.width,
                     height: header.rect.height,
                     reason: header.rect.x,
@@ -1671,23 +1749,23 @@ async fn handle_framebuffer_update(
                     .read_vec_bounded(len, MAX_DESKTOP_NAME_LEN, "DesktopName")
                     .await?;
                 let new_name = String::from_utf8_lossy(&name_bytes).into_owned();
-                let _ = event_tx.try_send(SessionEvent::DesktopNameChanged(new_name));
+                let _ = event_tx.send(SessionEvent::DesktopNameChanged(new_name));
             }
             EncodingId::Pseudo(PseudoEncoding::Cursor) => {
                 let shape =
                     decode_cursor_rect(header, stream, state.active_pf, &state.colour_map).await?;
-                let _ = event_tx.try_send(SessionEvent::CursorShapeUpdated(shape));
+                let _ = event_tx.send(SessionEvent::CursorShapeUpdated(shape));
             }
             EncodingId::Pseudo(PseudoEncoding::XCursor) => {
                 let shape = decode_xcursor_rect(header, stream).await?;
-                let _ = event_tx.try_send(SessionEvent::CursorShapeUpdated(shape));
+                let _ = event_tx.send(SessionEvent::CursorShapeUpdated(shape));
             }
             EncodingId::Pseudo(PseudoEncoding::CursorWithAlpha) => {
                 let shape = decode_cursor_with_alpha_rect(header, stream).await?;
-                let _ = event_tx.try_send(SessionEvent::CursorShapeUpdated(shape));
+                let _ = event_tx.send(SessionEvent::CursorShapeUpdated(shape));
             }
             EncodingId::Pseudo(PseudoEncoding::PointerPos) => {
-                let _ = event_tx.try_send(SessionEvent::CursorPositionUpdated {
+                let _ = event_tx.send(SessionEvent::CursorPositionUpdated {
                     x: header.rect.x,
                     y: header.rect.y,
                 });
@@ -1706,7 +1784,7 @@ async fn handle_framebuffer_update(
             EncodingId::Pseudo(PseudoEncoding::QemuLedState) => {
                 let leds = stream.read_u8().await?;
                 state.caps.led_state = leds;
-                let _ = event_tx.try_send(SessionEvent::LedStateChanged(leds));
+                let _ = event_tx.send(SessionEvent::LedStateChanged(leds));
             }
             EncodingId::Pseudo(PseudoEncoding::ExtendedMouseButtons) => {
                 state.caps.extended_mouse_buttons = true;
@@ -1745,7 +1823,7 @@ async fn handle_framebuffer_update(
                     .await?;
                 let host = String::from_utf8_lossy(&host_bytes).into_owned();
                 let x509_subject = String::from_utf8_lossy(&subj_bytes).into_owned();
-                let _ = event_tx.try_send(SessionEvent::ServerRedirect {
+                let _ = event_tx.send(SessionEvent::ServerRedirect {
                     host,
                     port,
                     x509_subject,
@@ -1853,7 +1931,7 @@ async fn handle_server_message(
     pipeline: &DecoderPipeline,
     state: &mut SessionRuntimeState,
     out_buf: &mut BytesMut,
-    event_tx: &mpsc::Sender<SessionEvent>,
+    event_tx: &QueueSender<SessionEvent>,
 ) -> Result<(), RfbError> {
     match ServerMessageType::from(msg_byte) {
         ServerMessageType::FramebufferUpdate => {
@@ -1889,7 +1967,7 @@ async fn handle_server_message(
         }
         ServerMessageType::Bell => {
             if state.accept_bell {
-                let _ = event_tx.try_send(SessionEvent::Bell);
+                event_tx.send_lossy(SessionEvent::Bell);
             }
             Ok(())
         }
@@ -1920,7 +1998,7 @@ async fn handle_server_message(
                     stream.write_and_flush(out_buf).await?;
                 }
                 if let Some(text) = maybe_text {
-                    let _ = event_tx.try_send(SessionEvent::ClipboardText(text));
+                    let _ = event_tx.send(SessionEvent::ClipboardText(text));
                 }
             } else {
                 let len = usize::try_from(raw_len).map_err(|_| RfbError::LimitExceeded {
@@ -1932,9 +2010,9 @@ async fn handle_server_message(
                     .read_vec_bounded(len, MAX_CUT_TEXT_LEN, "ServerCutText")
                     .await?;
                 if let Some(text) = state.clipboard.on_server_legacy(&bytes) {
-                    let _ = event_tx.try_send(SessionEvent::ClipboardText(text));
+                    let _ = event_tx.send(SessionEvent::ClipboardText(text));
                 }
-                let _ = event_tx.try_send(SessionEvent::ServerCutText(bytes));
+                let _ = event_tx.send(SessionEvent::ServerCutText(bytes));
             }
             Ok(())
         }
@@ -2013,7 +2091,7 @@ async fn handle_server_message(
                 if code == XvpCode::Init {
                     state.caps.xvp_supported = true;
                 }
-                let _ = event_tx.try_send(SessionEvent::XvpStatus(code));
+                let _ = event_tx.send(SessionEvent::XvpStatus(code));
             }
             Ok(())
         }
@@ -2036,7 +2114,7 @@ async fn handle_server_message(
 async fn handle_qemu_server_message(
     stream: &mut BufferedStream,
     state: &mut SessionRuntimeState,
-    event_tx: &mpsc::Sender<SessionEvent>,
+    event_tx: &QueueSender<SessionEvent>,
 ) -> Result<(), RfbError> {
     let submsg = stream.read_u8().await?;
     if submsg != 1 {
@@ -2048,12 +2126,12 @@ async fn handle_qemu_server_message(
     match op {
         0 => {
             state.caps.audio_active = false;
-            let _ = event_tx.try_send(SessionEvent::AudioState { active: false });
+            let _ = event_tx.send(SessionEvent::AudioState { active: false });
             Ok(())
         }
         1 => {
             state.caps.audio_active = true;
-            let _ = event_tx.try_send(SessionEvent::AudioState { active: true });
+            let _ = event_tx.send(SessionEvent::AudioState { active: true });
             Ok(())
         }
         2 => {
@@ -2066,7 +2144,7 @@ async fn handle_qemu_server_message(
             let pcm = stream
                 .read_vec_bounded(len, MAX_AUDIO_PACKET_LEN, "QemuAudioData")
                 .await?;
-            let _ = event_tx.try_send(SessionEvent::AudioData {
+            event_tx.send_lossy(SessionEvent::AudioData {
                 sample_format: state.audio_format,
                 channels: state.audio_channels,
                 frequency: state.audio_frequency,
@@ -2082,7 +2160,7 @@ async fn handle_qemu_server_message(
 
 async fn handle_text_chat_server_message(
     stream: &mut BufferedStream,
-    event_tx: &mpsc::Sender<SessionEvent>,
+    event_tx: &QueueSender<SessionEvent>,
 ) -> Result<(), RfbError> {
     let mut pad = [0u8; 3];
     stream.read_exact(&mut pad).await?;
@@ -2103,14 +2181,14 @@ async fn handle_text_chat_server_message(
             TextChatPayload::Text(String::from_utf8_lossy(&bytes).into_owned())
         }
     };
-    let _ = event_tx.try_send(SessionEvent::ChatReceived(payload));
+    let _ = event_tx.send(SessionEvent::ChatReceived(payload));
     Ok(())
 }
 
 async fn handle_file_transfer_server_message(
     stream: &mut BufferedStream,
     state: &mut SessionRuntimeState,
-    event_tx: &mpsc::Sender<SessionEvent>,
+    event_tx: &QueueSender<SessionEvent>,
 ) -> Result<(), RfbError> {
     state.caps.file_transfer_supported = true;
     let raw_op = stream.read_u8().await?;
@@ -2126,6 +2204,6 @@ async fn handle_file_transfer_server_message(
     let payload = stream
         .read_vec_bounded(len, MAX_FILE_TRANSFER_LEN, "FileTransfer")
         .await?;
-    let _ = event_tx.try_send(SessionEvent::FileTransferReceived { op, flags, payload });
+    let _ = event_tx.send(SessionEvent::FileTransferReceived { op, flags, payload });
     Ok(())
 }

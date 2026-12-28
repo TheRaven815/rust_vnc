@@ -2,8 +2,11 @@
 //!
 //! Supports:
 //! - `X509None (260)`, `X509Vnc (261)`, `X509Plain (262)` (certificate-based TLS + TOFU `SecVerifier`)
-//! - `TLSNone (257)`, `TLSVnc (258)`, `TLSPlain (259)` (self-signed/cert TLS + TOFU `SecVerifier`)
+//! - `None (1)`, `VncAuth (2)` (unencrypted, only if the policy and `SecVerifier` permit it)
 //! - `Plain (256)` (only when explicitly permitted by policy and approved via `SecVerifier`)
+//!
+//! `TLSNone (257)`, `TLSVnc (258)` and `TLSPlain (259)` use anonymous TLS, which `rustls` does not
+//! implement. They end in [`RfbError::AnonymousTlsOnly`] if the server offers nothing else.
 
 use std::sync::{Arc, Mutex};
 
@@ -27,7 +30,7 @@ pub struct VeNCryptOutcome {
     pub subtype: VeNCryptSubtype,
     /// Verified server certificate fingerprint, if TLS was negotiated.
     pub fingerprint: Option<HostFingerprint>,
-    /// Post-handshake stream (TLS-wrapped for `TLS*`/`X509*`, or original for `Plain`).
+    /// Post-handshake stream (TLS-wrapped for `X509*`, otherwise the original one).
     pub stream: BufferedStream,
 }
 
@@ -170,6 +173,11 @@ pub async fn negotiate_vencrypt(
     let has_user = !credentials.username_or_empty().is_empty();
     let has_pass = !credentials.password_or_empty().is_empty();
     let Some(chosen) = policy.select_vencrypt_subtype(&offered, has_user, has_pass) else {
+        if offered.iter().any(|subtype| subtype.is_anonymous_tls()) {
+            return Err(RfbError::AnonymousTlsOnly {
+                offered: format!("{offered:?}"),
+            });
+        }
         return Err(RfbError::NoSecurityTypes {
             reason: format!("none of server's VeNCrypt subtypes ({offered:?}) match client policy"),
         });
@@ -180,7 +188,7 @@ pub async fn negotiate_vencrypt(
         .write_and_flush(&chosen.to_u32().to_be_bytes())
         .await?;
 
-    // 3. Optional TLS upgrade (for TLS* and X509* subtypes)
+    // 3. Optional TLS upgrade (for X509* subtypes)
     let mut fingerprint = None;
     if chosen.uses_tls() {
         // VeNCrypt 0.2: server replies with 1-byte ack where 1 = OK to start TLS, 0 = fail.
@@ -196,14 +204,19 @@ pub async fn negotiate_vencrypt(
         fingerprint = fp;
         stream = BufferedStream::new(tls_stream);
     } else {
-        // Plain (256) is unencrypted — verify explicit consent via SecVerifier.
-        verifier.verify_unencrypted(host_id, SecurityTypeId::VeNCrypt)?;
+        // The remaining subtypes are unencrypted — verify explicit consent via SecVerifier.
+        let security_type = match chosen {
+            VeNCryptSubtype::None => SecurityTypeId::None,
+            VeNCryptSubtype::VncAuth => SecurityTypeId::VncAuth,
+            _ => SecurityTypeId::VeNCrypt,
+        };
+        verifier.verify_unencrypted(host_id, security_type)?;
     }
 
     // 4. Inner authentication over the (now TLS-wrapped) stream
     match chosen {
-        VeNCryptSubtype::TlsNone | VeNCryptSubtype::X509None => {}
-        VeNCryptSubtype::TlsVnc | VeNCryptSubtype::X509Vnc => {
+        VeNCryptSubtype::None | VeNCryptSubtype::X509None => {}
+        VeNCryptSubtype::VncAuth | VeNCryptSubtype::X509Vnc => {
             let Some(pw) = credentials.password.clone() else {
                 return Err(RfbError::AuthFailed {
                     reason: format!("server selected {chosen:?}, but no password was provided"),
@@ -212,7 +225,7 @@ pub async fn negotiate_vencrypt(
             let mut vnc = SecTypeVncAuth::new(pw);
             vnc.handshake(&mut stream).await?;
         }
-        VeNCryptSubtype::Plain | VeNCryptSubtype::TlsPlain | VeNCryptSubtype::X509Plain => {
+        VeNCryptSubtype::Plain | VeNCryptSubtype::X509Plain => {
             let username = credentials.username_or_empty();
             let password = credentials.password_or_empty();
             if username.is_empty() && password.is_empty() {
@@ -224,9 +237,12 @@ pub async fn negotiate_vencrypt(
             }
             write_vencrypt_plain_credentials(&mut stream, username, password).await?;
         }
-        VeNCryptSubtype::Unknown(code) => {
+        VeNCryptSubtype::TlsNone
+        | VeNCryptSubtype::TlsVnc
+        | VeNCryptSubtype::TlsPlain
+        | VeNCryptSubtype::Unknown(_) => {
             return Err(RfbError::ProtocolViolation(format!(
-                "unexpected VeNCrypt subtype {code}"
+                "unexpected VeNCrypt subtype {chosen:?}"
             )));
         }
     }

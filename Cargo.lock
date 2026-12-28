@@ -4364,6 +4364,7 @@ dependencies = [
  "rfb-framebuffer",
  "rfb-hardening",
  "rfb-ipc",
+ "rfb-platform",
  "rfb-server",
  "rfb-transport",
  "rustls",
@@ -4509,6 +4510,18 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "rfb-platform"
+version = "0.1.4"
+dependencies = [
+ "raw-window-handle",
+ "thiserror 2.0.21",
+ "wayland-client",
+ "wayland-protocols",
+ "windows-sys 0.101.0",
+ "x11-dl",
 ]
 
 [[package]]

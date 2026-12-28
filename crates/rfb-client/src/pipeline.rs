@@ -10,8 +10,8 @@ use std::thread::{self, JoinHandle};
 use rfb_core::{ColourMapEntry, PixelFormat, RectHeader, RfbError};
 use rfb_decode::Dispatcher;
 use rfb_framebuffer::FullFramePixelBuffer;
-use tokio::sync::mpsc;
 
+use crate::queue::QueueSender;
 use crate::session::{SessionEvent, SharedFramebuffer};
 
 /// Bounded capacity of queued frame/control jobs between network I/O and the CPU decoder thread.
@@ -56,7 +56,7 @@ impl DecoderPipeline {
     pub(crate) fn spawn(
         local_fb: FullFramePixelBuffer,
         shared_fb: Arc<SharedFramebuffer>,
-        event_tx: mpsc::Sender<SessionEvent>,
+        event_tx: QueueSender<SessionEvent>,
     ) -> Result<Self, RfbError> {
         let (tx, rx) = std_mpsc::sync_channel::<DecodeJob>(PIPELINE_CHANNEL_CAPACITY);
         let fatal_error = Arc::new(Mutex::new(None));
@@ -130,7 +130,7 @@ fn run_decoder_worker(
     rx: &std_mpsc::Receiver<DecodeJob>,
     mut local_fb: FullFramePixelBuffer,
     shared_fb: &SharedFramebuffer,
-    event_tx: &mpsc::Sender<SessionEvent>,
+    event_tx: &QueueSender<SessionEvent>,
     fatal_error: &Mutex<Option<RfbError>>,
 ) {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() else {
@@ -161,7 +161,7 @@ fn run_decoder_worker(
                     let dirty = local_fb.take_dirty_region();
                     if !dirty.is_empty() {
                         shared_fb.publish_dirty(&local_fb, &dirty);
-                        let _ = event_tx.try_send(SessionEvent::FrameUpdated {
+                        event_tx.send_lossy(SessionEvent::FrameUpdated {
                             rect_count: decoded_rects,
                         });
                     }

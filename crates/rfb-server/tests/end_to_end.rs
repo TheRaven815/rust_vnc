@@ -119,7 +119,6 @@ async fn vencrypt_tls_full_session_tight_zrle_input_and_privacy() {
             x: 42,
             y: 55,
         })
-        .await
         .expect("send pointer");
     handle
         .input_tx
@@ -127,14 +126,12 @@ async fn vencrypt_tls_full_session_tight_zrle_input_and_privacy() {
             down: true,
             keysym: 0x0041,
         })
-        .await
         .expect("send key");
     handle
         .input_tx
         .send(SessionInput::SendChat(TextChatPayload::Text(
             "hello host".to_owned(),
         )))
-        .await
         .expect("send chat");
 
     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -158,7 +155,7 @@ async fn vencrypt_tls_full_session_tight_zrle_input_and_privacy() {
     )));
 
     // Clean disconnect must auto-release Privacy Mode.
-    let _ = handle.input_tx.send(SessionInput::Disconnect).await;
+    let _ = handle.input_tx.send(SessionInput::Disconnect);
     let _ = tokio::time::timeout(Duration::from_secs(2), handle.task).await;
 
     for _ in 0..20 {
@@ -219,28 +216,22 @@ async fn ra256_and_viewonly_rbac_blocks_input_injection() {
     assert_eq!(handle.info.security_type, SecurityTypeId::Ra256);
 
     // Attempt to inject pointer + key as ViewOnly user — server MUST drop them!
-    let _ = handle
-        .input_tx
-        .send(SessionInput::PointerEvent {
-            button_mask: 1,
-            x: 10,
-            y: 10,
-        })
-        .await;
-    let _ = handle
-        .input_tx
-        .send(SessionInput::KeyEvent {
-            down: true,
-            keysym: 0x0061,
-        })
-        .await;
+    let _ = handle.input_tx.send(SessionInput::PointerEvent {
+        button_mask: 1,
+        x: 10,
+        y: 10,
+    });
+    let _ = handle.input_tx.send(SessionInput::KeyEvent {
+        down: true,
+        keysym: 0x0061,
+    });
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(
         injector.snapshot().is_empty(),
         "ViewOnly viewer must not inject any host input"
     );
 
-    let _ = handle.input_tx.send(SessionInput::Disconnect).await;
+    let _ = handle.input_tx.send(SessionInput::Disconnect);
     let _ = tokio::time::timeout(Duration::from_secs(2), handle.task).await;
     srv.shutdown().await;
 }
@@ -293,7 +284,7 @@ async fn host_clipboard_is_shared_and_lost_viewer_releases_its_keys() {
     // Viewer to host. Letters outside Latin-1 only survive in the extended format.
     let text = "ğüşıöçİ";
     let send = SessionInput::SetClipboardText(text.to_owned());
-    handle.input_tx.send(send).await.expect("send clipboard");
+    handle.input_tx.send(send).expect("send clipboard");
     let arrived = async {
         while clipboard.clone().read().as_deref() != Some(text) {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -327,7 +318,7 @@ async fn host_clipboard_is_shared_and_lost_viewer_releases_its_keys() {
         down: true,
         keysym: 0xFFE3,
     };
-    handle.input_tx.send(send).await.expect("send key");
+    handle.input_tx.send(send).expect("send key");
     let recorded = async |event: RecordedInput| {
         while !injector.snapshot().contains(&event) {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -403,7 +394,7 @@ async fn restarted_server_keeps_the_identity_its_viewers_trust() {
             };
             let handle = connect(cfg).await.expect("connect");
             assert_eq!(handle.info.security_type, security);
-            let _ = handle.input_tx.send(SessionInput::Disconnect).await;
+            let _ = handle.input_tx.send(SessionInput::Disconnect);
             let _ = tokio::time::timeout(Duration::from_secs(2), handle.task).await;
         }
         srv.shutdown().await;
@@ -550,7 +541,7 @@ async fn cloud_inbound_code_connect_bridges_e2ee_rfb_session() {
     assert!(handle.info.encrypted);
     assert_eq!(handle.info.desktop_name, "CodeConnect-Host");
 
-    let _ = handle.input_tx.send(SessionInput::Disconnect).await;
+    let _ = handle.input_tx.send(SessionInput::Disconnect);
     let _ = tokio::time::timeout(Duration::from_secs(2), handle.task).await;
     srv.shutdown().await;
 }
@@ -628,12 +619,10 @@ async fn continuous_updates_survive_rapid_pixel_format_changes() {
     let switcher = tokio::spawn(async move {
         for burst in 0..12 {
             for mode in [QualityMode::Low, QualityMode::High, QualityMode::Low] {
-                let _ = input.send(SessionInput::SetQualityMode(mode)).await;
+                let _ = input.send(SessionInput::SetQualityMode(mode));
             }
             tokio::time::sleep(Duration::from_millis(40 + burst * 7)).await;
-            let _ = input
-                .send(SessionInput::SetQualityMode(QualityMode::High))
-                .await;
+            let _ = input.send(SessionInput::SetQualityMode(QualityMode::High));
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     });
@@ -733,7 +722,7 @@ async fn silent_client_hits_banner_timeout_while_approval_wait_is_excluded() {
     let handle = connect(cfg)
         .await
         .expect("approval wait longer than handshake_timeout must not time out");
-    let _ = handle.input_tx.send(SessionInput::Disconnect).await;
+    let _ = handle.input_tx.send(SessionInput::Disconnect);
     let _ = tokio::time::timeout(Duration::from_secs(2), handle.task).await;
     let _ = approve_task.await;
     srv.shutdown().await;
@@ -937,7 +926,7 @@ async fn auth_failures_block_across_credential_paths_and_reset_on_success() {
     let ok = try_login(SecurityTypeId::VeNCrypt, "correct-pw")
         .await
         .expect("login succeeds after block expires");
-    let _ = ok.input_tx.send(SessionInput::Disconnect).await;
+    let _ = ok.input_tx.send(SessionInput::Disconnect);
     let _ = tokio::time::timeout(Duration::from_secs(2), ok.task).await;
 
     // Because success reset the counter, 4 fresh failures do not trigger a block.
@@ -947,7 +936,7 @@ async fn auth_failures_block_across_credential_paths_and_reset_on_success() {
     let ok2 = try_login(SecurityTypeId::Ra256, "correct-pw")
         .await
         .expect("counter was reset by prior success");
-    let _ = ok2.input_tx.send(SessionInput::Disconnect).await;
+    let _ = ok2.input_tx.send(SessionInput::Disconnect);
     let _ = tokio::time::timeout(Duration::from_secs(2), ok2.task).await;
 
     srv.shutdown().await;
@@ -1093,7 +1082,7 @@ async fn max_viewers_is_enforced_atomically_under_parallel_handshakes() {
 
     // Disconnecting admitted viewers releases their RAII ViewerGuard slots.
     for handle in admitted {
-        let _ = handle.input_tx.send(SessionInput::Disconnect).await;
+        let _ = handle.input_tx.send(SessionInput::Disconnect);
         let _ = tokio::time::timeout(Duration::from_secs(2), handle.task).await;
     }
     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -1163,7 +1152,7 @@ async fn username_server_rejects_password_only_x509_vnc_and_ra256_by_default() {
             ..SecurityPolicy::default()
         };
         let handle = connect(acct).await.expect("account login succeeds");
-        let _ = handle.input_tx.send(SessionInput::Disconnect).await;
+        let _ = handle.input_tx.send(SessionInput::Disconnect);
         let _ = tokio::time::timeout(Duration::from_secs(2), handle.task).await;
     }
 

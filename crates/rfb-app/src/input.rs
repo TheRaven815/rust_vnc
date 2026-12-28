@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use rfb_core::keysym::{AltGrTracker, NamedKey, char_to_keysym, named_key_to_keysym, sym};
 use rfb_core::pointer_buttons;
+use rfb_platform::{GrabbedKey, ModifierKey, SystemKey};
 use winit::event::{ElementState, KeyEvent as WinitKeyEvent, MouseButton, MouseScrollDelta};
 use winit::keyboard::{
     Key, KeyCode, KeyLocation, ModifiersState, NamedKey as WinitNamedKey, PhysicalKey,
@@ -32,7 +33,8 @@ pub struct TranslatedKey {
 pub struct KeyboardState {
     altgr: AltGrTracker,
     pressed: HashMap<PhysicalKey, (u32, Option<u32>)>,
-    altgr_synthesized: HashSet<PhysicalKey>,
+    /// Held keys whose release was already sent together with the press.
+    tapped: HashSet<PhysicalKey>,
 }
 
 impl KeyboardState {
@@ -57,12 +59,17 @@ impl KeyboardState {
     /// - Windows `AltGr` chords (`Control_L + Alt_R + char`) release real modifier
     ///   scancodes (`0x1D`, `0xB8`) before sending the composed Unicode `keysym`.
     /// - Key releases always mirror the exact `(keysym, keycode)` sent at press time.
+    /// - Releases and repeats of keys that were not pressed here (e.g. pressed in a text field
+    ///   that closed in the meantime) are ignored.
     pub fn translate(
         &mut self,
         event: &WinitKeyEvent,
         modifiers: ModifiersState,
     ) -> Vec<TranslatedKey> {
         let down = event.state == ElementState::Pressed;
+        if event.repeat && !self.is_held(event.physical_key) {
+            return Vec::new();
+        }
         self.translate_parts(
             down,
             event.physical_key,
@@ -73,10 +80,125 @@ impl KeyboardState {
         )
     }
 
+    /// Translates a shortcut key that was kept away from the local desktop.
+    pub fn translate_grabbed(&mut self, grabbed: &GrabbedKey) -> Vec<TranslatedKey> {
+        let mut out = Vec::new();
+        if grabbed.down {
+            // The events of these modifiers may still be on their way to the window.
+            for modifier in &grabbed.modifiers {
+                let (code, named, location) = match modifier {
+                    ModifierKey::ShiftLeft => {
+                        (KeyCode::ShiftLeft, WinitNamedKey::Shift, KeyLocation::Left)
+                    }
+                    ModifierKey::ShiftRight => (
+                        KeyCode::ShiftRight,
+                        WinitNamedKey::Shift,
+                        KeyLocation::Right,
+                    ),
+                    ModifierKey::ControlLeft => (
+                        KeyCode::ControlLeft,
+                        WinitNamedKey::Control,
+                        KeyLocation::Left,
+                    ),
+                    ModifierKey::ControlRight => (
+                        KeyCode::ControlRight,
+                        WinitNamedKey::Control,
+                        KeyLocation::Right,
+                    ),
+                    ModifierKey::AltLeft => {
+                        (KeyCode::AltLeft, WinitNamedKey::Alt, KeyLocation::Left)
+                    }
+                    ModifierKey::AltRight => {
+                        (KeyCode::AltRight, WinitNamedKey::Alt, KeyLocation::Right)
+                    }
+                };
+                if !self.is_held(PhysicalKey::Code(code)) {
+                    out.extend(self.translate_named(true, code, named, location));
+                }
+            }
+        }
+        let (code, named, location) = match grabbed.key {
+            SystemKey::Tab => (KeyCode::Tab, WinitNamedKey::Tab, KeyLocation::Standard),
+            SystemKey::Escape => (
+                KeyCode::Escape,
+                WinitNamedKey::Escape,
+                KeyLocation::Standard,
+            ),
+            SystemKey::Space => (KeyCode::Space, WinitNamedKey::Space, KeyLocation::Standard),
+            SystemKey::F4 => (KeyCode::F4, WinitNamedKey::F4, KeyLocation::Standard),
+            SystemKey::PrintScreen => (
+                KeyCode::PrintScreen,
+                WinitNamedKey::PrintScreen,
+                KeyLocation::Standard,
+            ),
+            SystemKey::SuperLeft => (KeyCode::SuperLeft, WinitNamedKey::Super, KeyLocation::Left),
+            SystemKey::SuperRight => (
+                KeyCode::SuperRight,
+                WinitNamedKey::Super,
+                KeyLocation::Right,
+            ),
+        };
+        out.extend(self.translate_named(grabbed.down, code, named, location));
+        out
+    }
+
+    fn translate_named(
+        &mut self,
+        down: bool,
+        code: KeyCode,
+        named: WinitNamedKey,
+        location: KeyLocation,
+    ) -> Vec<TranslatedKey> {
+        self.translate_parts(
+            down,
+            PhysicalKey::Code(code),
+            &Key::Named(named),
+            location,
+            None,
+            ModifiersState::empty(),
+        )
+    }
+
+    fn is_held(&self, physical: PhysicalKey) -> bool {
+        self.pressed.contains_key(&physical) || self.tapped.contains(&physical)
+    }
+
+    /// Whether the remote side still sees at least one key as pressed.
+    #[must_use]
+    pub fn has_pressed_keys(&self) -> bool {
+        !self.pressed.is_empty()
+    }
+
+    /// Records a press and returns the events for it.
+    fn press(
+        &mut self,
+        physical: PhysicalKey,
+        keysym: u32,
+        keycode: Option<u32>,
+    ) -> Vec<TranslatedKey> {
+        let mut out = Vec::with_capacity(1);
+        // A repeat can have another symbol than the first press, e.g. after Shift changed.
+        if let Some(old) = self.pressed.insert(physical, (keysym, keycode))
+            && old != (keysym, keycode)
+        {
+            out.push(TranslatedKey {
+                down: false,
+                keysym: old.0,
+                keycode: old.1,
+            });
+        }
+        out.push(TranslatedKey {
+            down: true,
+            keysym,
+            keycode,
+        });
+        out
+    }
+
     /// Releases every currently held key and resets `AltGr` tracking (call on window focus loss).
     pub fn release_all(&mut self) -> Vec<TranslatedKey> {
         self.altgr.reset();
-        self.altgr_synthesized.clear();
+        self.tapped.clear();
         self.pressed
             .drain()
             .map(|(_, (keysym, keycode))| TranslatedKey {
@@ -102,17 +224,16 @@ impl KeyboardState {
             if let Some(mod_ks) = physical_modifier_keysym(physical) {
                 self.altgr.on_modifier(mod_ks, false);
             }
-            if self.altgr_synthesized.remove(&physical) {
+            self.tapped.remove(&physical);
+            let Some((keysym, keycode)) = self.pressed.remove(&physical) else {
                 return Vec::new();
-            }
-            if let Some((keysym, keycode)) = self.pressed.remove(&physical) {
-                self.altgr.on_modifier(keysym, false);
-                return vec![TranslatedKey {
-                    down: false,
-                    keysym,
-                    keycode,
-                }];
-            }
+            };
+            self.altgr.on_modifier(keysym, false);
+            return vec![TranslatedKey {
+                down: false,
+                keysym,
+                keycode,
+            }];
         }
 
         // 2. NumLock-affected Numpad keys (`0..=9`, `.`, `,`):
@@ -121,25 +242,18 @@ impl KeyboardState {
         if is_numlock_numpad_key(physical, location)
             && let Some((keysym, keycode)) = resolve_numlock_numpad(physical, logical)
         {
-            if down {
-                self.pressed.insert(physical, (keysym, keycode));
-            }
-            return vec![TranslatedKey {
-                down,
-                keysym,
-                keycode,
-            }];
+            return self.press(physical, keysym, keycode);
         }
 
         // 3. Standard logical key resolution (named keys, ASCII, Turkish/Unicode).
         if let Some(keysym) = logical_key_to_keysym(logical, location) {
-            self.altgr.on_modifier(keysym, down);
+            self.altgr.on_modifier(keysym, true);
 
             // Windows synthetic AltGr chord (`Control_L + Alt_R + printable`):
             // Release actual Control_L (0x1D) and Alt_R (0xB8) scancodes, emit the composed
             // character via standard KeyEvent (keycode: None), then restore modifiers.
-            if down && self.altgr.is_altgr_chord_active() && !is_modifier_keysym(keysym) {
-                self.altgr_synthesized.insert(physical);
+            if self.altgr.is_altgr_chord_active() && !is_modifier_keysym(keysym) {
+                self.tapped.insert(physical);
                 return vec![
                     TranslatedKey {
                         down: false,
@@ -186,14 +300,7 @@ impl KeyboardState {
                 physical_key_to_xt_scancode(physical)
             };
 
-            if down {
-                self.pressed.insert(physical, (keysym, keycode));
-            }
-            return vec![TranslatedKey {
-                down,
-                keysym,
-                keycode,
-            }];
+            return self.press(physical, keysym, keycode);
         }
 
         // 4. Fallback: inspect committed UTF-8 text (e.g. IME / dead-key composed characters).
@@ -201,16 +308,18 @@ impl KeyboardState {
             let mut out = Vec::new();
             for ch in txt.chars() {
                 if let Some(ks) = char_to_keysym(ch) {
-                    out.push(TranslatedKey {
+                    // The release event carries no text, so it could not be translated.
+                    out.extend([true, false].map(|down| TranslatedKey {
                         down,
                         keysym: ks,
                         keycode: None,
-                    });
+                    }));
                 }
             }
             if !out.is_empty() {
-                return out;
+                self.tapped.insert(physical);
             }
+            return out;
         }
 
         Vec::new()
@@ -921,6 +1030,75 @@ mod tests {
         let released = kb.release_all();
         assert_eq!(released.len(), 2);
         assert!(released.iter().all(|k| !k.down));
+    }
+
+    fn key(kb: &mut KeyboardState, down: bool, code: KeyCode, text: &str) -> Vec<(bool, u32)> {
+        kb.translate_parts(
+            down,
+            PhysicalKey::Code(code),
+            &Key::Character(text.into()),
+            KeyLocation::Standard,
+            down.then_some(text),
+            ModifiersState::empty(),
+        )
+        .iter()
+        .map(|k| (k.down, k.keysym))
+        .collect()
+    }
+
+    #[test]
+    fn every_press_gets_exactly_one_matching_release() {
+        let mut kb = KeyboardState::new();
+        let (lower, upper) = (u32::from(b'a'), u32::from(b'A'));
+        // Pressed in a text field, released here.
+        assert_eq!(key(&mut kb, false, KeyCode::KeyA, "a"), []);
+        // Shift is pressed while the key repeats.
+        assert_eq!(key(&mut kb, true, KeyCode::KeyA, "a"), [(true, lower)]);
+        assert_eq!(
+            key(&mut kb, true, KeyCode::KeyA, "A"),
+            [(false, lower), (true, upper)]
+        );
+        assert_eq!(key(&mut kb, true, KeyCode::KeyA, "A"), [(true, upper)]);
+        assert_eq!(key(&mut kb, false, KeyCode::KeyA, "a"), [(false, upper)]);
+        assert!(!kb.has_pressed_keys());
+        // Composed text has no release event of its own.
+        let composed = key(&mut kb, true, KeyCode::KeyE, "ab");
+        assert_eq!(composed.iter().filter(|(down, _)| *down).count(), 2);
+        assert_eq!(composed.iter().filter(|(down, _)| !*down).count(), 2);
+        assert_eq!(key(&mut kb, false, KeyCode::KeyE, "ab"), []);
+        assert!(!kb.has_pressed_keys());
+    }
+
+    #[test]
+    fn grabbed_shortcuts_press_missing_modifiers_first() {
+        let mut kb = KeyboardState::new();
+        let mut send = |key, down, modifiers: &[ModifierKey]| -> Vec<(bool, u32)> {
+            kb.translate_grabbed(&GrabbedKey {
+                key,
+                down,
+                modifiers: modifiers.to_vec(),
+            })
+            .iter()
+            .map(|k| (k.down, k.keysym))
+            .collect()
+        };
+        let alt = [ModifierKey::AltLeft];
+        assert_eq!(
+            send(SystemKey::Tab, true, &alt),
+            [(true, sym::ALT_L), (true, sym::TAB)]
+        );
+        assert_eq!(send(SystemKey::Tab, false, &alt), [(false, sym::TAB)]);
+        assert_eq!(send(SystemKey::Tab, true, &alt), [(true, sym::TAB)]);
+        // Alt was released before Tab.
+        assert_eq!(send(SystemKey::Tab, false, &[]), [(false, sym::TAB)]);
+        assert_eq!(send(SystemKey::SuperLeft, false, &[]), []);
+        assert_eq!(
+            send(SystemKey::SuperLeft, true, &alt),
+            [(true, sym::SUPER_L)]
+        );
+        let mut held: Vec<u32> = kb.release_all().iter().map(|k| k.keysym).collect();
+        held.sort_unstable();
+        assert_eq!(held, [sym::ALT_L, sym::SUPER_L]);
     }
 
     #[test]

@@ -13,6 +13,7 @@
 | `rfb-decode` | `Raw`, `CopyRect`, `RRE`, `Hextile`, `Zlib`, `TRLE`, `ZRLE`, `Tight` + JPEG, `QualSelector`, wire framing | `#![forbid(unsafe_code)]` |
 | `rfb-config` | Priority `ConfigRegistry`, TOML + SQLite `AppStore`, `.vnc` parser, OS Keyring + Master Vault, signed `.pkg`, Ed25519 updater, redacted diagnostics ZIP | `#![forbid(unsafe_code)]` |
 | `rfb-hardening` | Isolated OS process mitigation wrappers (`SetProcessMitigationPolicy`, Linux `prctl`/Landlock/seccomp-bpf) | `#![deny(unsafe_code)]` (audited syscall FFI only) |
+| `rfb-platform` | System shortcut grab (`WH_KEYBOARD_LL`, Wayland `keyboard-shortcuts-inhibit`, `XGrabKeyboard`) and terminal output of the Windows GUI program | `#![deny(unsafe_code)]` (audited FFI only) |
 | `rfb-ipc` | UI ↔ Core `EventBus`, single-instance loopback wakeup, `rustvnc://` URI parser, `MemoryLogBuffer` | `#![forbid(unsafe_code)]` |
 | `rfb-client` | Headless async VNC session engine + dedicated `"rfb-decoder"` CPU thread pipeline | `#![forbid(unsafe_code)]` |
 | `rfb-app` | Desktop GUI (`winit` + `wgpu` + `egui`), multi-session tabs/detach/`MultiSurface`, CLI entrypoint | `#![forbid(unsafe_code)]` |

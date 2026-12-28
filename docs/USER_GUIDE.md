@@ -40,12 +40,17 @@ rustvnc discover --timeout-secs 3
 ```
 Or click **Scan LAN (mDNS)** in the Address Book sidebar to list `_rfb._tcp.local.` servers.
 
+On Windows, RustVNC is a desktop program, so the terminal does not wait for its commands and shows the next prompt before their output. In scripts, use `start /wait rustvnc ...` or pipe the output, e.g. `rustvnc info | more`.
+
 ## Session Controls & Shortcuts
 
 - **Toolbar:**
   - **Windowed mode:** Docked compact vector-icon bar above the remote desktop (never covers remote Linux/macOS top panels; collapsible with the chevron icon).
   - **Fullscreen mode:** Auto-hiding floating pill revealed when the cursor touches the top `5px` edge (pin/unpin via the pin icon).
-- **Keyboard Grab (`Ctrl+Shift+G`):** Automatically grabs `Alt+Tab` / `Win` / `Super` in fullscreen and releases them in windowed mode. Toggle anytime from the toolbar or shortcut.
+- **Keyboard Grab (`Ctrl+Shift+G`):** Sends system shortcuts (`Alt+Tab`, `Win` / `Super`, `Ctrl+Esc`, `Alt+F4`, `PrtSc`) to the remote desktop instead of the local one. Turned on automatically in fullscreen and off in windowed mode; toggle it anytime from the toolbar or with the shortcut.
+  - It only works while the session has the keyboard focus. `F8`, `F11` and `Ctrl+Shift+G` stay local so that you can always leave.
+  - `Ctrl+Alt+Del` always stays with the local system; send it from the Special Keys menu.
+  - On Linux it needs an X11 desktop or a Wayland compositor that supports `keyboard-shortcuts-inhibit` (GNOME, KDE Plasma, Sway and others). It is not available on macOS.
 - **Special Keys Menu:** Send `Ctrl+Alt+Del`, `Alt+Tab`, `Win/Super`, `PrtSc`, `Ctrl+Shift+Esc`, or type clipboard text as keystrokes (useful on login screens where clipboard paste is disabled).
 - **Multi-Session & Multi-Monitor:**
   - Open multiple servers as tabs in one window.

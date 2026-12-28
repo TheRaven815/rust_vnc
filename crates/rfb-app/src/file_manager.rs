@@ -5,15 +5,14 @@ use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use rfb_client::SessionInput;
+use rfb_client::{QueueSender, SessionInput};
 use rfb_core::{FileTransferOp, RemoteFileEntry};
-use tokio::sync::mpsc::Sender;
 
 /// Chunk size for file upload packets (`64 KiB`).
 const UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Uploads stop queueing while this many session inputs are waiting, so that they neither
-/// overflow the queue nor delay keyboard and pointer input.
+/// Uploads stop queueing while this many session inputs are waiting, so that they neither fill
+/// the memory nor delay keyboard and pointer input.
 const MAX_QUEUED_INPUTS: usize = 4;
 
 /// Local directory entry displayed in the left pane of the File Manager.
@@ -279,9 +278,8 @@ impl FileManagerState {
 
     /// Queues packets of all active uploads on `tx` while it has room.
     ///
-    /// Data is read only after a queue slot is reserved, so a full queue delays an upload
-    /// instead of losing a part of it.
-    pub fn pump_uploads(&mut self, tx: &Sender<SessionInput>) {
+    /// Data is read only when it can be queued, so a slow connection delays an upload.
+    pub fn pump_uploads(&mut self, tx: &QueueSender<SessionInput>) {
         let ids: Vec<u32> = self
             .transfers
             .iter()
@@ -291,14 +289,11 @@ impl FileManagerState {
         loop {
             let mut idle = true;
             for &id in &ids {
-                if tx.max_capacity() - tx.capacity() >= MAX_QUEUED_INPUTS {
+                if tx.is_closed() || tx.waiting() >= MAX_QUEUED_INPUTS {
                     return;
                 }
-                let Ok(slot) = tx.try_reserve() else {
-                    return;
-                };
                 if let Some(packet) = self.next_upload_packet(id) {
-                    slot.send(packet);
+                    let _ = tx.send(packet);
                     idle = false;
                 }
             }
@@ -678,17 +673,17 @@ mod tests {
 
     #[test]
     fn uploads_survive_a_full_queue_and_wait_for_confirmation() -> std::io::Result<()> {
-        // Three full chunks and a partial one.
-        let content: Vec<u8> = (0..UPLOAD_CHUNK_BYTES * 3 + 77)
+        // More chunks than the upload may queue at once.
+        let content: Vec<u8> = (0..UPLOAD_CHUNK_BYTES * (MAX_QUEUED_INPUTS + 2) + 77)
             .map(|i| u8::try_from(i % 251).unwrap_or(0))
             .collect();
         let (mut fm, path) = upload_manager("queue.bin", &content)?;
         assert_eq!(fm.enqueue_upload(&path), Ok(()));
         assert!(fm.has_active_uploads());
 
-        // The queue is smaller than the upload and already holds user input.
-        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-        assert!(tx.try_send(SessionInput::RequestFullRefresh).is_ok());
+        // The queue already holds user input.
+        let (tx, mut rx) = rfb_client::queue();
+        assert!(tx.send(SessionInput::RequestFullRefresh).is_ok());
         let mut received = Vec::new();
         let mut begins = 0;
         for _ in 0..20 {
@@ -734,11 +729,11 @@ mod tests {
     fn uploads_leave_queue_room_for_user_input() -> std::io::Result<()> {
         let (mut fm, path) = upload_manager("room.bin", &vec![1; UPLOAD_CHUNK_BYTES * 20])?;
         assert_eq!(fm.enqueue_upload(&path), Ok(()));
-        let (tx, _rx) = tokio::sync::mpsc::channel(256);
+        let (tx, _rx) = rfb_client::queue();
         for _ in 0..10 {
             fm.pump_uploads(&tx);
         }
-        assert_eq!(tx.max_capacity() - tx.capacity(), MAX_QUEUED_INPUTS);
+        assert_eq!(tx.waiting(), MAX_QUEUED_INPUTS);
         assert!(fm.has_active_uploads());
 
         fm.fail_unfinished("closed");
@@ -756,7 +751,7 @@ mod tests {
             let (mut fm, path) = upload_manager("changed.bin", &[1; 100])?;
             assert_eq!(fm.enqueue_upload(&path), Ok(()));
             std::fs::write(&path, vec![2; new_len])?;
-            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let (tx, mut rx) = rfb_client::queue();
             fm.pump_uploads(&tx);
             assert!(matches!(fm.transfers[0].status, TransferStatus::Failed(_)));
             let mut ops = Vec::new();
@@ -773,7 +768,7 @@ mod tests {
         // An empty file is a valid upload, and the server may still refuse it.
         let (mut fm, path) = upload_manager("empty.bin", &[])?;
         assert_eq!(fm.enqueue_upload(&path), Ok(()));
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let (tx, _rx) = rfb_client::queue();
         fm.pump_uploads(&tx);
         assert_eq!(fm.transfers[0].status, TransferStatus::AwaitingConfirmation);
         fm.on_server_packet(FileTransferOp::StatusReply, &reply(1, false));

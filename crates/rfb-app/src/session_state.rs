@@ -4,21 +4,21 @@
 use std::time::{Duration, Instant};
 
 use rfb_client::{
-    ClipboardConfig, CursorShape, SessionInfo, SessionInput, SessionStats, SharedFramebuffer,
+    ClipboardConfig, CursorShape, QueueSender, SessionInfo, SessionInput, SessionStats,
+    SharedFramebuffer,
 };
 use rfb_core::keysym::sym;
 use rfb_core::{CloseReason, Screen, XvpCode};
 use rfb_crypto::EncryptionLevel;
 use rfb_decode::QualityMode;
 use std::sync::Arc;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::annotation::AnnotationState;
 use crate::audio::AudioEngine;
 use crate::file_manager::FileManagerState;
-use crate::input::KeyboardState;
+use crate::input::{KeyboardState, TranslatedKey};
 use crate::printing::RemotePrintManager;
 use crate::recorder::{RecorderConfig, ScreenRecorder};
 use crate::viewer::{CursorMode, EncodingPreset};
@@ -431,7 +431,7 @@ pub struct SessionTab {
     /// Shared front buffer written by the CPU decoder thread.
     pub framebuffer: Arc<SharedFramebuffer>,
     /// Channel sending inputs into the session engine.
-    pub input_tx: mpsc::Sender<SessionInput>,
+    pub input_tx: QueueSender<SessionInput>,
     /// Cancellation token for this session.
     pub cancel: CancellationToken,
     /// Async session task handle.
@@ -558,6 +558,41 @@ impl SessionTab {
             || self
                 .toolbar_revealed_until
                 .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Whether the remote side still sees a key or mouse button as pressed.
+    #[must_use]
+    pub fn has_held_input(&self) -> bool {
+        self.button_mask != 0 || self.extended_button_mask != 0 || self.keyboard.has_pressed_keys()
+    }
+
+    /// Releases every key and mouse button that is still pressed on the remote side.
+    pub fn release_input(&mut self) {
+        for tk in self.keyboard.release_all() {
+            self.send_key(tk);
+        }
+        if self.button_mask != 0 || self.extended_button_mask != 0 {
+            self.button_mask = 0;
+            self.extended_button_mask = 0;
+            // A button can only be pressed at a known position.
+            if let Some((x, y)) = self.remote_cursor_pos {
+                let _ = self.input_tx.send(SessionInput::ExtendedPointerEvent {
+                    button_mask: 0,
+                    extended_buttons: 0,
+                    x,
+                    y,
+                });
+            }
+        }
+    }
+
+    /// Queues a translated key event for the remote side.
+    pub fn send_key(&self, key: TranslatedKey) {
+        let _ = self.input_tx.send(SessionInput::ExtendedKeyEvent {
+            down: key.down,
+            keysym: key.keysym,
+            keycode: key.keycode,
+        });
     }
 
     /// Reveals the auto-hide toolbar for a short grace period.

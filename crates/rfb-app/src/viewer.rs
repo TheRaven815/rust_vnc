@@ -14,8 +14,8 @@ use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use rfb_client::{
-    ClipboardConfig, SessionConfig, SessionEvent, SessionHandle, SessionInput, SharedFramebuffer,
-    SqliteTrustStore, default_pseudo_encodings, emit_session_event_on_bus,
+    ClipboardConfig, QueueSender, SessionConfig, SessionEvent, SessionHandle, SessionInput,
+    SharedFramebuffer, SqliteTrustStore, default_pseudo_encodings, emit_session_event_on_bus,
 };
 use rfb_config::{
     AppPaths, AppStore, BookmarkEntry, ConfigError, ConfigPriority, ConfigRegistry,
@@ -25,7 +25,9 @@ use rfb_config::{
     VncConnectionFile, WindowPlacement, canonical_host_port, decode_rgba_png,
     encode_rgba_thumbnail_png, format_vnc_file, parse_vnc_file, write_redacted_diagnostics_zip,
 };
-use rfb_core::{CloseReason, Encoding, EncodingId, PseudoEncoding, TextChatPayload, branding};
+use rfb_core::{
+    CloseReason, Encoding, EncodingId, PseudoEncoding, TextChatPayload, branding, pointer_buttons,
+};
 use rfb_crypto::{
     EncryptionLevel, SecVerifier, SecurityPolicy, TrustDecision, VerificationCallback,
     VerificationPrompt,
@@ -38,6 +40,7 @@ use rfb_ipc::{
     ConnectStage, CoreEvent, EventBus, SingleInstanceGuard, generate_windows_registration_reg,
     parse_vnc_uri, start_primary_instance,
 };
+use rfb_platform::{GrabError, GrabbedKey, SystemKeyGrab};
 use rfb_transport::{
     DiscoveredServer, ProxyConfig, ReverseListener, ReverseListenerConfig, parse_target,
 };
@@ -51,8 +54,7 @@ use winit::keyboard::{Key, NamedKey as WinitNamedKey};
 #[cfg(windows)]
 use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows, WindowExtWindows};
 use winit::window::{
-    CursorGrabMode, Fullscreen, Icon as WinitIcon, Theme as WinitTheme, Window, WindowAttributes,
-    WindowId,
+    Fullscreen, Icon as WinitIcon, Theme as WinitTheme, Window, WindowAttributes, WindowId,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -559,7 +561,7 @@ fn format_migration_report(locale: Locale, report: &MigrationReport) -> String {
 struct SessionReplacement {
     info: rfb_client::SessionInfo,
     framebuffer: Arc<SharedFramebuffer>,
-    input_tx: tokio::sync::mpsc::Sender<SessionInput>,
+    input_tx: QueueSender<SessionInput>,
     cancel: CancellationToken,
     task: tokio::task::JoinHandle<CloseReason>,
     session_pw: Option<Zeroizing<String>>,
@@ -1095,6 +1097,8 @@ enum UserEvent {
         event: SessionEvent,
     },
     ExternalTarget(String),
+    /// System shortcut that was kept away from the local desktop.
+    SystemKey(GrabbedKey),
 }
 
 /// Bridges `rfb-crypto`'s synchronous [`VerificationCallback`] to the `egui` modal dialog.
@@ -1146,6 +1150,8 @@ pub fn run_app_window(
 
     // Start single-instance local IPC listener (P4.1.5)
     let instance_guard = start_single_instance_listener(rt_handle, &proxy);
+
+    let system_keys = SystemKeys::new(&proxy);
 
     let mut ab = AddressBookState::default();
     if !options.target.is_empty() {
@@ -1277,6 +1283,7 @@ pub fn run_app_window(
         gpu_shared: None,
         windows: HashMap::new(),
         focused_window: None,
+        system_keys,
         main_window_id: None,
         settings_window_id: None,
         auto_connect_pending: auto_connect,
@@ -1324,6 +1331,65 @@ fn open_persistent_store() -> Arc<AppStore> {
         AppStore::open_in_memory()
             .unwrap_or_else(|err| panic!("in-memory SQLite initialization failed: {err}")),
     )
+}
+
+/// Grab of system shortcuts for the window that has the keyboard focus.
+struct SystemKeys {
+    grab: SystemKeyGrab,
+    window: Option<WindowId>,
+    /// Set when the desktop cannot do it, so that it is not tried again and again.
+    unsupported: bool,
+    /// When to try again after a failure that may pass.
+    retry_at: Option<Instant>,
+}
+
+impl SystemKeys {
+    fn new(proxy: &EventLoopProxy<UserEvent>) -> Self {
+        let proxy = proxy.clone();
+        Self {
+            grab: SystemKeyGrab::new(move |key| {
+                let _ = proxy.send_event(UserEvent::SystemKey(key));
+            }),
+            window: None,
+            unsupported: false,
+            retry_at: None,
+        }
+    }
+
+    /// Moves the grab to `window`, or ends it.
+    fn follow(&mut self, window: Option<(WindowId, &Arc<Window>)>) {
+        if self.window == window.map(|(id, _)| id) || self.unsupported {
+            return;
+        }
+        self.grab.release();
+        self.window = None;
+        let Some((id, window)) = window else {
+            return;
+        };
+        if self.retry_at.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        match self.grab.grab(window) {
+            Ok(()) => {
+                self.window = Some(id);
+                self.retry_at = None;
+            }
+            Err(err) => {
+                if self.retry_at.is_none() {
+                    tracing::warn!(target: "Viewer", %err, "Keyboard shortcuts stay with the local desktop");
+                }
+                // Other failures pass, e.g. while the window manager still uses the keyboard.
+                self.unsupported = matches!(err, GrabError::Unsupported(_));
+                self.retry_at = Some(Instant::now() + Duration::from_millis(500));
+            }
+        }
+    }
+
+    fn release_window(&mut self, id: WindowId) {
+        if self.window == Some(id) {
+            self.follow(None);
+        }
+    }
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -1384,6 +1450,7 @@ struct ViewerApp {
     gpu_shared: Option<GpuShared>,
     windows: HashMap<WindowId, WindowSurface>,
     focused_window: Option<WindowId>,
+    system_keys: SystemKeys,
     main_window_id: Option<WindowId>,
     settings_window_id: Option<WindowId>,
     auto_connect_pending: bool,
@@ -1581,24 +1648,8 @@ impl ViewerApp {
             if let Some(rec) = s.recorder.take() {
                 let _ = rec.stop();
             }
-            for tk in s.keyboard.release_all() {
-                let _ = s.input_tx.try_send(SessionInput::ExtendedKeyEvent {
-                    down: tk.down,
-                    keysym: tk.keysym,
-                    keycode: tk.keycode,
-                });
-            }
-            if (s.button_mask != 0 || s.extended_button_mask != 0)
-                && let Some((fx, fy)) = s.remote_cursor_pos
-            {
-                let _ = s.input_tx.try_send(SessionInput::ExtendedPointerEvent {
-                    button_mask: 0,
-                    extended_buttons: 0,
-                    x: fx,
-                    y: fy,
-                });
-            }
-            let _ = s.input_tx.try_send(SessionInput::Disconnect);
+            s.release_input();
+            let _ = s.input_tx.send(SessionInput::Disconnect);
             s.cancel.cancel();
             if let Some(task) = s.task.take() {
                 tasks.push(task);
@@ -2499,24 +2550,8 @@ impl ViewerApp {
             if let Some(rec) = s.recorder.take() {
                 let _ = rec.stop();
             }
-            for tk in s.keyboard.release_all() {
-                let _ = s.input_tx.try_send(SessionInput::ExtendedKeyEvent {
-                    down: tk.down,
-                    keysym: tk.keysym,
-                    keycode: tk.keycode,
-                });
-            }
-            if (s.button_mask != 0 || s.extended_button_mask != 0)
-                && let Some((fx, fy)) = s.remote_cursor_pos
-            {
-                let _ = s.input_tx.try_send(SessionInput::ExtendedPointerEvent {
-                    button_mask: 0,
-                    extended_buttons: 0,
-                    x: fx,
-                    y: fy,
-                });
-            }
-            let _ = s.input_tx.try_send(SessionInput::Disconnect);
+            s.release_input();
+            let _ = s.input_tx.send(SessionInput::Disconnect);
             s.cancel.cancel();
 
             // Close any detached or MultiSurface OS windows owned by this session
@@ -2554,6 +2589,7 @@ impl ViewerApp {
     }
 
     fn remove_window(&mut self, wid: WindowId) {
+        self.system_keys.release_window(wid);
         self.windows.remove(&wid);
         if self.focused_window == Some(wid) {
             self.focused_window = None;
@@ -2581,7 +2617,7 @@ impl ViewerApp {
         if let Some((sid, text)) = self.local_clipboard.next_send_for_focused(target)
             && let Some(s) = self.sessions.iter().find(|s| s.id == sid)
             && s.input_tx
-                .try_send(SessionInput::SetClipboardText(text))
+                .send(SessionInput::SetClipboardText(text))
                 .is_ok()
         {
             self.local_clipboard.mark_delivered(sid);
@@ -2631,7 +2667,7 @@ impl ViewerApp {
             {
                 s.pending_resize = None;
                 if s.extended_desktop_supported && s.auto_resize {
-                    let _ = s.input_tx.try_send(SessionInput::RequestDesktopSize {
+                    let _ = s.input_tx.send(SessionInput::RequestDesktopSize {
                         width: w,
                         height: h,
                     });
@@ -2925,37 +2961,25 @@ impl ViewerApp {
                 if let Some(surf) = self.windows.get(&window_id) {
                     let fs = s.fullscreen.then_some(Fullscreen::Borderless(None));
                     surf.window.set_fullscreen(fs);
-                    let grab = if s.keyboard_grab {
-                        CursorGrabMode::Confined
-                    } else {
-                        CursorGrabMode::None
-                    };
-                    let _ = surf.window.set_cursor_grab(grab);
                 }
             }
             if actions.toggle_keyboard_grab {
                 s.keyboard_grab = !s.keyboard_grab;
-                if let Some(surf) = self.windows.get(&window_id) {
-                    let grab = if s.keyboard_grab {
-                        CursorGrabMode::Confined
-                    } else {
-                        CursorGrabMode::None
-                    };
-                    let _ = surf.window.set_cursor_grab(grab);
-                }
             }
             if actions.refresh {
-                let _ = s.input_tx.try_send(SessionInput::RequestFullRefresh);
+                let _ = s.input_tx.send(SessionInput::RequestFullRefresh);
             }
             if let Some(q) = actions.quality_mode_changed {
-                let _ = s.input_tx.try_send(SessionInput::SetQualityMode(q));
+                let _ = s.input_tx.send(SessionInput::SetQualityMode(q));
             }
             if let Some(vo) = actions.view_only_changed {
-                let _ = s.input_tx.try_send(SessionInput::SetViewOnly(vo));
+                // The session ignores releases once it is view-only.
+                s.release_input();
+                let _ = s.input_tx.send(SessionInput::SetViewOnly(vo));
                 clipboard_policy_changed = true;
             }
             if let Some(cfg) = actions.clipboard_config_changed {
-                let _ = s.input_tx.try_send(SessionInput::SetClipboardConfig(cfg));
+                let _ = s.input_tx.send(SessionInput::SetClipboardConfig(cfg));
                 clipboard_policy_changed = true;
             }
             if actions.type_clipboard
@@ -2964,12 +2988,12 @@ impl ViewerApp {
             {
                 let _ = s
                     .input_tx
-                    .try_send(SessionInput::TypeText(Zeroizing::new(text)));
+                    .send(SessionInput::TypeText(Zeroizing::new(text)));
             }
             if actions.type_password
                 && let Some(pw) = s.session_password.clone()
             {
-                let _ = s.input_tx.try_send(SessionInput::TypeText(pw));
+                let _ = s.input_tx.send(SessionInput::TypeText(pw));
             }
             if actions.fit_remote_resolution
                 && let Some(surf) = self.windows.get(&window_id)
@@ -2977,14 +3001,14 @@ impl ViewerApp {
                 let sz = surf.window.inner_size();
                 let w = u16::try_from(sz.width.clamp(320, 7680)).unwrap_or(1280);
                 let h = u16::try_from(sz.height.clamp(240, 4320)).unwrap_or(720);
-                let _ = s.input_tx.try_send(SessionInput::RequestDesktopSize {
+                let _ = s.input_tx.send(SessionInput::RequestDesktopSize {
                     width: w,
                     height: h,
                 });
             }
             if let Some(combo) = actions.send_special_keys {
                 for (down, keysym) in combo.key_sequence() {
-                    let _ = s.input_tx.try_send(SessionInput::KeyEvent { down, keysym });
+                    let _ = s.input_tx.send(SessionInput::KeyEvent { down, keysym });
                 }
             }
             if self.connecting.is_some()
@@ -3003,7 +3027,7 @@ impl ViewerApp {
                 // Immediately close the old session and wipe its password/reconnect state so it
                 // cannot stay running behind the tab, trigger auto-reconnect to the old host, or
                 // let "Type password keystrokes" type the old password into the new server.
-                let _ = s.input_tx.try_send(SessionInput::Disconnect);
+                let _ = s.input_tx.send(SessionInput::Disconnect);
                 s.cancel.cancel();
                 if let Some(old_task) = s.task.take() {
                     old_task.abort();
@@ -3021,17 +3045,17 @@ impl ViewerApp {
                 reconnect_opts = Some((redirect_opts, true));
             }
             if let Some(code) = actions.send_xvp {
-                let _ = s.input_tx.try_send(SessionInput::SendXvp(code));
+                let _ = s.input_tx.send(SessionInput::SendXvp(code));
             }
             if let Some(enabled) = actions.set_audio_enabled {
-                let _ = s.input_tx.try_send(SessionInput::SetAudio {
+                let _ = s.input_tx.send(SessionInput::SetAudio {
                     enabled,
                     channels: s.audio.channels,
                     frequency: s.audio.frequency,
                 });
             }
             for extra in actions.extra_inputs {
-                let _ = s.input_tx.try_send(extra);
+                let _ = s.input_tx.send(extra);
             }
         }
 
@@ -4112,7 +4136,8 @@ impl ViewerApp {
                         return;
                     }
                     if !s.view_only && (is_on_viewport(pos) || dragging) {
-                        let _ = s.input_tx.try_send(SessionInput::ExtendedPointerEvent {
+                        // The next move replaces this one.
+                        s.input_tx.send_lossy(SessionInput::ExtendedPointerEvent {
                             button_mask: s.button_mask,
                             extended_buttons: s.extended_button_mask,
                             x: fx,
@@ -4128,7 +4153,11 @@ impl ViewerApp {
                 if *state == ElementState::Pressed && !is_on_viewport(pos) {
                     return;
                 }
-                if s.annotation.is_active() && *button == winit::event::MouseButton::Left {
+                // A button pressed before drawing started must still be released.
+                if s.annotation.is_active()
+                    && *button == winit::event::MouseButton::Left
+                    && s.button_mask & pointer_buttons::LEFT == 0
+                {
                     if *state == ElementState::Pressed {
                         if let Some((fx, fy)) =
                             layout_viewport_to_framebuffer(pos, &layout, fb_w, fb_h)
@@ -4165,7 +4194,7 @@ impl ViewerApp {
                     .or_else(|| had_buttons.then_some(s.remote_cursor_pos).flatten());
                 if let Some((fx, fy)) = coords {
                     s.remote_cursor_pos = Some((fx, fy));
-                    let _ = s.input_tx.try_send(SessionInput::ExtendedPointerEvent {
+                    let _ = s.input_tx.send(SessionInput::ExtendedPointerEvent {
                         button_mask: s.button_mask,
                         extended_buttons: s.extended_button_mask,
                         x: fx,
@@ -4183,12 +4212,12 @@ impl ViewerApp {
                 if let Some((fx, fy)) = layout_viewport_to_framebuffer(pos, &layout, fb_w, fb_h) {
                     let (v_bit, h_bit) = scroll_delta_bits(*delta);
                     for bit in [v_bit, h_bit].into_iter().flatten() {
-                        let _ = s.input_tx.try_send(SessionInput::PointerEvent {
+                        let _ = s.input_tx.send(SessionInput::PointerEvent {
                             button_mask: s.button_mask | bit,
                             x: fx,
                             y: fy,
                         });
-                        let _ = s.input_tx.try_send(SessionInput::PointerEvent {
+                        let _ = s.input_tx.send(SessionInput::PointerEvent {
                             button_mask: s.button_mask,
                             x: fx,
                             y: fy,
@@ -4200,17 +4229,60 @@ impl ViewerApp {
         }
     }
 
-    /// Releases every key still held on the remote session shown in `window_id`.
-    fn release_remote_keys(&mut self, window_id: WindowId) {
-        if let Some((sid, _)) = self.session_id_for_window(window_id)
-            && let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid)
+    /// Returns the session that receives keyboard input now, and its window.
+    fn keyboard_target(&self) -> Option<(WindowId, u64)> {
+        let window_id = self.focused_window?;
+        let surf = self.windows.get(&window_id)?;
+        if surf.egui_ctx.egui_wants_keyboard_input() {
+            return None;
+        }
+        let (sid, _) = self.session_id_for_window(window_id)?;
+        let session = self.sessions.iter().find(|s| s.id == sid)?;
+        (!session.view_only && session.closed_reason.is_none()).then_some((window_id, sid))
+    }
+
+    /// Makes held keys and grabbed shortcuts follow the keyboard focus.
+    ///
+    /// Runs after every batch of events. Focus can move in many ways (another window or tab, a
+    /// text field, a closed session), and the release events then no longer reach the session.
+    fn sync_keyboard_focus(&mut self) {
+        let target = self.keyboard_target();
+        let pointer_sid = self
+            .focused_window
+            .and_then(|wid| self.session_id_for_window(wid))
+            .map(|(sid, _)| sid);
+        for s in self.sessions.iter_mut().filter(|s| s.has_held_input()) {
+            if Some(s.id) != pointer_sid {
+                s.release_input();
+            } else if target.is_none_or(|(_, sid)| sid != s.id) {
+                // A text field took the keyboard; the mouse may still drag something.
+                for tk in s.keyboard.release_all() {
+                    s.send_key(tk);
+                }
+            }
+        }
+
+        let grab = target.filter(|(_, sid)| {
+            self.sessions
+                .iter()
+                .any(|s| s.id == *sid && s.keyboard_grab)
+        });
+        let window = grab.and_then(|(wid, _)| Some((wid, &self.windows.get(&wid)?.window)));
+        self.system_keys.follow(window);
+    }
+
+    /// Sends a grabbed system shortcut to the session that has the keyboard focus.
+    fn handle_system_key(&mut self, key: &GrabbedKey) {
+        let Some((_, sid)) = self.keyboard_target() else {
+            return;
+        };
+        if let Some(s) = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == sid && s.keyboard_grab)
         {
-            for tk in s.keyboard.release_all() {
-                let _ = s.input_tx.try_send(SessionInput::ExtendedKeyEvent {
-                    down: tk.down,
-                    keysym: tk.keysym,
-                    keycode: tk.keycode,
-                });
+            for tk in s.keyboard.translate_grabbed(key) {
+                s.send_key(tk);
             }
         }
     }
@@ -4248,14 +4320,28 @@ impl ViewerApp {
             None => return,
         };
 
-        let pressed = key_event.state == ElementState::Pressed;
-
         if role == WindowRole::Settings {
             return;
         }
 
-        // Global shortcuts when not typing in an egui text field
-        if pressed && !egui_wants_kb {
+        if key_event.state == ElementState::Released {
+            // Always finish what was started, no matter who has the keyboard focus now.
+            if let Some((sid, _)) = self.session_id_for_window(window_id)
+                && let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid)
+            {
+                for tk in s.keyboard.translate(key_event, modifiers) {
+                    s.send_key(tk);
+                }
+            }
+            return;
+        }
+        let grabbed = self
+            .session_id_for_window(window_id)
+            .and_then(|(sid, _)| self.sessions.iter().find(|s| s.id == sid))
+            .is_some_and(|s| s.keyboard_grab && !s.view_only && s.closed_reason.is_none());
+
+        // Global shortcuts when not typing in an egui text field (unless keyboard grab is active)
+        if !grabbed && !egui_wants_kb {
             // Ctrl+K -> Focus Direct Connection bar in Address Book
             if modifiers.control_key()
                 && matches!(&key_event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("k"))
@@ -4265,32 +4351,22 @@ impl ViewerApp {
                 self.request_redraw_all();
                 return;
             }
-            // Ctrl+W -> Close active docked session tab (unless keyboard grab is active)
+            // Ctrl+W -> Close active docked session tab
             if modifiers.control_key()
                 && matches!(&key_event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("w"))
                 && let MainTab::Session(sid) = self.active_tab
+                && role == WindowRole::Main
             {
-                let grabbed = self
-                    .sessions
-                    .iter()
-                    .find(|s| s.id == sid)
-                    .is_some_and(|s| s.keyboard_grab);
-                if !grabbed && role == WindowRole::Main {
-                    self.close_session(sid);
-                    return;
-                }
+                self.close_session(sid);
+                return;
             }
         }
 
         // Ctrl+Tab -> Cycle docked tabs (unless keyboard grab is active)
-        if pressed
+        if !grabbed
             && modifiers.control_key()
             && key_event.logical_key == Key::Named(WinitNamedKey::Tab)
             && role == WindowRole::Main
-            && !self
-                .sessions
-                .iter()
-                .any(|s| self.active_tab == MainTab::Session(s.id) && s.keyboard_grab)
         {
             let mut tabs = vec![MainTab::AddressBook];
             for s in &self.sessions {
@@ -4299,8 +4375,6 @@ impl ViewerApp {
                 }
             }
             if let Some(pos) = tabs.iter().position(|t| *t == self.active_tab) {
-                // The key-up of Ctrl will go to the next tab, so release it here first.
-                self.release_remote_keys(window_id);
                 self.active_tab = tabs[(pos + 1) % tabs.len()];
                 self.sync_clipboard_for_focused_session();
                 self.request_redraw_all();
@@ -4313,7 +4387,7 @@ impl ViewerApp {
         };
 
         // Session-level shortcuts: F8 (Session Menu), F11 (Fullscreen), Ctrl+Shift+G (Keyboard Grab)
-        if pressed && !egui_wants_kb {
+        if !egui_wants_kb {
             if key_event.logical_key == Key::Named(WinitNamedKey::F8)
                 && let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid)
             {
@@ -4353,11 +4427,7 @@ impl ViewerApp {
                 return;
             }
             for tk in s.keyboard.translate(key_event, modifiers) {
-                let _ = s.input_tx.try_send(SessionInput::ExtendedKeyEvent {
-                    down: tk.down,
-                    keysym: tk.keysym,
-                    keycode: tk.keycode,
-                });
+                s.send_key(tk);
             }
         }
     }
@@ -4704,6 +4774,10 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                     });
                 }
             },
+            UserEvent::SystemKey(key) => {
+                self.handle_system_key(&key);
+                return;
+            }
             UserEvent::ExternalTarget(target) => {
                 let _ = self.bus.emit(CoreEvent::ExternalLaunchRequested {
                     target: target.clone(),
@@ -4970,6 +5044,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
             }
         }
         self.process_pending_window_ops(event_loop);
+        self.sync_keyboard_focus();
 
         let animating = self.connecting.is_some()
             || self.mdns_scanning
@@ -5182,7 +5257,6 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                     surf.egui_state
                         .handle_platform_output(&surf.window, egui::PlatformOutput::default());
                 }
-                self.release_remote_keys(window_id);
             }
             WindowEvent::Focused(true) => {
                 self.focused_window = Some(window_id);
@@ -5443,7 +5517,7 @@ mod icon_tests {
     }
 
     fn headless_session(id: u64) -> SessionTab {
-        let (input_tx, _) = tokio::sync::mpsc::channel(1);
+        let (input_tx, _) = rfb_client::queue();
         SessionTab {
             id,
             connection_gen: 1,
@@ -6028,6 +6102,48 @@ mod icon_tests {
     }
 
     #[test]
+    fn releasing_input_leaves_nothing_pressed_on_the_server() {
+        let (input_tx, mut input_rx) = rfb_client::queue();
+        let mut tab = headless_session(1);
+        tab.input_tx = input_tx;
+        assert!(!tab.has_held_input());
+
+        for tk in tab.keyboard.translate_grabbed(&GrabbedKey {
+            key: rfb_platform::SystemKey::SuperLeft,
+            down: true,
+            modifiers: Vec::new(),
+        }) {
+            tab.send_key(tk);
+        }
+        tab.button_mask = pointer_buttons::LEFT;
+        tab.remote_cursor_pos = Some((3, 4));
+        assert!(tab.has_held_input());
+        // A second release has nothing left to do.
+        tab.release_input();
+        tab.release_input();
+        assert!(!tab.has_held_input());
+
+        let mut keys = Vec::new();
+        while let Ok(SessionInput::ExtendedKeyEvent { down, .. }) = input_rx.try_recv() {
+            keys.push(down);
+            if !down {
+                break;
+            }
+        }
+        assert_eq!(keys, [true, false]);
+        assert_eq!(
+            input_rx.try_recv().ok(),
+            Some(SessionInput::ExtendedPointerEvent {
+                button_mask: 0,
+                extended_buttons: 0,
+                x: 3,
+                y: 4,
+            })
+        );
+        assert!(input_rx.try_recv().is_err());
+    }
+
+    #[test]
     fn replace_session_fields_updates_all_metadata_cancels_old_and_wipes_old_password()
     -> Result<(), Box<dyn std::error::Error>> {
         let rt = tokio::runtime::Builder::new_current_thread().build()?;
@@ -6057,7 +6173,7 @@ mod icon_tests {
             scaling: ScalingMode::Actual100,
             ..LaunchOptions::default()
         };
-        let (new_tx, _) = tokio::sync::mpsc::channel(1);
+        let (new_tx, _) = rfb_client::queue();
         let new_cancel = CancellationToken::new();
         let new_task = rt.spawn(async { CloseReason::UserDisconnect });
         let new_info = tab.info.clone();

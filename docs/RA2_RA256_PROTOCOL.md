@@ -74,6 +74,8 @@ Sunucu şifresiz `None (1)` ve `VncAuth (2)` tiplerini kapalı tutarak yalnızca
 4. `Server -> Client`: `count: u8` + `count × u32(BE)` alt tipler:
    - `256` (`Plain`), `257` (`TLSNone`), `258` (`TLSVnc`), `259` (`TLSPlain`),
      `260` (`X509None`), `261` (`X509Vnc`), `262` (`X509Plain`)
+   - TigerVNC şifresiz `1` (`None`) ve `2` (`VncAuth`) türlerini de bu listede sunar.
+   - `257..=259` sertifikasız (anonim) TLS kullanır. `rustls` bunu desteklemediği için istemci bu türleri seçmez.
 5. `Client -> Server`: seçilen `u32(BE)` alt tip.
 6. TLS/X.509 alt tiplerinde (`257..=262`):
    - `Server -> Client`: `ack: u8` (**`1`** = TLS el sıkışmasına hazır, `0` = hata)

@@ -55,13 +55,20 @@ impl EncryptionLevel {
 /// `VeNCrypt 0.2` 32-bit security subtype identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VeNCryptSubtype {
+    /// No authentication and no encryption (`1`, the top-level `None` type).
+    None,
+    /// Unencrypted `VncAuth` (`2`, the top-level `VncAuth` type).
+    VncAuth,
     /// Unencrypted username + password (`256`). Only permitted when explicitly allowed & warned.
     Plain,
-    /// Anonymous/self-signed TLS without additional auth (`257`).
+    /// Anonymous TLS without additional auth (`257`).
+    ///
+    /// The `TLS*` subtypes use a key exchange without a certificate (`ANON-DH`, `ANON-ECDH`).
+    /// `rustls` does not implement it, so they are recognized but never selected.
     TlsNone,
-    /// TLS with `VncAuth` (`258`).
+    /// Anonymous TLS with `VncAuth` (`258`).
     TlsVnc,
-    /// TLS with `Plain` username + password (`259`).
+    /// Anonymous TLS with `Plain` username + password (`259`).
     TlsPlain,
     /// X.509 certificate TLS without additional auth (`260`).
     X509None,
@@ -78,6 +85,8 @@ impl VeNCryptSubtype {
     #[must_use]
     pub const fn from_u32(value: u32) -> Self {
         match value {
+            1 => Self::None,
+            2 => Self::VncAuth,
             256 => Self::Plain,
             257 => Self::TlsNone,
             258 => Self::TlsVnc,
@@ -93,6 +102,8 @@ impl VeNCryptSubtype {
     #[must_use]
     pub const fn to_u32(self) -> u32 {
         match self {
+            Self::None => 1,
+            Self::VncAuth => 2,
             Self::Plain => 256,
             Self::TlsNone => 257,
             Self::TlsVnc => 258,
@@ -118,6 +129,12 @@ impl VeNCryptSubtype {
         )
     }
 
+    /// Returns `true` if this subtype is TLS without a certificate, which is not supported.
+    #[must_use]
+    pub const fn is_anonymous_tls(self) -> bool {
+        matches!(self, Self::TlsNone | Self::TlsVnc | Self::TlsPlain)
+    }
+
     /// Returns `true` if this subtype requires a username and password (`Plain` auth).
     #[must_use]
     pub const fn requires_username_password(self) -> bool {
@@ -127,7 +144,7 @@ impl VeNCryptSubtype {
     /// Returns `true` if this subtype uses classic `VncAuth` inside the transport.
     #[must_use]
     pub const fn uses_vnc_auth(self) -> bool {
-        matches!(self, Self::TlsVnc | Self::X509Vnc)
+        matches!(self, Self::VncAuth | Self::TlsVnc | Self::X509Vnc)
     }
 }
 
@@ -239,35 +256,51 @@ impl SecurityPolicy {
                     VeNCryptSubtype::X509Plain,
                     VeNCryptSubtype::X509Vnc,
                     VeNCryptSubtype::X509None,
-                    VeNCryptSubtype::TlsPlain,
-                    VeNCryptSubtype::TlsVnc,
-                    VeNCryptSubtype::TlsNone,
                 ]);
             } else if has_password {
                 subtypes.extend_from_slice(&[
                     VeNCryptSubtype::X509Vnc,
                     VeNCryptSubtype::X509Plain,
                     VeNCryptSubtype::X509None,
-                    VeNCryptSubtype::TlsVnc,
-                    VeNCryptSubtype::TlsPlain,
-                    VeNCryptSubtype::TlsNone,
                 ]);
             } else {
                 subtypes.extend_from_slice(&[
                     VeNCryptSubtype::X509None,
                     VeNCryptSubtype::X509Vnc,
                     VeNCryptSubtype::X509Plain,
-                    VeNCryptSubtype::TlsNone,
-                    VeNCryptSubtype::TlsVnc,
-                    VeNCryptSubtype::TlsPlain,
                 ]);
             }
         }
 
+        // TigerVNC also lists its unencrypted types here. With its default settings they are the
+        // only ones we support, so the connection depends on them.
+        if self.encryption_level != EncryptionLevel::AlwaysMaximum {
+            subtypes.extend(if has_password {
+                [VeNCryptSubtype::VncAuth, VeNCryptSubtype::None]
+            } else {
+                [VeNCryptSubtype::None, VeNCryptSubtype::VncAuth]
+            });
+        }
         if self.allow_vencrypt_plain && self.encryption_level != EncryptionLevel::AlwaysMaximum {
             subtypes.push(VeNCryptSubtype::Plain);
         }
         subtypes
+    }
+
+    /// Returns this policy without `VeNCrypt`, or `None` if it requires encryption or already
+    /// has a fixed list of types.
+    #[must_use]
+    pub fn without_vencrypt(&self, has_password: bool) -> Option<Self> {
+        if self.encryption_level == EncryptionLevel::AlwaysMaximum || self.explicit_order.is_some()
+        {
+            return None;
+        }
+        let mut types = self.allowed_security_types(has_password);
+        types.retain(|ty| *ty != SecurityTypeId::VeNCrypt);
+        Some(Self {
+            explicit_order: Some(types),
+            ..self.clone()
+        })
     }
 
     /// Selects the highest-priority [`VeNCryptSubtype`] that appears in `offered`.

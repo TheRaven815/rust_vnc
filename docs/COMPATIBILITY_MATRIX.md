@@ -6,10 +6,10 @@
 |---|---|---|---|---|
 | **RealVNC Server** | RFB 3.8 (downgrades cleanly from 5.x/6.x) | `RA256 (129)`, `RA2 (5)`, `VeNCrypt (19)` | `Tight`, `ZRLE`, `TRLE`, `Hextile`, `CopyRect`, `Raw` | Wire-verified against live server (`docs/RA2_RA256_PROTOCOL.md`) |
 | **WayVNC** (wlroots / Raspberry Pi) | RFB 3.8 | `VeNCrypt (19)` TLS, `RA256`, `VncAuth`, `None` | `Tight` + JPEG, `ZRLE`, `Hextile`, `Raw` | Live-verified on LAN |
-| **TigerVNC (`Xvnc` / `x0vncserver`)** | RFB 3.8 | `VeNCrypt (19)` (`TLS*`, `X509*`), `RA2/RA256`, `VncAuth` | `Tight`, `ZRLE`, `Hextile`, `CopyRect`, `Raw` | Full `ExtendedDesktopSize`, `Fence`, `ContinuousUpdates`, `ExtendedClipboard` |
+| **TigerVNC (`Xvnc` / `x0vncserver`)** | RFB 3.8 | `VeNCrypt (19)` (`X509*`), `RA2/RA256`, `VncAuth` (the default `TLSVnc` is not supported) | `Tight`, `ZRLE`, `Hextile`, `CopyRect`, `Raw` | Full `ExtendedDesktopSize`, `Fence`, `ContinuousUpdates`, `ExtendedClipboard` |
 | **TightVNC** | RFB 3.8 | `VncAuth (2)`, `None (1)` | `Tight` + JPEG, `Hextile`, `CopyRect`, `RRE`, `Raw` | Pure-Rust `zune-jpeg` + 4-stream `zlib-rs` |
 | **x11vnc** | RFB 3.8 | `VeNCrypt`, `VncAuth`, `None` | `Tight`, `ZRLE`, `Zlib`, `Hextile`, `CopyRect`, `Raw` | Supports legacy `ClientCutText` / `ServerCutText` |
-| **QEMU VNC** | RFB 3.8 | `VeNCrypt` TLS/X.509, `VncAuth`, `None` | `Tight`, `ZRLE`, `Hextile`, `Raw` | Supports `QEMU Extended Key (-258)`, `LED State (-261)`, `QEMU Audio (-259)` |
+| **QEMU VNC** | RFB 3.8 | `VeNCrypt` with X.509 (`tls-creds-x509`, not `tls-creds-anon`), `VncAuth`, `None` | `Tight`, `ZRLE`, `Hextile`, `Raw` | Supports `QEMU Extended Key (-258)`, `LED State (-261)`, `QEMU Audio (-259)` |
 | **Apple Screen Sharing** | RFB 3.8 | `ARD / DH (30)`, `VncAuth` | `ZRLE`, `Zlib`, `Hextile`, `Raw` | Pure-Rust DH + AES-128-ECB credential encryption |
 
 ## RFB Protocol Feature Coverage
@@ -18,7 +18,8 @@
 - [x] `None (1)` — requires one-time confirmation unless allowed
 - [x] `VncAuth (2)` — DES-ECB bit-reversed key challenge/response (`zeroize`)
 - [x] `RA2 (5)`, `RA2ne (6)`, `RA256 (129)`, `RAne256 (130)` — RSA-2048/3072 + AES-128/256-EAX encrypted stream (`RA2UserPass` & `RA2Pass`)
-- [x] `VeNCrypt (19)` v0.2 — `Plain (256)`, `TLSNone (257)`, `TLSVnc (258)`, `TLSPlain (259)`, `X509None (260)`, `X509Vnc (261)`, `X509Plain (262)` over `rustls` (`ring`)
+- [x] `VeNCrypt (19)` v0.2 — `X509None (260)`, `X509Vnc (261)`, `X509Plain (262)` over `rustls` (`ring`), and the unencrypted `None (1)` and `VncAuth (2)` after confirmation
+- [ ] `VeNCrypt` `TLSNone (257)`, `TLSVnc (258)`, `TLSPlain (259)` — anonymous TLS without a certificate; not implemented by `rustls`. If a server offers nothing else, RustVNC tries its other security types, unless the encryption level is `AlwaysMaximum`
 - [x] `DH / Apple ARD (30)` — Diffie-Hellman + MD5 + AES-128-ECB
 
 ### Pixel Encodings (100% Pure Rust Defaults)

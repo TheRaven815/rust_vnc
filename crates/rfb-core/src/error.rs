@@ -84,6 +84,15 @@ pub enum RfbError {
         reason: String,
     },
 
+    /// The server only offers TLS without a certificate, which this client does not support.
+    #[error(
+        "the server only offers anonymous TLS ({offered}), which RustVNC does not support; enable an X509 security type on the server or allow an unencrypted connection"
+    )]
+    AnonymousTlsOnly {
+        /// Names of the offered `VeNCrypt` subtypes.
+        offered: String,
+    },
+
     /// Authentication failed with optional server reason string.
     #[error("authentication failed: {reason}")]
     AuthFailed {
@@ -197,7 +206,9 @@ impl RfbError {
             Self::InvalidVersionBanner | Self::UnsupportedVersion { .. } => {
                 CloseReason::UnsupportedVersion
             }
-            Self::NoSecurityTypes { .. } => CloseReason::NoSecurityTypes,
+            Self::NoSecurityTypes { .. } | Self::AnonymousTlsOnly { .. } => {
+                CloseReason::NoSecurityTypes
+            }
             Self::AuthFailed { .. } => CloseReason::AuthFailed,
             Self::TooManyAttempts => CloseReason::TooManyAttempts,
             Self::InvalidPixelFormat(_)

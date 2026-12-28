@@ -8,6 +8,7 @@ members = [
     "crates/rfb-config",
     "crates/rfb-hardening",
     "crates/rfb-ipc",
+    "crates/rfb-platform",
     "crates/rfb-client",
     "crates/rfb-server",
     "crates/rfb-app",
@@ -47,6 +48,7 @@ rfb-decode = { path = "crates/rfb-decode" }
 rfb-config = { path = "crates/rfb-config" }
 rfb-hardening = { path = "crates/rfb-hardening" }
 rfb-ipc = { path = "crates/rfb-ipc" }
+rfb-platform = { path = "crates/rfb-platform" }
 rfb-client = { path = "crates/rfb-client" }
 rfb-server = { path = "crates/rfb-server" }
 
@@ -92,6 +94,7 @@ num-bigint-dig = "0.9"
 pipewire = "0.10"
 proptest = "1"
 rand = "0.10"
+raw-window-handle = "0.6"
 rcgen = "0.14"
 reqwest = { version = "0.13", default-features = false, features = ["charset", "http2", "json", "rustls-no-provider"] }
 rsa = { version = "0.10", features = ["pkcs1v15"] }

@@ -37,6 +37,7 @@ rfb-decode.workspace = true
 rfb-framebuffer.workspace = true
 rfb-hardening.workspace = true
 rfb-ipc.workspace = true
+rfb-platform.workspace = true
 rfb-server.workspace = true
 rfb-transport.workspace = true
 reqwest.workspace = true

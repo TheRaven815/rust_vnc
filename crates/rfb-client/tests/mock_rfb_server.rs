@@ -7,21 +7,21 @@
 //! - `KeyEvent` and `PointerEvent` transmission and clean `Disconnect`
 
 use bytes::BytesMut;
-use rfb_client::{SessionConfig, SessionEvent, SessionInput, connect_with_stream};
+use rfb_client::{SessionConfig, SessionEvent, SessionInput, connect, connect_with_stream};
 use rfb_core::{
     ClientMessage, CloseReason, Encoding, EncodingId, PixelFormat, Rect, RectHeader, RfbError,
     SecurityTypeId, ServerMessage, pointer_buttons,
 };
-use rfb_crypto::SecTypeVncAuth;
+use rfb_crypto::{EncryptionLevel, SecTypeVncAuth, SecurityPolicy};
 use rfb_transport::BoxedStream;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use zeroize::Zeroizing;
 
 const RFB_38_BANNER: &[u8; 12] = b"RFB 003.008\n";
 
 /// Reads a single `ClientMessage` from the mock server's duplex stream.
 #[allow(clippy::too_many_lines)]
-async fn read_client_msg(stream: &mut DuplexStream) -> std::io::Result<ClientMessage> {
+async fn read_client_msg<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<ClientMessage> {
     let msg_type = stream.read_u8().await?;
     let mut raw = BytesMut::new();
     raw.extend_from_slice(&[msg_type]);
@@ -274,21 +274,15 @@ async fn full_rfb38_session_vncauth_hextile_and_input_over_duplex() -> Result<()
     assert_eq!(handle.framebuffer.pixel_at(1, 1), Some([255, 0, 0, 255]));
 
     // Send Turkish 'ğ' KeyEvent and Left-click PointerEvent
-    let _ = handle
-        .input_tx
-        .send(SessionInput::KeyEvent {
-            down: true,
-            keysym: 0x0100_011F,
-        })
-        .await;
-    let _ = handle
-        .input_tx
-        .send(SessionInput::PointerEvent {
-            button_mask: pointer_buttons::LEFT,
-            x: 2,
-            y: 3,
-        })
-        .await;
+    let _ = handle.input_tx.send(SessionInput::KeyEvent {
+        down: true,
+        keysym: 0x0100_011F,
+    });
+    let _ = handle.input_tx.send(SessionInput::PointerEvent {
+        button_mask: pointer_buttons::LEFT,
+        x: 2,
+        y: 3,
+    });
 
     let (received,) = server_task
         .await
@@ -309,7 +303,7 @@ async fn full_rfb38_session_vncauth_hextile_and_input_over_duplex() -> Result<()
         }
     )));
 
-    let _ = handle.input_tx.send(SessionInput::Disconnect).await;
+    let _ = handle.input_tx.send(SessionInput::Disconnect);
     let reason = handle
         .task
         .await
@@ -449,7 +443,7 @@ async fn mock_rfb38_ra256_encrypted_session_with_sqlite_tofu() -> Result<(), Rfb
         .map_err(|e| RfbError::ProtocolViolation(e.to_string()))?;
     assert!(saved_fp.is_some());
 
-    let _ = handle.input_tx.send(SessionInput::Disconnect).await;
+    let _ = handle.input_tx.send(SessionInput::Disconnect);
     let _ = handle.task.await;
     let _ = server_task.await;
     Ok(())
@@ -657,38 +651,27 @@ async fn mock_rfb38_p3_extensions_pipeline_clipboard_and_flow_control() -> Resul
     }
 
     // Exercise P3 client-to-server messages now that server capabilities are confirmed:
+    let _ = handle.input_tx.send(SessionInput::RequestDesktopSize {
+        width: 1280,
+        height: 720,
+    });
+    let _ = handle.input_tx.send(SessionInput::ExtendedKeyEvent {
+        down: true,
+        keysym: 0x0061,
+        keycode: Some(0x1E),
+    });
+    let _ = handle.input_tx.send(SessionInput::ExtendedPointerEvent {
+        button_mask: 0,
+        extended_buttons: pointer_buttons::EXT_BACK,
+        x: 3,
+        y: 2,
+    });
     let _ = handle
         .input_tx
-        .send(SessionInput::RequestDesktopSize {
-            width: 1280,
-            height: 720,
-        })
-        .await;
+        .send(SessionInput::SetClipboardText("Yeni pano".to_owned()));
     let _ = handle
         .input_tx
-        .send(SessionInput::ExtendedKeyEvent {
-            down: true,
-            keysym: 0x0061,
-            keycode: Some(0x1E),
-        })
-        .await;
-    let _ = handle
-        .input_tx
-        .send(SessionInput::ExtendedPointerEvent {
-            button_mask: 0,
-            extended_buttons: pointer_buttons::EXT_BACK,
-            x: 3,
-            y: 2,
-        })
-        .await;
-    let _ = handle
-        .input_tx
-        .send(SessionInput::SetClipboardText("Yeni pano".to_owned()))
-        .await;
-    let _ = handle
-        .input_tx
-        .send(SessionInput::TypeText(Zeroizing::new("A".to_owned())))
-        .await;
+        .send(SessionInput::TypeText(Zeroizing::new("A".to_owned())));
 
     let received = server_task
         .await
@@ -748,7 +731,7 @@ async fn mock_rfb38_p3_extensions_pipeline_clipboard_and_flow_control() -> Resul
         }
     )));
 
-    let _ = handle.input_tx.send(SessionInput::Disconnect).await;
+    let _ = handle.input_tx.send(SessionInput::Disconnect);
     let _ = handle.task.await;
     Ok(())
 }
@@ -882,32 +865,22 @@ async fn mock_rfb38_p4_xvp_audio_chat_and_file_transfer() -> Result<(), RfbError
         }
     }
 
-    let _ = handle
-        .input_tx
-        .send(SessionInput::SendXvp(XvpCode::Reboot))
-        .await;
-    let _ = handle
-        .input_tx
-        .send(SessionInput::SetAudio {
-            enabled: true,
-            channels: 2,
-            frequency: 48_000,
-        })
-        .await;
+    let _ = handle.input_tx.send(SessionInput::SendXvp(XvpCode::Reboot));
+    let _ = handle.input_tx.send(SessionInput::SetAudio {
+        enabled: true,
+        channels: 2,
+        frequency: 48_000,
+    });
     let _ = handle
         .input_tx
         .send(SessionInput::SendChat(TextChatPayload::Text(
             "Selam sunucu".to_owned(),
-        )))
-        .await;
-    let _ = handle
-        .input_tx
-        .send(SessionInput::SendFileTransfer {
-            op: FileTransferOp::ListDirRequest,
-            flags: 0,
-            payload: b"/".to_vec(),
-        })
-        .await;
+        )));
+    let _ = handle.input_tx.send(SessionInput::SendFileTransfer {
+        op: FileTransferOp::ListDirRequest,
+        flags: 0,
+        payload: b"/".to_vec(),
+    });
 
     let received = server_task
         .await
@@ -945,7 +918,7 @@ async fn mock_rfb38_p4_xvp_audio_chat_and_file_transfer() -> Result<(), RfbError
         }
     )));
 
-    let _ = handle.input_tx.send(SessionInput::Disconnect).await;
+    let _ = handle.input_tx.send(SessionInput::Disconnect);
     let _ = handle.task.await;
     Ok(())
 }
@@ -993,21 +966,15 @@ async fn mock_rfb38_drops_unnegotiated_file_transfer_without_disconnecting() -> 
     let handle = connect_with_stream(BoxedStream::new(client_io, "duplex-no-ft"), cfg).await?;
 
     // Attempt to send FileTransfer before server ever advertised it, followed by a normal KeyEvent.
-    let _ = handle
-        .input_tx
-        .send(SessionInput::SendFileTransfer {
-            op: FileTransferOp::ListDirRequest,
-            flags: 0,
-            payload: b"/".to_vec(),
-        })
-        .await;
-    let _ = handle
-        .input_tx
-        .send(SessionInput::KeyEvent {
-            down: true,
-            keysym: 0x0061,
-        })
-        .await;
+    let _ = handle.input_tx.send(SessionInput::SendFileTransfer {
+        op: FileTransferOp::ListDirRequest,
+        flags: 0,
+        payload: b"/".to_vec(),
+    });
+    let _ = handle.input_tx.send(SessionInput::KeyEvent {
+        down: true,
+        keysym: 0x0061,
+    });
 
     let first_msg = server_task
         .await
@@ -1020,7 +987,7 @@ async fn mock_rfb38_drops_unnegotiated_file_transfer_without_disconnecting() -> 
         }
     );
 
-    let _ = handle.input_tx.send(SessionInput::Disconnect).await;
+    let _ = handle.input_tx.send(SessionInput::Disconnect);
     let _ = handle.task.await;
     Ok(())
 }
@@ -1071,10 +1038,7 @@ async fn pixel_format_changes_while_streaming_use_a_single_barrier() -> Result<(
 
     // Three changes arrive before the server confirms the first pause.
     for mode in [QualityMode::Low, QualityMode::High, QualityMode::Low] {
-        let _ = handle
-            .input_tx
-            .send(SessionInput::SetQualityMode(mode))
-            .await;
+        let _ = handle.input_tx.send(SessionInput::SetQualityMode(mode));
     }
     let mut pauses = 0;
     let mut encodings = 0;
@@ -1101,5 +1065,156 @@ async fn pixel_format_changes_while_streaming_use_a_single_barrier() -> Result<(
         }
     );
     handle.cancel.cancel();
+    Ok(())
+}
+
+/// Finishes the handshake after the security type was agreed on.
+async fn finish_handshake<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> Result<(), RfbError> {
+    s.write_all(&0u32.to_be_bytes()).await?;
+    let _shared = s.read_u8().await?;
+    let mut init = BytesMut::from(&[0u8, 4, 0, 4][..]);
+    PixelFormat::rgba8888().encode(&mut init);
+    init.extend_from_slice(&[0, 0, 0, 1, b'x']);
+    s.write_all(&init).await?;
+    // SetPixelFormat, SetEncodings, initial FramebufferUpdateRequest
+    for _ in 0..3 {
+        let _ = read_client_msg(s).await?;
+    }
+    Ok(())
+}
+
+async fn offer_types<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    types: &[u8],
+) -> Result<u8, RfbError> {
+    s.write_all(RFB_38_BANNER).await?;
+    s.read_exact(&mut [0u8; 12]).await?;
+    s.write_all(types).await?;
+    Ok(s.read_u8().await?)
+}
+
+/// Performs the `VeNCrypt` version exchange and offers `subtypes`.
+async fn offer_vencrypt<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    subtypes: &[u32],
+) -> Result<(), RfbError> {
+    s.write_all(&[0, 2]).await?;
+    s.read_exact(&mut [0u8; 2]).await?;
+    s.write_all(&[0, u8::try_from(subtypes.len()).unwrap_or(0)])
+        .await?;
+    for subtype in subtypes {
+        s.write_all(&subtype.to_be_bytes()).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_session_still_releases_keys_and_buttons() -> Result<(), RfbError> {
+    let (client_io, mut s) = tokio::io::duplex(65536);
+    let client = tokio::spawn(connect_with_stream(
+        BoxedStream::new(client_io, "duplex-cancel"),
+        SessionConfig::new("mock-cancel:5900"),
+    ));
+    assert_eq!(offer_types(&mut s, &[1, 1]).await?, 1);
+    finish_handshake(&mut s).await?;
+    let handle = client
+        .await
+        .map_err(|e| RfbError::ProtocolViolation(e.to_string()))??;
+
+    let button = |button_mask| SessionInput::PointerEvent {
+        button_mask,
+        x: 1,
+        y: 2,
+    };
+    let key = |down| SessionInput::KeyEvent { down, keysym: 0x61 };
+    let send = |input| assert!(handle.input_tx.send(input).is_ok());
+    send(key(true));
+    send(button(1));
+    assert_eq!(
+        read_client_msg(&mut s).await?,
+        ClientMessage::KeyEvent {
+            down: true,
+            key: 0x61
+        }
+    );
+    let pointer = |button_mask| ClientMessage::PointerEvent {
+        button_mask,
+        x: 1,
+        y: 2,
+    };
+    assert_eq!(read_client_msg(&mut s).await?, pointer(1));
+
+    // More than a bounded queue would hold, then the way a tab is closed.
+    for _ in 0..1000 {
+        send(SessionInput::RequestFullRefresh);
+    }
+    send(key(false));
+    send(button(0));
+    send(SessionInput::Disconnect);
+    handle.cancel.cancel();
+    let mut last = Vec::new();
+    while let Ok(msg) = read_client_msg(&mut s).await {
+        if !matches!(msg, ClientMessage::FramebufferUpdateRequest { .. }) {
+            last.push(msg);
+        }
+    }
+    let released = ClientMessage::KeyEvent {
+        down: false,
+        key: 0x61,
+    };
+    assert_eq!(last, [released, pointer(0)]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn servers_with_anonymous_tls_are_used_without_it() -> Result<(), RfbError> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let target = listener.local_addr()?.to_string();
+    let config = |level| SessionConfig {
+        password: Some(Zeroizing::new("pw".to_owned())),
+        security_policy: SecurityPolicy::new(level),
+        ..SessionConfig::new(target.clone())
+    };
+    let join = |e: tokio::task::JoinError| RfbError::ProtocolViolation(e.to_string());
+
+    // TigerVNC also offers VncAuth inside VeNCrypt (TLSVnc = 258, VncAuth = 2).
+    let client = tokio::spawn(connect(config(EncryptionLevel::PreferOn)));
+    let (mut s, _) = listener.accept().await?;
+    assert_eq!(offer_types(&mut s, &[2, 19, 2]).await?, 19);
+    offer_vencrypt(&mut s, &[258, 2]).await?;
+    assert_eq!(s.read_u32().await?, 2);
+    s.write_all(&[7; 16]).await?;
+    let mut response = [0u8; 16];
+    s.read_exact(&mut response).await?;
+    assert_eq!(response, SecTypeVncAuth::compute_response(b"pw", &[7; 16]));
+    finish_handshake(&mut s).await?;
+    let handle = client.await.map_err(join)??;
+    assert!(!handle.info.encrypted);
+    handle.cancel.cancel();
+
+    // Others only offer it outside, which takes a second connection.
+    let client = tokio::spawn(connect(config(EncryptionLevel::PreferOn)));
+    let (mut s, _) = listener.accept().await?;
+    assert_eq!(offer_types(&mut s, &[2, 19, 2]).await?, 19);
+    offer_vencrypt(&mut s, &[257, 258]).await?;
+    let (mut s, _) = listener.accept().await?;
+    assert_eq!(offer_types(&mut s, &[2, 19, 2]).await?, 2);
+    s.write_all(&[7; 16]).await?;
+    s.read_exact(&mut response).await?;
+    finish_handshake(&mut s).await?;
+    let handle = client.await.map_err(join)??;
+    assert_eq!(handle.info.security_type, SecurityTypeId::VncAuth);
+    handle.cancel.cancel();
+
+    // Required encryption must not fall back.
+    let client = tokio::spawn(connect(config(EncryptionLevel::AlwaysMaximum)));
+    let (mut s, _) = listener.accept().await?;
+    assert_eq!(offer_types(&mut s, &[2, 19, 2]).await?, 19);
+    offer_vencrypt(&mut s, &[258, 2]).await?;
+    let err = client.await.map_err(join)?.err();
+    assert!(
+        matches!(&err, Some(RfbError::AnonymousTlsOnly { offered }) if offered.contains("TlsVnc")),
+        "{err:?}"
+    );
     Ok(())
 }

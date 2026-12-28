@@ -133,6 +133,7 @@ The server starts listening only after approval and the first video frame. Denyi
 | `rfb-client` | `forbid` | Async session runner, flow control (`Fence`, `ContinuousUpdates`), cursor & clipboard managers |
 | `rfb-app` | `forbid` | Desktop GUI (`winit` + `wgpu` + `egui`), CLI, audio, MJPEG recorder, print spooler, tray, inbound UI |
 | `rfb-hardening` | `deny` *(isolated FFI)* | Windows Process Mitigations, Linux Landlock/seccomp-bpf, Windows WinHTTP proxy resolver |
+| `rfb-platform` | `deny` *(isolated FFI)* | Keyboard shortcut grab (Windows, Wayland, X11) and terminal output of the Windows GUI program |
 | `rfb-server` | `deny` *(isolated FFI)* | Inbound VNC host (`rustvnc-server`), OS screen capture & input injection, RBAC, Privacy Mode, experimental Win32 Service |
 
 </details>
