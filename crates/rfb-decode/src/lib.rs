@@ -573,7 +573,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn zrle_and_trle_decode_all_tile_modes_with_3byte_cpixel() -> Result<(), RfbError> {
+    async fn zrle_decodes_all_tile_modes_with_3byte_cpixel() -> Result<(), RfbError> {
         // 130x4 => 3 horizontal 64px tiles: [0..64], [64..128], [128..130]
         let mut fb =
             FullFramePixelBuffer::new(130, 4, PixelFormat::rgba8888(), OutputPixelOrder::Rgba8)?;
@@ -637,54 +637,77 @@ mod tests {
         assert_eq!(fb.pixel_at(128, 0), Some([10, 20, 30, 255]));
         assert_eq!(fb.pixel_at(129, 0), Some([200, 210, 220, 255]));
         assert_eq!(fb.pixel_at(128, 1), Some([200, 210, 220, 255]));
+        Ok(())
+    }
 
-        // Also test TRLE (15) with Palette RLE (subenc = 130 -> 2 colours) + reuse (129)
-        let mut trle_wire = Vec::new();
-        // Tile 0 (64x4): Palette RLE (subenc = 130)
-        trle_wire.push(130);
-        trle_wire.extend_from_slice(&[50, 60, 70]); // idx 0
-        trle_wire.extend_from_slice(&[80, 90, 100]); // idx 1
-        trle_wire.push(0x80); // idx 0 with run
-        trle_wire.push(254); // run = 255
-        trle_wire.push(1); // single pixel idx 1 -> total 256
-        // Tile 1 (64x4): Reuse RLE palette (subenc = 129)
-        trle_wire.push(129);
-        trle_wire.push(0x80 | 1);
-        trle_wire.push(255);
-        trle_wire.push(0); // run = 1 + 255 + 0 = 256
-        // Tile 2 (2x4): Raw (subenc = 0)
-        trle_wire.push(0);
-        for _ in 0..8 {
-            trle_wire.extend_from_slice(&[1, 2, 3]);
+    #[tokio::test]
+    async fn trle_decodes_16x16_tiles_with_palette_reuse() -> Result<(), RfbError> {
+        // 34x17 => tiles of 16, 16 and 2 columns in rows of 16 and 1 pixels (RFC 6143 §7.7.5).
+        const W: u16 = 34;
+        const H: u16 = 17;
+        let pf = PixelFormat::rgba8888();
+        let header = RectHeader {
+            rect: Rect::new(0, 0, W, H),
+            encoding: EncodingId::Encoding(Encoding::Trle),
+        };
+        let a = [50, 60, 70];
+        let b = [80, 90, 100];
+
+        let mut wire = Vec::new();
+        // (0,0) 16x16: 2-colour palette RLE, 255 x `a` then one `b`.
+        wire.push(130);
+        wire.extend_from_slice(&a);
+        wire.extend_from_slice(&b);
+        wire.extend_from_slice(&[0x80, 254, 1]);
+        // (16,0) 16x16: previous palette, one run of 256 x `b` (1 + 255 + 0).
+        wire.extend_from_slice(&[129, 0x81, 255, 0]);
+        // (32,0) 2x16: raw.
+        wire.push(0);
+        for _ in 0..32 {
+            wire.extend_from_slice(&[1, 2, 3]);
         }
+        // (0,16) 16x1: solid.
+        wire.extend_from_slice(&[1, 4, 5, 6]);
+        // (16,16) 16x1: packed 2-colour palette, `b` in the first and last column.
+        wire.push(2);
+        wire.extend_from_slice(&a);
+        wire.extend_from_slice(&b);
+        wire.extend_from_slice(&[0b1000_0000, 0b0000_0001]);
+        // (32,16) 2x1: previous packed palette, `a` then `b`.
+        wire.extend_from_slice(&[127, 0b0100_0000]);
+        let trle_len = wire.len();
+        // The next message must not be swallowed by the framer.
+        wire.push(0xEE);
 
-        let mut trle_reader = trle_wire.as_slice();
-        let framed_trle = read_rect_payload(
-            RectHeader {
-                rect: Rect::new(0, 0, 130, 4),
-                encoding: EncodingId::Encoding(Encoding::Trle),
-            },
-            &mut trle_reader,
-            PixelFormat::rgba8888(),
-            130,
-            4,
-        )
-        .await?;
-        let mut trle_slice = framed_trle.as_slice();
-        disp.dispatch(
-            RectHeader {
-                rect: Rect::new(0, 0, 130, 4),
-                encoding: EncodingId::Encoding(Encoding::Trle),
-            },
-            &mut trle_slice,
-            &mut fb,
-        )
-        .await?;
+        let mut reader = wire.as_slice();
+        let framed = read_rect_payload(header, &mut reader, pf, W, H).await?;
+        assert_eq!(framed, &wire[..trle_len]);
+        assert_eq!(reader, &[0xEE]);
 
-        assert_eq!(fb.pixel_at(0, 0), Some([50, 60, 70, 255]));
-        assert_eq!(fb.pixel_at(63, 3), Some([80, 90, 100, 255]));
-        assert_eq!(fb.pixel_at(64, 0), Some([80, 90, 100, 255]));
-        assert_eq!(fb.pixel_at(128, 0), Some([1, 2, 3, 255]));
+        let mut fb = FullFramePixelBuffer::new(W, H, pf, OutputPixelOrder::Rgba8)?;
+        let mut framed = framed.as_slice();
+        Dispatcher::new()
+            .dispatch(header, &mut framed, &mut fb)
+            .await?;
+        assert_eq!(framed, &[] as &[u8]);
+        for (x, y, [r, g, bl]) in [
+            (0, 0, a),
+            (14, 15, a),
+            (15, 15, b),
+            (16, 0, b),
+            (31, 15, b),
+            (32, 0, [1, 2, 3]),
+            (33, 15, [1, 2, 3]),
+            (0, 16, [4, 5, 6]),
+            (15, 16, [4, 5, 6]),
+            (16, 16, b),
+            (17, 16, a),
+            (31, 16, b),
+            (32, 16, a),
+            (33, 16, b),
+        ] {
+            assert_eq!(fb.pixel_at(x, y), Some([r, g, bl, 255]), "({x},{y})");
+        }
         Ok(())
     }
 

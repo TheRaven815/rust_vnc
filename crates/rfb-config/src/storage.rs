@@ -178,6 +178,15 @@ pub struct TofuIdentityRecord {
     pub last_seen_unix: i64,
 }
 
+/// Stored unencrypted-connection approval for a specific host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnencryptedApprovalRecord {
+    /// Canonical `host:port`.
+    pub host_port: String,
+    /// UTC unix timestamp when the approval was saved.
+    pub approved_unix: i64,
+}
+
 /// Thread-safe SQLite store for address book, recents, TOFU host keys, and thumbnails.
 #[derive(Debug)]
 pub struct AppStore {
@@ -248,6 +257,10 @@ impl AppStore {
             CREATE TABLE IF NOT EXISTS unencrypted_exceptions (
                 host_port TEXT PRIMARY KEY,
                 approved_unix INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS encrypted_hosts (
+                host_port TEXT PRIMARY KEY,
+                last_encrypted_unix INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS window_state (
                 name TEXT PRIMARY KEY,
@@ -544,15 +557,32 @@ impl AppStore {
     }
 
     /// Deletes a stored TOFU identity (e.g., after verifying a legitimate server key rotation).
+    ///
+    /// Also removes encrypted-session evidence for `host_port` when removing an `x509` identity
+    /// or the host's last stored identity so the user can legitimately start over.
     pub fn delete_tofu_identity(&self, host_port: &str, kind: &str) -> Result<bool, ConfigError> {
+        let key = host_port.to_ascii_lowercase();
         let conn = self
             .conn
             .lock()
             .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
         let deleted = conn.execute(
             "DELETE FROM tofu_identities WHERE host_port = ?1 AND kind = ?2",
-            params![host_port.to_ascii_lowercase(), kind],
+            params![key, kind],
         )?;
+        if deleted > 0 {
+            let remaining: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM tofu_identities WHERE host_port = ?1",
+                params![key],
+                |row| row.get(0),
+            )?;
+            if remaining == 0 || kind.eq_ignore_ascii_case("x509") {
+                conn.execute(
+                    "DELETE FROM encrypted_hosts WHERE host_port = ?1",
+                    params![key],
+                )?;
+            }
+        }
         Ok(deleted > 0)
     }
 
@@ -584,6 +614,125 @@ impl AppStore {
             params![host_port.to_ascii_lowercase(), now],
         )?;
         Ok(())
+    }
+
+    /// Lists all persisted unencrypted-connection approvals ordered by `host_port`.
+    pub fn list_unencrypted_approvals(
+        &self,
+    ) -> Result<Vec<UnencryptedApprovalRecord>, ConfigError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let mut stmt = conn.prepare(
+            "SELECT host_port, approved_unix
+             FROM unencrypted_exceptions
+             ORDER BY host_port ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(UnencryptedApprovalRecord {
+                host_port: row.get(0)?,
+                approved_unix: row.get(1)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    /// Deletes a persisted unencrypted-connection approval for `host_port`.
+    ///
+    /// If no TOFU identities remain for `host_port`, also clears encrypted-session evidence.
+    pub fn delete_unencrypted_approval(&self, host_port: &str) -> Result<bool, ConfigError> {
+        let key = host_port.to_ascii_lowercase();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let deleted = conn.execute(
+            "DELETE FROM unencrypted_exceptions WHERE host_port = ?1",
+            params![key],
+        )?;
+        if deleted > 0 {
+            let remaining: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM tofu_identities WHERE host_port = ?1",
+                params![key],
+                |row| row.get(0),
+            )?;
+            if remaining == 0 {
+                conn.execute(
+                    "DELETE FROM encrypted_hosts WHERE host_port = ?1",
+                    params![key],
+                )?;
+            }
+        }
+        Ok(deleted > 0)
+    }
+
+    /// Records evidence that `host_port` completed an encrypted handshake.
+    pub fn record_encrypted_host(&self, host_port: &str) -> Result<(), ConfigError> {
+        let now = now_unix();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO encrypted_hosts (host_port, last_encrypted_unix) VALUES (?1, ?2)",
+            params![host_port.to_ascii_lowercase(), now],
+        )?;
+        Ok(())
+    }
+
+    /// Returns whether `host_port` has evidence of a previous encrypted session, either in
+    /// `encrypted_hosts` or via an existing `x509` TLS certificate row in `tofu_identities`.
+    pub fn has_encrypted_host(&self, host_port: &str) -> Result<bool, ConfigError> {
+        let key = host_port.to_ascii_lowercase();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM encrypted_hosts WHERE host_port = ?1
+                 UNION ALL
+                 SELECT 1 FROM tofu_identities WHERE host_port = ?1 AND kind = 'x509'
+                 LIMIT 1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Lists all hosts with explicit encrypted-session evidence ordered by `host_port`.
+    pub fn list_encrypted_hosts(&self) -> Result<Vec<String>, ConfigError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let mut stmt =
+            conn.prepare("SELECT host_port FROM encrypted_hosts ORDER BY host_port ASC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    /// Removes encrypted-session evidence for `host_port`.
+    pub fn delete_encrypted_host(&self, host_port: &str) -> Result<bool, ConfigError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let deleted = conn.execute(
+            "DELETE FROM encrypted_hosts WHERE host_port = ?1",
+            params![host_port.to_ascii_lowercase()],
+        )?;
+        Ok(deleted > 0)
     }
 
     /// Persists window position/size/maximized state under `name` (e.g., `"main"`).

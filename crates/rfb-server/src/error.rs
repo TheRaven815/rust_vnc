@@ -24,6 +24,9 @@ pub enum ServerError {
     /// Client connection rejected by host policy, viewer cap, or interactive approval dialog.
     #[error("connection rejected: {0}")]
     Rejected(String),
+    /// Server configuration that must not be started.
+    #[error("invalid server configuration: {0}")]
+    Config(String),
     /// Broker IPC / Windows Service error.
     #[error("broker/service error: {0}")]
     Broker(String),

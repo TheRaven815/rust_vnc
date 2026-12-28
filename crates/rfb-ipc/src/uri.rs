@@ -40,15 +40,8 @@ impl ParsedVncUri {
 pub fn parse_vnc_uri(input: &str) -> Option<ParsedVncUri> {
     let trimmed = input.trim();
     let custom_prefix = format!("{}://", branding::URI_SCHEME);
-    let rest = if trimmed.len() >= custom_prefix.len()
-        && trimmed[..custom_prefix.len()].eq_ignore_ascii_case(&custom_prefix)
-    {
-        &trimmed[custom_prefix.len()..]
-    } else if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("vnc://") {
-        &trimmed[6..]
-    } else {
-        return None;
-    };
+    let rest = strip_prefix_ignore_case(trimmed, &custom_prefix)
+        .or_else(|| strip_prefix_ignore_case(trimmed, "vnc://"))?;
 
     let (authority_and_path, query) = match rest.split_once('?') {
         Some((a, q)) => (a, Some(q)),
@@ -104,6 +97,13 @@ pub fn parse_vnc_uri(input: &str) -> Option<ParsedVncUri> {
         shared,
         quality,
     })
+}
+
+/// `str::strip_prefix` that ignores ASCII case. `get` keeps multi-byte input from panicking.
+fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())?
+        .eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
 }
 
 /// Generates a Windows HKCU `.reg` registration script for `rustvnc://` URLs and `.vnc` files.
@@ -203,6 +203,27 @@ mod tests {
         );
 
         assert!(parse_vnc_uri("https://example.com").is_none());
+    }
+
+    #[test]
+    fn non_ascii_input_is_parsed_without_panicking() {
+        // A multi-byte character starts before and ends after every candidate prefix length.
+        for input in [
+            "",
+            "şube",
+            "vnc:/ş",
+            "müdür",
+            "rustvnc:/şube",
+            "ğğğğğğğğğğ",
+            "vnc://",
+            "%ş",
+        ] {
+            assert_eq!(parse_vnc_uri(input), None, "{input:?}");
+        }
+        let host = |uri| parse_vnc_uri(uri).map(|u| u.host);
+        assert_eq!(host("vnc://şube.example").as_deref(), Some("şube.example"));
+        assert_eq!(host("RustVNC://ğ:5901").as_deref(), Some("ğ"));
+        assert_eq!(host("vnc://%ş@ü").as_deref(), Some("ü"));
     }
 
     #[test]

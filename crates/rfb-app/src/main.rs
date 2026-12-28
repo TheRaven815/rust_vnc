@@ -23,11 +23,14 @@ mod tray;
 mod updater;
 mod viewer;
 
+use std::fmt;
+use std::io::{BufRead, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::parser::ValueSource;
+use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use ed25519_dalek::VerifyingKey;
 use rfb_config::{
     AppPaths, AppStore, ConfigPriority, ConfigRegistry, DiagnosticsBundleInput,
@@ -39,8 +42,12 @@ use rfb_hardening::{HardeningConfig, HardeningReport, apply_process_hardening};
 use rfb_ipc::logging::{MemoryLogBuffer, current_hostname, init_logging};
 use rfb_ipc::{parse_vnc_uri, try_forward_to_primary};
 use viewer::{EncodingPreset, LaunchOptions};
+use zeroize::Zeroizing;
 
-#[derive(Debug, Parser)]
+/// Maximum accepted byte length for a password read via `--password-stdin`.
+const MAX_STDIN_PASSWORD_BYTES: usize = 1024;
+
+#[derive(Parser)]
 #[command(
     name = branding::APP_NAME,
     version = branding::APP_VERSION,
@@ -57,6 +64,16 @@ struct Cli {
 
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+impl fmt::Debug for Cli {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cli")
+            .field("log_level", &self.log_level)
+            .field("no_mitigations", &self.no_mitigations)
+            .field("command", &self.command)
+            .finish()
+    }
 }
 
 /// Preferred encoding CLI option for `rustvnc connect`.
@@ -122,7 +139,7 @@ impl From<EncryptionArg> for EncryptionLevel {
     }
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Subcommand)]
 enum Command {
     /// Open the Address Book & Multi-Session desktop GUI (default when no subcommand is passed).
     Gui,
@@ -142,9 +159,12 @@ enum Command {
         /// Username for `RA2`/`RA256`, `VeNCrypt` `Plain`, or Apple `ARD` (env: `VNC_USERNAME`).
         #[arg(short = 'u', long, env = "VNC_USERNAME")]
         username: Option<String>,
-        /// Password (env: `VNC_PASSWORD`).
-        #[arg(short = 'p', long, env = "VNC_PASSWORD")]
+        /// Password (prefer `--password-stdin` or `VNC_PASSWORD`).
+        #[arg(short = 'p', long, env = "VNC_PASSWORD", hide_env_values = true)]
         password: Option<String>,
+        /// Read one password line from standard input (overrides `VNC_PASSWORD`).
+        #[arg(long)]
+        password_stdin: bool,
         /// Security encryption level policy.
         #[arg(long, value_enum, default_value_t = EncryptionArg::PreferOn)]
         encryption: EncryptionArg,
@@ -169,9 +189,12 @@ enum Command {
         /// Optional username if the remote server requests `RA2`/`VeNCrypt` auth.
         #[arg(short = 'u', long, env = "VNC_USERNAME")]
         username: Option<String>,
-        /// Optional password.
-        #[arg(short = 'p', long, env = "VNC_PASSWORD")]
+        /// Optional password (prefer `--password-stdin` or `VNC_PASSWORD`).
+        #[arg(short = 'p', long, env = "VNC_PASSWORD", hide_env_values = true)]
         password: Option<String>,
+        /// Read one password line from standard input (overrides `VNC_PASSWORD`).
+        #[arg(long)]
+        password_stdin: bool,
         /// Security encryption level policy.
         #[arg(long, value_enum, default_value_t = EncryptionArg::PreferOn)]
         encryption: EncryptionArg,
@@ -216,9 +239,151 @@ enum Command {
     Info,
 }
 
+impl fmt::Debug for Command {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Gui => f.write_str("Gui"),
+            Self::Open { target } => f.debug_struct("Open").field("target", target).finish(),
+            Self::Connect {
+                target,
+                vnc_file,
+                username,
+                password,
+                password_stdin,
+                encryption,
+                proxy,
+                view_only,
+                shared,
+                encoding,
+            } => f
+                .debug_struct("Connect")
+                .field("target", target)
+                .field("vnc_file", vnc_file)
+                .field("username", username)
+                .field("password", &password.as_ref().map(|_| "[REDACTED]"))
+                .field("password_stdin", password_stdin)
+                .field("encryption", encryption)
+                .field("proxy", proxy)
+                .field("view_only", view_only)
+                .field("shared", shared)
+                .field("encoding", encoding)
+                .finish(),
+            Self::Listen {
+                bind,
+                username,
+                password,
+                password_stdin,
+                encryption,
+                view_only,
+            } => f
+                .debug_struct("Listen")
+                .field("bind", bind)
+                .field("username", username)
+                .field("password", &password.as_ref().map(|_| "[REDACTED]"))
+                .field("password_stdin", password_stdin)
+                .field("encryption", encryption)
+                .field("view_only", view_only)
+                .finish(),
+            Self::Discover { timeout_secs } => f
+                .debug_struct("Discover")
+                .field("timeout_secs", timeout_secs)
+                .finish(),
+            Self::Diagnostics { output } => f
+                .debug_struct("Diagnostics")
+                .field("output", output)
+                .finish(),
+            Self::Update { install } => f.debug_struct("Update").field("install", install).finish(),
+            Self::VerifyUpdate {
+                manifest,
+                pubkey_hex,
+                target,
+                artifact,
+            } => f
+                .debug_struct("VerifyUpdate")
+                .field("manifest", manifest)
+                .field("pubkey_hex", pubkey_hex)
+                .field("target", target)
+                .field("artifact", artifact)
+                .finish(),
+            Self::Info => f.write_str("Info"),
+        }
+    }
+}
+
+/// Reads a single password line from `reader`, stripping only trailing `\r\n` or `\n` and
+/// preserving all other whitespace. Never includes password content in error messages.
+fn read_password_line(
+    reader: &mut dyn BufRead,
+    max_bytes: usize,
+) -> Result<Zeroizing<String>, String> {
+    let mut raw = Zeroizing::new(Vec::new());
+    let limit = (max_bytes as u64).saturating_add(3);
+    reader
+        .take(limit)
+        .read_until(b'\n', &mut raw)
+        .map_err(|err| format!("failed to read password from stdin: {err}"))?;
+    if raw.ends_with(b"\n") {
+        raw.pop();
+        if raw.ends_with(b"\r") {
+            raw.pop();
+        }
+    }
+    if raw.len() > max_bytes {
+        return Err(format!(
+            "password from stdin exceeds maximum length ({max_bytes} bytes)"
+        ));
+    }
+    if raw.is_empty() {
+        return Err("password from stdin is empty".to_owned());
+    }
+    let bytes = std::mem::take(&mut *raw);
+    let text = String::from_utf8(bytes)
+        .map_err(|_| "password from stdin is not valid UTF-8".to_owned())?;
+    Ok(Zeroizing::new(text))
+}
+
+/// Resolves the CLI password from `-p`/`--password`, `VNC_PASSWORD`, and `--password-stdin`.
+fn resolve_cli_password(
+    password: Option<String>,
+    password_source: Option<ValueSource>,
+    password_stdin: bool,
+    stdin_reader: &mut dyn BufRead,
+) -> Result<(Zeroizing<String>, Vec<String>), String> {
+    let from_cli = password_source == Some(ValueSource::CommandLine);
+    if from_cli && password_stdin {
+        return Err("cannot use --password (-p) together with --password-stdin".to_owned());
+    }
+    if password_stdin {
+        // Explicit CLI `--password-stdin` wins over `VNC_PASSWORD`.
+        drop(password.map(Zeroizing::new));
+        let pw = read_password_line(stdin_reader, MAX_STDIN_PASSWORD_BYTES)?;
+        return Ok((pw, Vec::new()));
+    }
+    let mut warnings = Vec::new();
+    if from_cli {
+        warnings.push(
+            "WARNING: passing a password with -p/--password can expose it to other users in the process list; use --password-stdin or VNC_PASSWORD instead."
+                .to_owned(),
+        );
+    }
+    Ok((Zeroizing::new(password.unwrap_or_default()), warnings))
+}
+
+fn subcommand_password_source(matches: &ArgMatches, subcmd: &str) -> Option<ValueSource> {
+    matches
+        .subcommand_matches(subcmd)
+        .and_then(|m| m.value_source("password"))
+}
+
 fn main() -> ExitCode {
     updater::cleanup_previous_update_backup();
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let connect_pw_source = subcommand_password_source(&matches, "connect");
+    let listen_pw_source = subcommand_password_source(&matches, "listen");
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(c) => c,
+        Err(err) => err.exit(),
+    };
     let log_buf = init_logging(&cli.log_level, 256);
 
     let is_gui_cmd = matches!(
@@ -238,53 +403,45 @@ fn main() -> ExitCode {
             vnc_file,
             username,
             password,
+            password_stdin,
             encryption,
             proxy,
             view_only,
             shared,
             encoding,
-        } => {
-            let mut opts = LaunchOptions {
-                target: target.unwrap_or_default(),
-                username: username.unwrap_or_default(),
-                password: password.unwrap_or_default(),
-                encryption: encryption.into(),
-                proxy_setting: proxy,
-                shared,
+        } => run_connect(
+            ConnectCliArgs {
+                target,
+                vnc_file,
+                username,
+                password,
+                password_source: connect_pw_source,
+                password_stdin,
+                encryption,
+                proxy,
                 view_only,
-                encoding: encoding.into(),
-                auto_connect: true,
-                ..LaunchOptions::default()
-            };
-
-            if let Some(path) = vnc_file
-                && let Err(err) = apply_vnc_file(&path, &mut opts)
-            {
-                eprintln!("Failed to load .vnc file '{}': {err}", path.display());
-                return ExitCode::FAILURE;
-            }
-
-            if opts.target.is_empty() {
-                eprintln!("Missing target address (provide <target> or --vnc-file <path>)");
-                return ExitCode::FAILURE;
-            }
-            run_gui(opts, log_buf, hardening_report)
-        }
+                shared,
+                encoding,
+            },
+            log_buf,
+            hardening_report,
+        ),
         Command::Listen {
             bind,
             username,
             password,
+            password_stdin,
             encryption,
             view_only,
-        } => run_gui(
-            LaunchOptions {
-                username: username.unwrap_or_default(),
-                password: password.unwrap_or_default(),
-                encryption: encryption.into(),
+        } => run_listen(
+            ListenCliArgs {
+                bind,
+                username,
+                password,
+                password_source: listen_pw_source,
+                password_stdin,
+                encryption,
                 view_only,
-                auto_listen: true,
-                listen_bind: bind,
-                ..LaunchOptions::default()
             },
             log_buf,
             hardening_report,
@@ -304,6 +461,117 @@ fn main() -> ExitCode {
             artifact.as_deref(),
         ),
     }
+}
+
+struct ConnectCliArgs {
+    target: Option<String>,
+    vnc_file: Option<PathBuf>,
+    username: Option<String>,
+    password: Option<String>,
+    password_source: Option<ValueSource>,
+    password_stdin: bool,
+    encryption: EncryptionArg,
+    proxy: String,
+    view_only: bool,
+    shared: bool,
+    encoding: EncodingArg,
+}
+
+fn run_connect(
+    args: ConnectCliArgs,
+    log_buf: MemoryLogBuffer,
+    hardening_report: HardeningReport,
+) -> ExitCode {
+    let mut stdin = std::io::stdin().lock();
+    let (resolved_password, warnings) = match resolve_cli_password(
+        args.password,
+        args.password_source,
+        args.password_stdin,
+        &mut stdin,
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("Invalid password option: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    drop(stdin);
+    for warning in warnings {
+        eprintln!("{warning}");
+    }
+
+    let mut opts = LaunchOptions {
+        target: args.target.unwrap_or_default(),
+        username: args.username.unwrap_or_default(),
+        password: resolved_password,
+        encryption: args.encryption.into(),
+        proxy_setting: args.proxy,
+        shared: args.shared,
+        view_only: args.view_only,
+        encoding: args.encoding.into(),
+        auto_connect: true,
+        ..LaunchOptions::default()
+    };
+
+    if let Some(path) = args.vnc_file
+        && let Err(err) = apply_vnc_file(&path, &mut opts)
+    {
+        eprintln!("Failed to load .vnc file '{}': {err}", path.display());
+        return ExitCode::FAILURE;
+    }
+
+    if opts.target.is_empty() {
+        eprintln!("Missing target address (provide <target> or --vnc-file <path>)");
+        return ExitCode::FAILURE;
+    }
+    run_gui(opts, log_buf, hardening_report)
+}
+
+struct ListenCliArgs {
+    bind: String,
+    username: Option<String>,
+    password: Option<String>,
+    password_source: Option<ValueSource>,
+    password_stdin: bool,
+    encryption: EncryptionArg,
+    view_only: bool,
+}
+
+fn run_listen(
+    args: ListenCliArgs,
+    log_buf: MemoryLogBuffer,
+    hardening_report: HardeningReport,
+) -> ExitCode {
+    let mut stdin = std::io::stdin().lock();
+    let (resolved_password, warnings) = match resolve_cli_password(
+        args.password,
+        args.password_source,
+        args.password_stdin,
+        &mut stdin,
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("Invalid password option: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    drop(stdin);
+    for warning in warnings {
+        eprintln!("{warning}");
+    }
+    run_gui(
+        LaunchOptions {
+            username: args.username.unwrap_or_default(),
+            password: resolved_password,
+            encryption: args.encryption.into(),
+            view_only: args.view_only,
+            auto_listen: true,
+            listen_bind: args.bind,
+            ..LaunchOptions::default()
+        },
+        log_buf,
+        hardening_report,
+    )
 }
 
 fn run_info(log_buf: &MemoryLogBuffer, hardening_report: &HardeningReport) -> ExitCode {
@@ -357,9 +625,15 @@ fn init_process_hardening(
         if let Ok(raw_toml) = std::fs::read_to_string(paths.config_toml_path()) {
             let _ = reg.load_toml_str(&raw_toml, ConfigPriority::UserSetting, "config.toml");
         }
-        allowed_write_paths.push(paths.config_dir);
-        allowed_write_paths.push(paths.data_dir);
-        allowed_write_paths.push(paths.cache_dir);
+        // Off by default: file transfer, `.vnc` files and links opened in the browser need the
+        // user's own folders, which the sandbox hides.
+        if reg.get_bool("FilesystemSandbox") == Some(true) {
+            // The sandbox can only allow folders that already exist.
+            if let Err(err) = paths.ensure_dirs() {
+                tracing::warn!(target: "Hardening", %err, "Failed to create application folders");
+            }
+            allowed_write_paths = vec![paths.config_dir, paths.data_dir, paths.cache_dir];
+        }
     }
 
     let restricted_mode = !cli_no_mitigations && reg.get_bool("RestrictedMode").unwrap_or(true);
@@ -571,9 +845,8 @@ fn run_update(install: bool) -> ExitCode {
             match rt.block_on(updater::download_update(&update, |_, _| {})) {
                 Ok(staged) => {
                     println!(
-                        "Verified artifact (SHA-256: {}, matched={}): {}",
+                        "Verified artifact (SHA-256: {}): {}",
                         staged.verified_sha256,
-                        staged.checksum_matched,
                         staged.file_path.display()
                     );
                     match updater::apply_staged_update(&staged) {
@@ -684,7 +957,7 @@ fn apply_vnc_file(path: &std::path::Path, opts: &mut LaunchOptions) -> Result<()
     if opts.password.is_empty()
         && let Some(pw) = vnc.password
     {
-        pw.as_str().clone_into(&mut opts.password);
+        opts.password = pw;
     }
     if let Some(enc_str) = vnc.encryption.as_deref()
         && let Some(parsed) = EncryptionLevel::parse(enc_str)
@@ -757,4 +1030,104 @@ fn run_gui(
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_stdin_preserves_whitespace_and_rejects_empty_invalid_utf8_and_oversized() {
+        let mut crlf = std::io::Cursor::new(b"  pass word \t\r\nignored\n".as_slice());
+        assert_eq!(
+            read_password_line(&mut crlf, 64)
+                .ok()
+                .as_deref()
+                .map(String::as_str),
+            Some("  pass word \t")
+        );
+
+        let mut empty = std::io::Cursor::new(b"\n".as_slice());
+        assert!(read_password_line(&mut empty, 64).is_err());
+
+        let mut bad = std::io::Cursor::new(&[0xC3u8, 0x28, b'\n'][..]);
+        let err = read_password_line(&mut bad, 64).err().unwrap_or_default();
+        assert!(err.contains("UTF-8"));
+
+        let over = format!("{}\n", "x".repeat(65));
+        let mut long = std::io::Cursor::new(over.as_bytes());
+        assert!(read_password_line(&mut long, 64).is_err());
+    }
+
+    #[test]
+    fn cli_password_precedence_warnings_help_and_redacted_debug()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // -p + --password-stdin is rejected
+        let mut cur = std::io::Cursor::new(b"stdin-pw\n".as_slice());
+        assert!(
+            resolve_cli_password(
+                Some("cli-pw".to_owned()),
+                Some(ValueSource::CommandLine),
+                true,
+                &mut cur,
+            )
+            .is_err()
+        );
+
+        // --password-stdin wins over VNC_PASSWORD env var without warning
+        let mut cur = std::io::Cursor::new(b"stdin-pw\n".as_slice());
+        let (pw, warns) = resolve_cli_password(
+            Some("env-pw".to_owned()),
+            Some(ValueSource::EnvVariable),
+            true,
+            &mut cur,
+        )?;
+        assert_eq!(pw.as_str(), "stdin-pw");
+        assert_eq!(warns, Vec::<String>::new());
+
+        // -p emits one warning; env var alone emits none
+        let mut empty = std::io::Cursor::new(&[][..]);
+        let (pw_cli, warns_cli) = resolve_cli_password(
+            Some("cli-pw".to_owned()),
+            Some(ValueSource::CommandLine),
+            false,
+            &mut empty,
+        )?;
+        assert_eq!(pw_cli.as_str(), "cli-pw");
+        assert_eq!(warns_cli.len(), 1);
+
+        let (pw_env, warns_env) = resolve_cli_password(
+            Some("env-pw".to_owned()),
+            Some(ValueSource::EnvVariable),
+            false,
+            &mut empty,
+        )?;
+        assert_eq!(pw_env.as_str(), "env-pw");
+        assert_eq!(warns_env, Vec::<String>::new());
+
+        // Both connect and listen hide VNC_PASSWORD values in --help
+        let cmd = Cli::command();
+        for sub in ["connect", "listen"] {
+            let arg = cmd
+                .find_subcommand(sub)
+                .and_then(|c| c.get_arguments().find(|a| a.get_id() == "password"));
+            assert!(
+                arg.is_some_and(clap::Arg::is_hide_env_values_set),
+                "{sub} must hide env values for password"
+            );
+        }
+
+        // Debug redacts passwords
+        let parsed = Cli::try_parse_from([
+            "rustvnc",
+            "connect",
+            "127.0.0.1:5900",
+            "-p",
+            "TopSecretViewerPw!",
+        ])?;
+        let dbg = format!("{parsed:?}");
+        assert!(!dbg.contains("TopSecretViewerPw!"));
+        assert!(dbg.contains("[REDACTED]"));
+        Ok(())
+    }
 }

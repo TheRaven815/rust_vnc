@@ -287,6 +287,8 @@ pub struct ClipboardManager {
     server_max_unsolicited_text: usize,
     last_local_text: Option<String>,
     last_remote_text: Option<String>,
+    /// `last_local_text` went out as Latin-1 and lost characters.
+    sent_lossy: bool,
 }
 
 impl ClipboardManager {
@@ -299,6 +301,7 @@ impl ClipboardManager {
             server_max_unsolicited_text: 0,
             last_local_text: None,
             last_remote_text: None,
+            sent_lossy: false,
         }
     }
 
@@ -328,6 +331,9 @@ impl ClipboardManager {
         }
 
         self.last_local_text = Some(text.to_owned());
+        self.sent_lossy = !self.server_supports_extended
+            && !self.config.force_utf8_legacy
+            && text.chars().any(|ch| u32::from(ch) > 0xFF);
 
         if self.server_supports_extended {
             if self.server_max_unsolicited_text > 0
@@ -347,6 +353,18 @@ impl ClipboardManager {
         }
     }
 
+    /// Returns the last local text again if it was sent as Latin-1, losing characters, before
+    /// the server announced `Extended Clipboard`. Text sent right after connecting usually is.
+    pub fn resend_after_caps(&mut self) -> Result<Option<ClientMessage>, RfbError> {
+        if !self.server_supports_extended || !std::mem::take(&mut self.sent_lossy) {
+            return Ok(None);
+        }
+        match self.last_local_text.take() {
+            Some(text) => self.on_local_text(&text),
+            None => Ok(None),
+        }
+    }
+
     /// Handles a legacy `ServerCutText (3)` payload, returning text to write to the local
     /// clipboard if accepted.
     pub fn on_server_legacy(&mut self, bytes: &[u8]) -> Option<String> {
@@ -358,6 +376,7 @@ impl ClipboardManager {
             return None;
         }
         self.last_remote_text = Some(text.clone());
+        self.sent_lossy = false;
         Some(text)
     }
 
@@ -425,6 +444,7 @@ impl ClipboardManager {
                     return Ok((None, None));
                 }
                 self.last_remote_text = Some(text.clone());
+                self.sent_lossy = false;
                 Ok((Some(text), None))
             }
             ExtendedClipboardAction::Other { .. } => Ok((None, None)),
@@ -451,6 +471,39 @@ mod tests {
         assert_eq!(received.as_deref(), Some("from server"));
         let echo = mgr.on_local_text("from server");
         assert_eq!(echo.ok(), Some(None));
+    }
+
+    #[test]
+    fn text_sent_before_extended_caps_is_resent_without_losing_characters() -> Result<(), RfbError>
+    {
+        let mut mgr = ClipboardManager::new(ClipboardConfig::default());
+        assert!(matches!(
+            mgr.on_local_text("ğşİ")?,
+            Some(ClientMessage::ClientCutText(_))
+        ));
+        assert!(mgr.resend_after_caps()?.is_none());
+
+        let _ = mgr.on_server_extended(&encode_ext_caps(1024))?;
+        let Some(ClientMessage::ExtendedCutText(bytes)) = mgr.resend_after_caps()? else {
+            panic!("expected the text again");
+        };
+        assert_eq!(
+            decode_ext_clipboard(&bytes)?,
+            ExtendedClipboardAction::ProvideText("ğşİ".to_owned())
+        );
+        assert!(mgr.resend_after_caps()?.is_none());
+
+        // Newer remote text wins, and Latin-1 text needs no second copy.
+        for (local, remote) in [("ğ", Some(&b"remote"[..])), ("plain", None)] {
+            let mut mgr = ClipboardManager::new(ClipboardConfig::default());
+            let _ = mgr.on_local_text(local)?;
+            if let Some(bytes) = remote {
+                let _ = mgr.on_server_legacy(bytes);
+            }
+            let _ = mgr.on_server_extended(&encode_ext_caps(1024))?;
+            assert!(mgr.resend_after_caps()?.is_none());
+        }
+        Ok(())
     }
 
     #[test]

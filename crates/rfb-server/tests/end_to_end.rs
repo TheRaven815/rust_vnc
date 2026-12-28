@@ -2,6 +2,7 @@
 #![allow(clippy::expect_used, clippy::too_many_lines)]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rfb_client::{SessionConfig, SessionEvent, SessionInput, connect, connect_with_stream};
@@ -10,11 +11,14 @@ use rfb_crypto::{
     InMemoryTrustStore, SecVerifier, SecurityPolicy, TrustDecision, VerificationCallback,
     VerificationPrompt,
 };
+use rfb_decode::QualityMode;
+use rfb_framebuffer::OutputPixelOrder;
+use rfb_server::capture::{CaptureBackendKind, CapturedFrame, MonitorInfo, ScreenCapturer};
 use rfb_server::{
     ApprovalDecision, AuthConfig, ChannelApprover, CloudInboundConfig, InboundCloudAgent,
     PrivacyConfig, RecordedInput, RecordingInputInjector, RelayControlMessage, RfbServer, Role,
-    ServerConfig, ServerEvent, StaticApprover, SyntheticCapturer, UserAccount, read_relay_control,
-    write_relay_control,
+    ServerConfig, ServerError, ServerEvent, StaticApprover, SyntheticCapturer, UserAccount,
+    read_relay_control, write_relay_control,
 };
 use rfb_transport::BoxedStream;
 use tokio_util::sync::CancellationToken;
@@ -48,8 +52,6 @@ async fn vencrypt_tls_full_session_tight_zrle_input_and_privacy() {
         desktop_name: "RustVNC-P6-TLS".to_owned(),
         auth,
         privacy: PrivacyConfig {
-            blank_screen: true,
-            lock_local_input: true,
             apply_os_hooks: false,
             ..PrivacyConfig::default()
         },
@@ -65,6 +67,14 @@ async fn vencrypt_tls_full_session_tight_zrle_input_and_privacy() {
     )
     .await
     .expect("start rfb-server");
+
+    // Privacy Mode turned on while the server is running must wait for a viewer.
+    let idle = srv.privacy.update_config(PrivacyConfig {
+        blank_screen: true,
+        lock_local_input: true,
+        ..srv.privacy.config()
+    });
+    assert!(!idle.screen_blanked && !idle.local_input_locked);
 
     let mut cli_cfg = SessionConfig::new(srv.local_addr.to_string());
     cli_cfg.username = Some("admin".to_owned());
@@ -235,6 +245,75 @@ async fn ra256_and_viewonly_rbac_blocks_input_injection() {
     srv.shutdown().await;
 }
 
+/// Trusts a server on first use and counts identity-kind switches and identity changes.
+#[derive(Debug, Default)]
+struct TrustOnFirstUse {
+    first_uses: AtomicUsize,
+    kind_changes: AtomicUsize,
+    changes: AtomicUsize,
+}
+impl VerificationCallback for TrustOnFirstUse {
+    fn verify(&self, prompt: &VerificationPrompt) -> TrustDecision {
+        match prompt {
+            VerificationPrompt::FirstUse { .. } => &self.first_uses,
+            VerificationPrompt::IdentityKindChanged { .. } => &self.kind_changes,
+            _ => &self.changes,
+        }
+        .fetch_add(1, Ordering::SeqCst);
+        TrustDecision::AcceptAndTrust
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restarted_server_keeps_the_identity_its_viewers_trust() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = Arc::new(InMemoryTrustStore::new());
+    let prompts = Arc::new(TrustOnFirstUse::default());
+    let mut bind_addr = "127.0.0.1:0".to_owned();
+
+    // First start: VeNCrypt is FirstUse, switching the same host to RA256 raises IdentityKindChanged.
+    // Second start: restarted with persisted identity, both kinds match silently.
+    // Third start: loses the stored identity, which the viewer must notice as IdentityChanged for both.
+    for (stored, changes) in [(true, 0), (true, 0), (false, 2)] {
+        let srv = RfbServer::start_with_backends(
+            ServerConfig {
+                bind_addr: bind_addr.clone(),
+                auth: AuthConfig {
+                    vnc_password: Some(Zeroizing::new("pw".to_owned())),
+                    ..AuthConfig::default()
+                },
+                rsa_bits: 1024,
+                identity_path: stored.then(|| dir.path().join("identity.pem")),
+                ..ServerConfig::default()
+            },
+            Box::new(SyntheticCapturer::new(64, 64)),
+            Box::new(RecordingInputInjector::new()),
+            Arc::new(StaticApprover::allow()),
+        )
+        .await
+        .expect("start server");
+        bind_addr = srv.local_addr.to_string();
+
+        for security in [SecurityTypeId::VeNCrypt, SecurityTypeId::Ra256] {
+            let mut cfg = SessionConfig::new(bind_addr.clone());
+            cfg.password = Some(Zeroizing::new("pw".to_owned()));
+            cfg.verifier = SecVerifier::new(store.clone(), prompts.clone());
+            cfg.security_policy = SecurityPolicy {
+                explicit_order: Some(vec![security]),
+                ..SecurityPolicy::default()
+            };
+            let handle = connect(cfg).await.expect("connect");
+            assert_eq!(handle.info.security_type, security);
+            let _ = handle.input_tx.send(SessionInput::Disconnect).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle.task).await;
+        }
+        srv.shutdown().await;
+        assert_eq!(prompts.first_uses.load(Ordering::SeqCst), 1);
+        assert_eq!(prompts.kind_changes.load(Ordering::SeqCst), 1);
+        assert_eq!(prompts.changes.load(Ordering::SeqCst), changes);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interactive_approval_can_deny_incoming_viewer() {
     let (approver, mut approval_rx) =
@@ -384,4 +463,610 @@ fn windows_default_capturer_initializes_and_enumerates_monitors() {
     let (w, h) = cap.dimensions();
     assert!(w > 0 && h > 0);
     assert_ne!(cap.monitors(), []);
+}
+
+/// Repaints one corner with a new colour on every capture, so there is always a new frame.
+struct Flicker {
+    inner: SyntheticCapturer,
+    tick: u8,
+}
+
+impl ScreenCapturer for Flicker {
+    fn backend_kind(&self) -> CaptureBackendKind {
+        self.inner.backend_kind()
+    }
+    fn dimensions(&self) -> (u16, u16) {
+        self.inner.dimensions()
+    }
+    fn pixel_order(&self) -> OutputPixelOrder {
+        self.inner.pixel_order()
+    }
+    fn monitors(&self) -> Vec<MonitorInfo> {
+        self.inner.monitors()
+    }
+    fn select_monitor(&mut self, index: Option<usize>) -> Result<(), ServerError> {
+        self.inner.select_monitor(index)
+    }
+    fn capture_frame(&mut self, force_full: bool) -> Result<Option<CapturedFrame>, ServerError> {
+        self.tick = self.tick.wrapping_add(1);
+        self.inner
+            .paint_rect(Rect::new(0, 0, 32, 32), [self.tick, 0, 0, 255]);
+        self.inner.capture_frame(force_full)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continuous_updates_survive_rapid_pixel_format_changes() {
+    let mut auth = AuthConfig::default();
+    auth.users
+        .push(UserAccount::new("admin", "s3cr3t!", Role::Admin));
+    let srv = RfbServer::start_with_backends(
+        ServerConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            auth,
+            rsa_bits: 1024,
+            ..ServerConfig::default()
+        },
+        Box::new(Flicker {
+            inner: SyntheticCapturer::new(160, 120),
+            tick: 0,
+        }),
+        Box::new(RecordingInputInjector::new()),
+        Arc::new(StaticApprover::allow()),
+    )
+    .await
+    .expect("start rfb-server");
+
+    let mut cfg = SessionConfig::new(srv.local_addr.to_string());
+    cfg.username = Some("admin".to_owned());
+    cfg.password = Some(Zeroizing::new("s3cr3t!".to_owned()));
+    cfg.verifier = test_verifier();
+    let mut handle = connect(cfg).await.expect("connect");
+
+    // Low uses 16-bit colour, High 32-bit. Several changes are queued before the server can
+    // confirm the first one, and any mix-up of the two formats breaks the stream.
+    let input = handle.input_tx.clone();
+    let switcher = tokio::spawn(async move {
+        for burst in 0..12 {
+            for mode in [QualityMode::Low, QualityMode::High, QualityMode::Low] {
+                let _ = input.send(SessionInput::SetQualityMode(mode)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(40 + burst * 7)).await;
+            let _ = input
+                .send(SessionInput::SetQualityMode(QualityMode::High))
+                .await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    });
+
+    let mut frames_after_switching = 0;
+    let mut last_stats = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while frames_after_switching < 10 || last_stats.is_none() {
+        let event = tokio::time::timeout_at(deadline, handle.event_rx.recv())
+            .await
+            .expect("stream stalled");
+        match event.expect("event channel") {
+            SessionEvent::FrameUpdated { .. } if switcher.is_finished() => {
+                frames_after_switching += 1;
+            }
+            SessionEvent::StatsUpdated(stats) if switcher.is_finished() => {
+                last_stats = Some(stats);
+            }
+            SessionEvent::Closed { reason, detail } => {
+                panic!("session closed: {reason:?} {detail:?}")
+            }
+            _ => {}
+        }
+    }
+    let stats = last_stats.expect("stats");
+    assert!(stats.continuous_updates);
+    assert!(stats.rtt_ms.is_some(), "fence probes must be answered");
+    // An area the animation never touches shows the original colours again.
+    let px = handle.framebuffer.pixel_at(100, 100).expect("pixel");
+    for (got, want) in px.into_iter().zip([25u8, 49, 48, 255]) {
+        assert!(got.abs_diff(want) <= 6, "{px:?}");
+    }
+    srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_client_hits_banner_timeout_while_approval_wait_is_excluded() {
+    use tokio::io::AsyncReadExt;
+
+    let (approver, mut approval_rx) =
+        ChannelApprover::new(Duration::from_secs(2), ApprovalDecision::Deny);
+    let mut auth = AuthConfig::default();
+    auth.users
+        .push(UserAccount::new("alice", "pw123", Role::Admin));
+
+    let srv = RfbServer::start_with_backends(
+        ServerConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            auth,
+            rsa_bits: 1024,
+            banner_timeout: Duration::from_millis(120),
+            handshake_timeout: Duration::from_millis(300),
+            ..ServerConfig::default()
+        },
+        Box::new(SyntheticCapturer::new(64, 64)),
+        Box::new(RecordingInputInjector::new()),
+        approver,
+    )
+    .await
+    .expect("start server");
+
+    // 1. A silent client that never sends its version banner is dropped around banner_timeout.
+    let mut silent = tokio::net::TcpStream::connect(srv.local_addr)
+        .await
+        .expect("connect tcp");
+    let mut server_banner = [0u8; 12];
+    silent
+        .read_exact(&mut server_banner)
+        .await
+        .expect("read server banner");
+    let started = tokio::time::Instant::now();
+    let mut eof_buf = [0u8; 1];
+    let n = tokio::time::timeout(Duration::from_secs(2), silent.read(&mut eof_buf))
+        .await
+        .expect("silent client should be dropped quickly")
+        .expect("read eof");
+    assert_eq!(n, 0, "server must close silent client");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "silent client dropped too slowly: {:?}",
+        started.elapsed()
+    );
+    drop(silent);
+
+    // 2. Host approval delay longer than handshake_timeout must still succeed.
+    let approve_task = tokio::spawn(async move {
+        if let Some(pending) = approval_rx.recv().await {
+            tokio::time::sleep(Duration::from_millis(380)).await;
+            let _ = pending.respond.send(ApprovalDecision::Allow);
+        }
+    });
+
+    let mut cfg = SessionConfig::new(srv.local_addr.to_string());
+    cfg.username = Some("alice".to_owned());
+    cfg.password = Some(Zeroizing::new("pw123".to_owned()));
+    cfg.verifier = test_verifier();
+    let handle = connect(cfg)
+        .await
+        .expect("approval wait longer than handshake_timeout must not time out");
+    let _ = handle.input_tx.send(SessionInput::Disconnect).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle.task).await;
+    let _ = approve_task.await;
+    srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passwordless_client_that_never_sends_client_init_keeps_its_slot_and_is_dropped() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let srv = RfbServer::start_with_backends(
+        ServerConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            auth: AuthConfig {
+                enable_vencrypt_tls: false,
+                enable_ra256: false,
+                allow_none: true,
+                ..AuthConfig::default()
+            },
+            rsa_bits: 1024,
+            banner_timeout: Duration::from_millis(600),
+            max_pending_per_ip: 1,
+            ..ServerConfig::default()
+        },
+        Box::new(SyntheticCapturer::new(64, 64)),
+        Box::new(RecordingInputInjector::new()),
+        Arc::new(StaticApprover::allow()),
+    )
+    .await
+    .expect("start server");
+
+    let mut idle = tokio::net::TcpStream::connect(srv.local_addr)
+        .await
+        .expect("connect");
+    let mut banner = [0u8; 12];
+    idle.read_exact(&mut banner).await.expect("banner");
+    idle.write_all(b"RFB 003.008\n").await.expect("version");
+    let count = idle.read_u8().await.expect("type count");
+    let mut types = vec![0u8; usize::from(count)];
+    idle.read_exact(&mut types).await.expect("types");
+    idle.write_all(&[1u8]).await.expect("select None");
+    assert_eq!(idle.read_u32().await.expect("SecurityResult"), 0);
+
+    // Past authentication, but the connection still counts against the pending limit.
+    let mut second = tokio::net::TcpStream::connect(srv.local_addr)
+        .await
+        .expect("connect");
+    let got = tokio::time::timeout(Duration::from_millis(400), second.read(&mut banner))
+        .await
+        .expect("closed at once")
+        .unwrap_or(0);
+    assert_eq!(got, 0);
+
+    let mut rest = [0u8; 1];
+    let got = tokio::time::timeout(Duration::from_secs(3), idle.read(&mut rest))
+        .await
+        .expect("idle client is dropped")
+        .unwrap_or(0);
+    assert_eq!(got, 0);
+    srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_ip_pending_handshake_cap_drops_excess_and_releases_slots() {
+    use tokio::io::AsyncReadExt;
+
+    let mut auth = AuthConfig::default();
+    auth.users
+        .push(UserAccount::new("alice", "pw", Role::Admin));
+
+    let mut srv = RfbServer::start_with_backends(
+        ServerConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            auth,
+            rsa_bits: 1024,
+            banner_timeout: Duration::from_secs(5),
+            handshake_timeout: Duration::from_secs(10),
+            max_pending_handshakes: 4,
+            max_pending_per_ip: 2,
+            ..ServerConfig::default()
+        },
+        Box::new(SyntheticCapturer::new(64, 64)),
+        Box::new(RecordingInputInjector::new()),
+        Arc::new(StaticApprover::allow()),
+    )
+    .await
+    .expect("start server");
+
+    // Hold 2 pending handshakes from 127.0.0.1 (hitting max_pending_per_ip = 2).
+    let mut s1 = tokio::net::TcpStream::connect(srv.local_addr)
+        .await
+        .expect("s1");
+    let mut s2 = tokio::net::TcpStream::connect(srv.local_addr)
+        .await
+        .expect("s2");
+    let mut b1 = [0u8; 12];
+    let mut b2 = [0u8; 12];
+    s1.read_exact(&mut b1).await.expect("banner 1");
+    s2.read_exact(&mut b2).await.expect("banner 2");
+
+    // 3rd pending connection from the same IP must be closed immediately with no banner or event.
+    let mut excess = tokio::net::TcpStream::connect(srv.local_addr)
+        .await
+        .expect("excess");
+    let mut buf = [0u8; 12];
+    let n = tokio::time::timeout(Duration::from_secs(1), excess.read(&mut buf))
+        .await
+        .expect("excess closed quickly")
+        .unwrap_or(0);
+    assert_eq!(n, 0, "excess connection must be closed without banner");
+    assert!(
+        srv.events_rx.try_recv().is_err(),
+        "excess pending connection must not emit unbounded server events"
+    );
+
+    // Closing one held connection releases its RAII slot so a new connection receives a banner.
+    drop(s1);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let mut s3 = tokio::net::TcpStream::connect(srv.local_addr)
+        .await
+        .expect("s3");
+    let mut b3 = [0u8; 12];
+    tokio::time::timeout(Duration::from_secs(1), s3.read_exact(&mut b3))
+        .await
+        .expect("banner 3")
+        .expect("read banner 3");
+    assert_eq!(&b3, b"RFB 003.008\n");
+
+    drop(s2);
+    drop(s3);
+    srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_failures_block_across_credential_paths_and_reset_on_success() {
+    let mut auth = AuthConfig {
+        enable_vencrypt_tls: true,
+        enable_ra256: true,
+        ..AuthConfig::default()
+    };
+    auth.users
+        .push(UserAccount::new("alice", "correct-pw", Role::Admin));
+
+    let srv = RfbServer::start_with_backends(
+        ServerConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            auth,
+            rsa_bits: 1024,
+            max_pending_per_ip: 12,
+            auth_failure_threshold: 5,
+            auth_block_base: Duration::from_millis(200),
+            auth_block_max: Duration::from_secs(2),
+            ..ServerConfig::default()
+        },
+        Box::new(SyntheticCapturer::new(64, 64)),
+        Box::new(RecordingInputInjector::new()),
+        Arc::new(StaticApprover::allow()),
+    )
+    .await
+    .expect("start server");
+
+    let try_login = |security: SecurityTypeId, pw: &str| {
+        let addr = srv.local_addr.to_string();
+        let pw = pw.to_owned();
+        async move {
+            let mut cfg = SessionConfig::new(addr);
+            cfg.username = Some("alice".to_owned());
+            cfg.password = Some(Zeroizing::new(pw));
+            cfg.verifier = test_verifier();
+            cfg.security_policy = SecurityPolicy {
+                explicit_order: Some(vec![security]),
+                ..SecurityPolicy::default()
+            };
+            connect(cfg).await
+        }
+    };
+
+    // 3 failures over VeNCrypt X509Plain + 2 failures over RA256 = 5 consecutive failures.
+    for _ in 0..3 {
+        assert!(try_login(SecurityTypeId::VeNCrypt, "wrong").await.is_err());
+    }
+    for _ in 0..2 {
+        assert!(try_login(SecurityTypeId::Ra256, "wrong").await.is_err());
+    }
+
+    // While blocked, even the correct password is rejected on both credential paths.
+    assert!(
+        try_login(SecurityTypeId::VeNCrypt, "correct-pw")
+            .await
+            .is_err(),
+        "blocked IP must be rejected on VeNCrypt even with correct password"
+    );
+    assert!(
+        try_login(SecurityTypeId::Ra256, "correct-pw")
+            .await
+            .is_err(),
+        "blocked IP must be rejected on RA256 even with correct password"
+    );
+
+    // Wait for block_base (200ms) to expire; correct login must now succeed and reset failures.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let ok = try_login(SecurityTypeId::VeNCrypt, "correct-pw")
+        .await
+        .expect("login succeeds after block expires");
+    let _ = ok.input_tx.send(SessionInput::Disconnect).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), ok.task).await;
+
+    // Because success reset the counter, 4 fresh failures do not trigger a block.
+    for _ in 0..4 {
+        assert!(try_login(SecurityTypeId::Ra256, "wrong").await.is_err());
+    }
+    let ok2 = try_login(SecurityTypeId::Ra256, "correct-pw")
+        .await
+        .expect("counter was reset by prior success");
+    let _ = ok2.input_tx.send(SessionInput::Disconnect).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), ok2.task).await;
+
+    srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_password_guesses_cannot_exceed_failure_threshold() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let auth = AuthConfig {
+        enable_vencrypt_tls: false,
+        enable_ra256: false,
+        allow_unencrypted_vnc_auth: true,
+        vnc_password: Some(Zeroizing::new("secret88".to_owned())),
+        ..AuthConfig::default()
+    };
+
+    let srv = RfbServer::start_with_backends(
+        ServerConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            auth,
+            rsa_bits: 1024,
+            max_pending_handshakes: 16,
+            max_pending_per_ip: 16,
+            auth_failure_threshold: 5,
+            auth_block_base: Duration::from_secs(5),
+            ..ServerConfig::default()
+        },
+        Box::new(SyntheticCapturer::new(64, 64)),
+        Box::new(RecordingInputInjector::new()),
+        Arc::new(StaticApprover::allow()),
+    )
+    .await
+    .expect("start VncAuth server");
+
+    // Open 8 connections in parallel and advance all of them to the VncAuth challenge before
+    // any connection submits a guess.
+    let barrier = Arc::new(tokio::sync::Barrier::new(8));
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let addr = srv.local_addr;
+        let b = Arc::clone(&barrier);
+        tasks.push(tokio::spawn(async move {
+            let mut tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let mut banner = [0u8; 12];
+            tcp.read_exact(&mut banner).await.expect("banner");
+            tcp.write_all(b"RFB 003.008\n").await.expect("ver");
+            let count = tcp.read_u8().await.expect("sec count");
+            let mut types = vec![0u8; usize::from(count)];
+            tcp.read_exact(&mut types).await.expect("sec types");
+            tcp.write_all(&[2u8]).await.expect("select VncAuth");
+            let mut challenge = [0u8; 16];
+            tcp.read_exact(&mut challenge).await.expect("challenge");
+
+            // Release all 8 wrong guesses simultaneously.
+            b.wait().await;
+            tcp.write_all(&[0xFFu8; 16]).await.expect("wrong response");
+            tcp.read_u32().await.expect("SecurityResult status")
+        }));
+    }
+
+    let mut failed_status = 0usize;
+    let mut blocked_status = 0usize;
+    for task in tasks {
+        match task.await.expect("join") {
+            1 => failed_status += 1,
+            2 => blocked_status += 1,
+            other => panic!("unexpected SecurityResult status {other}"),
+        }
+    }
+    assert_eq!(failed_status, 5, "at most 5 guesses may be evaluated");
+    assert_eq!(
+        blocked_status, 3,
+        "remaining parallel guesses must be blocked"
+    );
+
+    srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn max_viewers_is_enforced_atomically_under_parallel_handshakes() {
+    let (approver, mut approval_rx) =
+        ChannelApprover::new(Duration::from_secs(5), ApprovalDecision::Deny);
+    let mut auth = AuthConfig::default();
+    auth.users
+        .push(UserAccount::new("alice", "pw", Role::Admin));
+
+    let srv = RfbServer::start_with_backends(
+        ServerConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            auth,
+            rsa_bits: 1024,
+            max_viewers: 2,
+            max_pending_handshakes: 16,
+            max_pending_per_ip: 16,
+            disconnect_others_on_non_shared: false,
+            ..ServerConfig::default()
+        },
+        Box::new(SyntheticCapturer::new(64, 64)),
+        Box::new(RecordingInputInjector::new()),
+        approver,
+    )
+    .await
+    .expect("start server");
+
+    // Hold all 6 authenticated viewers at the approval barrier, then release them all at once.
+    let release_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        for _ in 0..6 {
+            if let Some(p) = approval_rx.recv().await {
+                held.push(p);
+            }
+        }
+        for p in held {
+            let _ = p.respond.send(ApprovalDecision::Allow);
+        }
+    });
+
+    let mut connects = Vec::new();
+    for _ in 0..6 {
+        let addr = srv.local_addr.to_string();
+        connects.push(tokio::spawn(async move {
+            let mut cfg = SessionConfig::new(addr);
+            cfg.username = Some("alice".to_owned());
+            cfg.password = Some(Zeroizing::new("pw".to_owned()));
+            cfg.verifier = test_verifier();
+            connect(cfg).await
+        }));
+    }
+
+    let _ = release_task.await;
+    let mut admitted = Vec::new();
+    let mut rejected = 0usize;
+    for task in connects {
+        match task.await.expect("join") {
+            Ok(handle) => admitted.push(handle),
+            Err(_) => rejected += 1,
+        }
+    }
+    assert_eq!(admitted.len(), 2, "must admit exactly max_viewers");
+    assert_eq!(rejected, 4, "must reject excess parallel viewers");
+    assert_eq!(srv.active_viewers.load(Ordering::SeqCst), 2);
+
+    // Disconnecting admitted viewers releases their RAII ViewerGuard slots.
+    for handle in admitted {
+        let _ = handle.input_tx.send(SessionInput::Disconnect).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle.task).await;
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(srv.active_viewers.load(Ordering::SeqCst), 0);
+
+    srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn username_server_rejects_password_only_x509_vnc_and_ra256_by_default() {
+    let mut auth = AuthConfig {
+        allow_x509_vnc: false,
+        allow_unencrypted_vnc_auth: false,
+        ..AuthConfig::default()
+    };
+    auth.users
+        .push(UserAccount::new("alice", "12345678-long-pw", Role::Admin));
+
+    let srv = RfbServer::start_with_backends(
+        ServerConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            auth,
+            rsa_bits: 1024,
+            ..ServerConfig::default()
+        },
+        Box::new(SyntheticCapturer::new(64, 64)),
+        Box::new(RecordingInputInjector::new()),
+        Arc::new(StaticApprover::allow()),
+    )
+    .await
+    .expect("start username server");
+
+    // Password-only VeNCrypt client (no username, first 8 chars) must be rejected.
+    let mut pw_only_tls = SessionConfig::new(srv.local_addr.to_string());
+    pw_only_tls.password = Some(Zeroizing::new("12345678".to_owned()));
+    pw_only_tls.verifier = test_verifier();
+    pw_only_tls.security_policy = SecurityPolicy {
+        explicit_order: Some(vec![SecurityTypeId::VeNCrypt]),
+        ..SecurityPolicy::default()
+    };
+    assert!(
+        connect(pw_only_tls).await.is_err(),
+        "X509Vnc must not be offered by default for a username setup"
+    );
+
+    // Password-only RA256 client (no username) must also fail because server requires user+pass.
+    let mut pw_only_ra2 = SessionConfig::new(srv.local_addr.to_string());
+    pw_only_ra2.password = Some(Zeroizing::new("12345678-long-pw".to_owned()));
+    pw_only_ra2.verifier = test_verifier();
+    pw_only_ra2.security_policy = SecurityPolicy {
+        explicit_order: Some(vec![SecurityTypeId::Ra256]),
+        ..SecurityPolicy::default()
+    };
+    assert!(
+        connect(pw_only_ra2).await.is_err(),
+        "RA256 must not accept password-only login when a username account is configured"
+    );
+
+    // Account login with full password succeeds on both VeNCrypt X509Plain and RA256.
+    for security in [SecurityTypeId::VeNCrypt, SecurityTypeId::Ra256] {
+        let mut acct = SessionConfig::new(srv.local_addr.to_string());
+        acct.username = Some("alice".to_owned());
+        acct.password = Some(Zeroizing::new("12345678-long-pw".to_owned()));
+        acct.verifier = test_verifier();
+        acct.security_policy = SecurityPolicy {
+            explicit_order: Some(vec![security]),
+            ..SecurityPolicy::default()
+        };
+        let handle = connect(acct).await.expect("account login succeeds");
+        let _ = handle.input_tx.send(SessionInput::Disconnect).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle.task).await;
+    }
+
+    srv.shutdown().await;
 }

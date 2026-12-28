@@ -147,7 +147,7 @@ pub struct ChatMessage {
 }
 
 /// Auto-reconnect exponential backoff state displayed when a session drops unexpectedly (P4.1.3).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ReconnectState {
     /// Attempt counter (`1`, `2`, `3`, ...).
     pub attempt: u32,
@@ -159,7 +159,7 @@ pub struct ReconnectState {
     pub target: String,
     /// Optional username.
     pub username: String,
-    /// Optional password.
+    /// Optional password (zeroized on drop; redacted in `Debug`).
     pub password: Zeroizing<String>,
     /// Encryption policy.
     pub encryption: EncryptionLevel,
@@ -173,6 +173,24 @@ pub struct ReconnectState {
     pub encoding: EncodingPreset,
     /// Quality mode.
     pub quality_mode: QualityMode,
+}
+
+impl std::fmt::Debug for ReconnectState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReconnectState")
+            .field("attempt", &self.attempt)
+            .field("delay_secs", &self.delay_secs)
+            .field("target", &self.target)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("encryption", &self.encryption)
+            .field("proxy_setting", &self.proxy_setting)
+            .field("shared", &self.shared)
+            .field("view_only", &self.view_only)
+            .field("encoding", &self.encoding)
+            .field("quality_mode", &self.quality_mode)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ReconnectState {
@@ -393,6 +411,9 @@ pub struct PendingRedirect {
 pub struct SessionTab {
     /// Monotonic session identifier shared with `rfb-ipc`.
     pub id: u64,
+    /// Generation counter incremented whenever the tab's underlying connection is replaced
+    /// (redirect or reconnect) so late events from a prior connection are ignored.
+    pub connection_gen: u64,
     /// Original target string (`host:port`).
     pub target: String,
     /// Username used for this session.

@@ -1,10 +1,11 @@
 //! Linux process hardening (`PR_SET_DUMPABLE`, `PR_SET_NO_NEW_PRIVS`, Landlock LSM,
 //! and a conservative `seccomp-bpf` denylist).
 
-use std::ffi::CString;
+use std::fs::{File, OpenOptions};
 use std::mem::size_of;
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 
 use crate::{HardeningConfig, PolicyOutcome, PolicyStatus};
 
@@ -37,6 +38,9 @@ const LANDLOCK_FS_READ_WRITE: u64 = LANDLOCK_FS_READ
     | LANDLOCK_ACCESS_FS_MAKE_SOCK
     | LANDLOCK_ACCESS_FS_MAKE_FIFO
     | LANDLOCK_ACCESS_FS_MAKE_SYM;
+/// The only rights the kernel accepts in a rule for something that is not a directory.
+const LANDLOCK_FS_FILE: u64 =
+    LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_READ_FILE;
 const LANDLOCK_FS_ALL_V1: u64 =
     LANDLOCK_FS_READ_WRITE | LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_BLOCK;
 
@@ -110,8 +114,24 @@ fn apply_landlock(config: &HardeningConfig) -> PolicyOutcome {
         return PolicyOutcome {
             name: "linux.landlock".to_owned(),
             status: PolicyStatus::Skipped,
-            detail: "Skipped (no explicit writable app directories configured)".to_owned(),
+            detail: "Skipped (filesystem sandbox not enabled)".to_owned(),
         };
+    }
+
+    // The restriction cannot be undone, and a rule can only refer to a directory that exists.
+    // Without its own directories the application could not work at all.
+    let mut write_rules = Vec::new();
+    for path in &config.allowed_write_paths {
+        match open_path(path) {
+            Ok(dir) => write_rules.push(dir),
+            Err(err) => {
+                return PolicyOutcome {
+                    name: "linux.landlock".to_owned(),
+                    status: PolicyStatus::Failed,
+                    detail: format!("not enabled: cannot open '{}': {err}", path.display()),
+                };
+            }
+        }
     }
 
     // Query Landlock ABI version (kernel >= 5.13 with LSM enabled).
@@ -160,23 +180,7 @@ fn apply_landlock(config: &HardeningConfig) -> PolicyOutcome {
 
     let ruleset_fd_i32 = i32::try_from(ruleset_fd).unwrap_or(-1);
 
-    // Allow read-only access to standard system libraries, fonts, GPU/Wayland/X11 sockets, and caller paths.
-    let system_ro = [
-        "/usr", "/lib", "/lib64", "/bin", "/etc", "/proc", "/sys", "/dev", "/run",
-    ];
-    for p in system_ro {
-        add_landlock_path_rule(ruleset_fd_i32, Path::new(p), LANDLOCK_FS_READ);
-    }
-    for p in &config.allowed_read_paths {
-        add_landlock_path_rule(ruleset_fd_i32, p, LANDLOCK_FS_READ);
-    }
-    // Allow read/write to explicitly configured app directories + `/tmp` + `/dev/shm` + runtime sockets.
-    for p in ["/tmp", "/dev/shm", "/run/user"] {
-        add_landlock_path_rule(ruleset_fd_i32, Path::new(p), LANDLOCK_FS_READ_WRITE);
-    }
-    for p in &config.allowed_write_paths {
-        add_landlock_path_rule(ruleset_fd_i32, p, LANDLOCK_FS_READ_WRITE);
-    }
+    add_landlock_rules(ruleset_fd_i32, config, &write_rules);
 
     // SAFETY: `ruleset_fd_i32` is a valid open Landlock ruleset fd and `PR_SET_NO_NEW_PRIVS` was set.
     let restrict_rc =
@@ -204,22 +208,80 @@ fn apply_landlock(config: &HardeningConfig) -> PolicyOutcome {
     }
 }
 
-#[allow(unsafe_code)]
-fn add_landlock_path_rule(ruleset_fd: i32, path: &Path, access: u64) {
-    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
-        return;
+fn add_landlock_rules(ruleset_fd: i32, config: &HardeningConfig, write_rules: &[File]) {
+    // Not every distribution has all of these, so a missing one is not an error.
+    let add_optional = |path: &Path, access| {
+        if let Ok(target) = open_path(path) {
+            add_landlock_path_rule(ruleset_fd, &target, access);
+        }
     };
-    // SAFETY: `cpath` is a valid NUL-terminated path string; `O_PATH | O_CLOEXEC` only opens a path handle.
-    let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return;
+    // System libraries, fonts, GPU drivers and Wayland/X11 sockets.
+    for p in [
+        "/usr", "/lib", "/lib64", "/bin", "/etc", "/opt", "/nix", "/var", "/proc", "/sys", "/run",
+    ] {
+        add_optional(Path::new(p), LANDLOCK_FS_READ);
     }
+    // GPU and sound devices and `/dev/null` are opened for writing.
+    add_optional(
+        Path::new("/dev"),
+        LANDLOCK_FS_READ | LANDLOCK_ACCESS_FS_WRITE_FILE,
+    );
+    for p in session_read_paths()
+        .iter()
+        .chain(&config.allowed_read_paths)
+    {
+        add_optional(p, LANDLOCK_FS_READ);
+    }
+    for p in ["/tmp", "/dev/shm", "/run/user"] {
+        add_optional(Path::new(p), LANDLOCK_FS_READ_WRITE);
+    }
+    for dir in write_rules {
+        add_landlock_path_rule(ruleset_fd, dir, LANDLOCK_FS_READ_WRITE);
+    }
+}
+
+/// Files outside the system directories that a desktop session needs: the program itself, the X11
+/// cookie, and the user's fonts and cursor themes.
+fn session_read_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    paths.extend(std::env::current_exe());
+    paths.extend(std::env::var_os("XAUTHORITY").map(PathBuf::from));
+    if let Some(home) = std::env::home_dir() {
+        for name in [
+            ".Xauthority",
+            ".fonts",
+            ".icons",
+            ".config/fontconfig",
+            ".local/share/fonts",
+            ".local/share/icons",
+        ] {
+            paths.push(home.join(name));
+        }
+    }
+    paths
+}
+
+/// Opens `path` only as a reference for a Landlock rule.
+fn open_path(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(path)
+}
+
+#[allow(unsafe_code)]
+fn add_landlock_path_rule(ruleset_fd: i32, target: &File, access: u64) {
+    let is_dir = target.metadata().is_ok_and(|meta| meta.is_dir());
     let rule = LandlockPathBeneathAttr {
-        allowed_access: access,
-        parent_fd: fd,
+        allowed_access: if is_dir {
+            access
+        } else {
+            access & LANDLOCK_FS_FILE
+        },
+        parent_fd: target.as_raw_fd(),
     };
-    // SAFETY: `rule` is initialized and `ruleset_fd` / `fd` are valid open descriptors.
-    let _ = unsafe {
+    // SAFETY: `rule` is initialized and both descriptors stay open for the whole call.
+    let rc = unsafe {
         libc::syscall(
             libc::SYS_landlock_add_rule,
             ruleset_fd,
@@ -228,9 +290,12 @@ fn add_landlock_path_rule(ruleset_fd: i32, path: &Path, access: u64) {
             0u32,
         )
     };
-    // SAFETY: Closing our owned temporary `O_PATH` fd.
-    unsafe {
-        libc::close(fd);
+    if rc != 0 {
+        tracing::warn!(
+            target: "Hardening",
+            err = %std::io::Error::last_os_error(),
+            "landlock_add_rule failed"
+        );
     }
 }
 
@@ -349,5 +414,64 @@ fn apply_seccomp_denylist() -> PolicyOutcome {
                 std::io::Error::last_os_error()
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    /// Landlock only binds the calling thread, so each case gets its own.
+    fn sandboxed<T: Send>(allowed: &Path, check: impl FnOnce() -> T + Send) -> (PolicyOutcome, T) {
+        let config = HardeningConfig {
+            allowed_write_paths: vec![allowed.to_path_buf()],
+            ..HardeningConfig::default()
+        };
+        std::thread::scope(|scope| {
+            let run = move || {
+                enable_no_new_privs();
+                (apply_landlock(&config), check())
+            };
+            match scope.spawn(run).join() {
+                Ok(result) => result,
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        })
+    }
+
+    #[test]
+    fn landlock_keeps_app_directories_and_devices_usable() -> std::io::Result<()> {
+        // `/tmp` is always writable in the sandbox, so work next to the test binary instead.
+        let exe = std::env::current_exe()?;
+        let root = exe.with_file_name(format!("landlock-test-{}", std::process::id()));
+        let (app, other) = (root.join("app"), root.join("other"));
+        fs::create_dir_all(&other)?;
+
+        // A missing application directory must not lock the application out.
+        let (outcome, write) = sandboxed(&app, || fs::write(other.join("a"), "a"));
+        assert_ne!(outcome.status, PolicyStatus::Applied, "{outcome:?}");
+        write?;
+
+        fs::create_dir_all(&app)?;
+        let (outcome, results) = sandboxed(&app, || {
+            let own = fs::write(app.join("new.tmp"), "x")
+                .and_then(|()| fs::rename(app.join("new.tmp"), app.join("config.toml")))
+                .and_then(|()| fs::create_dir(app.join("sub")));
+            let null = OpenOptions::new().write(true).open("/dev/null");
+            let tmp = root.starts_with("/tmp");
+            (own, null, tmp || fs::write(other.join("b"), "b").is_err())
+        });
+        fs::remove_dir_all(&root)?;
+        let (own, null, outside_denied) = results;
+        own?;
+        null?;
+        // Kernels without Landlock leave everything accessible.
+        if outcome.status != PolicyStatus::Unsupported {
+            assert_eq!(outcome.status, PolicyStatus::Applied, "{outcome:?}");
+            assert!(outside_denied);
+        }
+        Ok(())
     }
 }

@@ -68,9 +68,10 @@ Both Linux executables link to `libpipewire-0.3.so.0`, including when running on
 - **Linux / Wayland:** Share one monitor through the desktop’s `ScreenCast` portal and PipeWire. With `RemoteDesktop` permission, viewers can use the keyboard, move the pointer, click, drag and scroll.
 - **Linux / X11:** Capture uses `import` (ImageMagick) and input uses `xdotool`.
 - **macOS:** The capture adapter uses `screencapture`. The current release workflow does not publish a macOS package.
-- **Authentication:** `VeNCrypt` over TLS 1.3 supports `X509Plain`, `X509Vnc`, or `X509None` depending on the configured credentials. Setting a password also enables `RA256` by default. Legacy unencrypted `VncAuth` is optional.
+- **Authentication:** `VeNCrypt` over TLS 1.3 supports `X509Plain`, `X509Vnc`, or `X509None` depending on the configured credentials. When `--username` is set, only account login (`X509Plain` and `RA256` with username) is enabled by default; `--allow-x509-vnc` opts in to `X509Vnc` and `--allow-vnc-auth` opts in to legacy unencrypted `VncAuth` (neither enables password-only `RA2`/`RA256`). Password-only setups keep `X509Vnc` and `RA256` enabled and warn at startup if the password is longer than 8 bytes, since DES-based `X509Vnc`/`VncAuth` only use the first 8 bytes.
+- **Connection & Brute-Force Protection:** The server enforces handshake timeouts (10 s for the initial version exchange, 120 s overall before authentication finishes, excluding local approval dialogs), caps simultaneous unauthenticated connections globally and per client IP/IPv6 `/64`, and temporarily blocks an address after 5 consecutive failed logins with exponential backoff.
 - **Access Control & Privacy Mode:** Role-Based Access Control (`Admin`, `Standard`, `ViewOnly`, `InputOnly`), interactive `AllowConnection` approval dialog, 9-digit **Code Connect** ticket minting, and Windows Privacy Curtain (`WDA_EXCLUDEFROMCAPTURE`) supporting **custom JPEG curtain images**.
-- **Standalone mode:** `rustvnc-server run` starts a user-mode server. Windows service and session broker commands are separate from the MSI installation.
+- **Standalone mode:** `rustvnc-server run` starts a user-mode server. It refuses to start without a password unless you pass `--allow-none`. The Windows service reads its password from the file given with `--password-file`; `rustvnc-server info` prints the setup commands. Windows service and session broker commands are separate from the MSI installation.
 
 #### Sharing a Wayland desktop
 
@@ -86,10 +87,11 @@ The server starts listening only after approval and the first video frame. Denyi
   <img src="docs/assets/security-stack.svg" alt="RustVNC Defense-in-Depth Security Stack" width="960" />
 </div>
 
-- **Host verification:** The viewer displays a SHA-256 fingerprint and a six-word mnemonic for RSA/X.509 identities. If a saved identity changes, the viewer asks you to reject the connection or trust the new identity.
-- **Saved passwords:** The desktop app uses the operating system's credential store when you choose to save a password.
-- **Process hardening:** `rfb-hardening` attempts platform-specific protections at startup. The GUI allows dynamic code for GPU drivers.
-- **Downloads:** Compare the package's SHA-256 digest with `SHA256SUMS.txt` in the same release. The published `update-manifest.json` is unsigned. The separate `verify-update` command requires an Ed25519-signed manifest.
+- **Host verification:** The viewer displays a SHA-256 fingerprint and a six-word mnemonic for RSA/X.509 identities. If a saved identity changes, or if a known server switches between X.509 and RSA identity types, the viewer shows a strong warning asking you to reject or explicitly trust it. If a host previously used encryption and later negotiates an unencrypted connection, a strong downgrade warning appears that cannot be permanently remembered. Manage or remove stored identities and unencrypted approvals under **Settings -> Known servers**.
+- **Server identity:** The built-in and standalone servers create their certificate and RSA key once and keep them in `server-identity.pem` in the application's data folder (the Windows service: next to the password file). Keep this file private. Deleting it creates a new identity.
+- **Saved passwords & redirects:** Saved passwords default to the operating system's credential store and are keyed by server address, port, and username so accounts on the same server never overwrite each other. Under **Settings -> Passwords**, you can optionally switch to an encrypted local Master Password Vault (`Argon2id` + `AES-256-GCM`) with idle auto-lock, password change, wipe, and verified password transfer between backends. CLI commands (`rustvnc connect`, `rustvnc listen`, `rustvnc-server run`) accept `--password-stdin` as well as environment variables so passwords do not appear in process lists (`-p` still works with a warning); in-memory secrets are cleared on a best-effort basis. Server-initiated redirects (`ClientRedirect`) never forward the current session's password and ask for credentials again if needed.
+- **Process hardening:** `rfb-hardening` attempts platform-specific protections at startup. The GUI allows dynamic code for GPU drivers. The Linux filesystem sandbox (Landlock) is off by default; see the [User Guide](docs/USER_GUIDE.md).
+- **Downloads:** Compare the package's SHA-256 digest with `SHA256SUMS.txt` in the same release. The built-in updater does this automatically and refuses to install a package without a matching digest. The published `update-manifest.json` is unsigned. The separate `verify-update` command requires an Ed25519-signed manifest.
 
 ---
 
@@ -99,7 +101,7 @@ The server starts listening only after approval and the first video frame. Denyi
 | :--- | :---: | :--- | :--- |
 | **RealVNC Server** | `3.8` *(clean downgrade from 5.x/6.x)* | `RA256`, `RA2`, `VeNCrypt` | `Tight`, `ZRLE`, `TRLE`, `Hextile`, `CopyRect`, `Raw` |
 | **WayVNC** *(wlroots / Raspberry Pi)* | `3.8` | `VeNCrypt` TLS, `RA256`, `VncAuth`, `None` | `Tight` + JPEG, `ZRLE`, `Hextile`, `Raw` |
-| **TigerVNC** *(`Xvnc` / `x0vncserver`)* | `3.8` | `VeNCrypt` (`TLS*`/`X509*`), `RA2`/`RA256`, `VncAuth` | `Tight`, `ZRLE`, `TRLE`, `Hextile`, `CopyRect`, `Raw` |
+| **TigerVNC** *(`Xvnc` / `x0vncserver`)* | `3.8` | `VeNCrypt` (`TLS*`/`X509*`), `RA2`/`RA256`, `VncAuth` | `Tight`, `ZRLE`, `Hextile`, `CopyRect`, `Raw` |
 | **TightVNC** | `3.8` | `VncAuth`, `None` | `Tight` + JPEG, `Hextile`, `CopyRect`, `RRE`, `Raw` |
 | **x11vnc** | `3.8` | `VeNCrypt`, `VncAuth`, `None` | `Tight`, `ZRLE`, `Zlib`, `Hextile`, `CopyRect`, `Raw` |
 | **QEMU VNC** | `3.8` | `VeNCrypt` TLS/X.509, `VncAuth`, `None` | `Tight`, `ZRLE`, `Hextile`, `Raw` + QEMU Audio/Keys/LED |

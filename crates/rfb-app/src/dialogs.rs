@@ -1,31 +1,68 @@
 //! Compact modal dialogs for connection progress, interactive authentication credentials,
 //! and `SecVerifier` host signature (TOFU / MITM / Unencrypted) verification (P4.1.3).
 
-use rfb_config::UpdateInstallKind;
+use std::fmt;
+
+use rfb_config::{SecretBackend, UpdateInstallKind};
 use rfb_core::branding;
 use rfb_crypto::{HostIdentityKind, TrustDecision, VerificationPrompt};
 use rfb_ipc::ConnectStage;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::i18n::{Locale, t};
 use crate::theme::{AppPalette, badge_pill, danger_button, primary_button, secondary_button};
 use crate::updater::{AvailableUpdate, StagedUpdate, format_bytes};
 
+/// Stable egui widget ID for the Auth dialog's password input (so its undo history can be cleared).
+pub const AUTH_PASSWORD_EDIT_ID: &str = "auth_dialog_password_edit";
+/// Stable egui widget ID for the Vault unlock dialog's master password input.
+pub const VAULT_UNLOCK_PASSWORD_EDIT_ID: &str = "vault_unlock_password_edit";
+
+/// Drops `egui`'s stored `TextEditState` (including its undo history) for a password field.
+pub fn clear_password_edit_state(ctx: &egui::Context, id: egui::Id) {
+    ctx.memory_mut(|mem| {
+        mem.data.remove::<egui::text_edit::TextEditState>(id);
+    });
+}
+
+/// Returns the localized display name of the active password storage backend.
+#[must_use]
+pub const fn secret_backend_label(locale: Locale, backend: SecretBackend) -> &'static str {
+    match backend {
+        SecretBackend::OsKeyring => t(locale, "OS Anahtarlığı", "OS Keyring"),
+        SecretBackend::MasterVault => t(locale, "Ana Parola Kasası", "Master Password Vault"),
+    }
+}
+
 /// Interactive credentials prompt shown when connecting to a server/bookmark without stored
 /// credentials or when retrying after `AuthenticationFailed`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AuthDialogState {
     /// Target host:port.
     pub target: String,
     /// Username input.
     pub username: String,
-    /// Password input.
-    pub password: String,
+    /// Password input (zeroized on drop; redacted in `Debug`).
+    pub password: Zeroizing<String>,
     /// Toggle password visibility.
     pub show_password: bool,
-    /// Save credentials in OS Keyring upon success.
+    /// Save credentials in the active credential store upon success.
     pub remember_password: bool,
     /// Optional reason banner (e.g. previous auth failed).
     pub hint: Option<String>,
+}
+
+impl fmt::Debug for AuthDialogState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthDialogState")
+            .field("target", &self.target)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("show_password", &self.show_password)
+            .field("remember_password", &self.remember_password)
+            .field("hint", &self.hint)
+            .finish()
+    }
 }
 
 /// User response from [`render_auth_dialog`].
@@ -36,6 +73,61 @@ pub enum AuthDialogAction {
     /// User submitted credentials.
     Submit,
     /// User cancelled.
+    Cancel,
+}
+
+/// Reason why the Master Password vault unlock dialog was opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultUnlockPurpose {
+    /// Unlocking to read a saved password before connecting to `target`.
+    Connect {
+        /// Human-readable server target.
+        target: String,
+    },
+    /// Unlocking to save a password for `target`.
+    Save {
+        /// Human-readable server target.
+        target: String,
+    },
+}
+
+/// Interactive Master Password vault unlock dialog state.
+#[derive(Clone)]
+pub struct VaultUnlockDialogState {
+    /// Why the unlock dialog was opened.
+    pub purpose: VaultUnlockPurpose,
+    /// Entered master password (zeroized on drop; redacted in `Debug`).
+    pub master_password: Zeroizing<String>,
+    /// Toggle visibility.
+    pub show_password: bool,
+    /// Optional localized error message (e.g. wrong password).
+    pub error: Option<String>,
+    /// `true` while Argon2id key derivation is running on a worker thread.
+    pub busy: bool,
+}
+
+impl fmt::Debug for VaultUnlockDialogState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultUnlockDialogState")
+            .field("purpose", &self.purpose)
+            .field("master_password", &"[REDACTED]")
+            .field("show_password", &self.show_password)
+            .field("error", &self.error)
+            .field("busy", &self.busy)
+            .finish()
+    }
+}
+
+/// User response from [`render_vault_unlock_dialog`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultUnlockDialogAction {
+    /// Dialog still open.
+    None,
+    /// User submitted the master password to unlock and continue.
+    Unlock,
+    /// User chose to proceed without the saved password (or skip saving).
+    ContinueWithout,
+    /// User cancelled the pending action.
     Cancel,
 }
 
@@ -532,9 +624,12 @@ pub fn render_connecting_modal(
 pub fn render_auth_dialog(
     ctx: &egui::Context,
     state: &mut AuthDialogState,
+    active_backend: SecretBackend,
+    remember_passwords_allowed: bool,
     locale: Locale,
     palette: &AppPalette,
 ) -> AuthDialogAction {
+    let pw_edit_id = egui::Id::unique(AUTH_PASSWORD_EDIT_ID);
     let (mut action, escape) = show_compact_modal(
         ctx,
         "auth_dialog_modal",
@@ -621,7 +716,8 @@ pub fn render_auth_dialog(
                     let input_w = (ui.available_width() - 78.0).max(180.0);
                     let resp = ui.add_sized(
                         [input_w, 32.0],
-                        egui::TextEdit::singleline(&mut state.password)
+                        egui::TextEdit::singleline(&mut *state.password)
+                            .id(pw_edit_id)
                             .password(!state.show_password)
                             .align(egui::Align2::LEFT_CENTER)
                             .margin(egui::Margin::symmetric(10, 5)),
@@ -642,16 +738,30 @@ pub fn render_auth_dialog(
                 .inner;
 
             ui.add_space(9.0);
-            ui.checkbox(
-                &mut state.remember_password,
-                egui::RichText::new(t(
-                    locale,
-                    "Parolayı OS Keyring'de güvenli sakla",
-                    "Remember password securely in OS Keyring",
-                ))
-                .size(12.5)
-                .color(palette.text_secondary),
-            );
+            if remember_passwords_allowed {
+                let backend_name = secret_backend_label(locale, active_backend);
+                let remember_text = match locale {
+                    Locale::Tr => format!("Parolayı {backend_name} içinde sakla"),
+                    Locale::En => format!("Remember password in {backend_name}"),
+                };
+                ui.checkbox(
+                    &mut state.remember_password,
+                    egui::RichText::new(remember_text)
+                        .size(12.5)
+                        .color(palette.text_secondary),
+                );
+            } else {
+                state.remember_password = false;
+                ui.label(
+                    egui::RichText::new(t(
+                        locale,
+                        "Parola kaydetme yapılandırma ile devre dışı bırakılmış.",
+                        "Saving passwords is disabled by configuration.",
+                    ))
+                    .size(12.0)
+                    .color(palette.text_muted),
+                );
+            }
 
             ui.add_space(12.0);
             paint_hairline(ui, palette.border_subtle);
@@ -691,6 +801,254 @@ pub fn render_auth_dialog(
     if action == AuthDialogAction::None && escape {
         action = AuthDialogAction::Cancel;
     }
+    match action {
+        AuthDialogAction::Cancel => {
+            state.password.zeroize();
+            clear_password_edit_state(ctx, pw_edit_id);
+        }
+        AuthDialogAction::Submit => {
+            clear_password_edit_state(ctx, pw_edit_id);
+        }
+        AuthDialogAction::None => {}
+    }
+    action
+}
+
+fn vault_unlock_copy(
+    purpose: &VaultUnlockPurpose,
+    locale: Locale,
+) -> (&str, &'static str, &'static str, &'static str) {
+    match purpose {
+        VaultUnlockPurpose::Connect { target } => (
+            target.as_str(),
+            t(
+                locale,
+                "Kayıtlı parolanızı okumak için Ana Parola Kasası'nın kilidini açın veya kayıtlı parola olmadan bağlanmaya devam edin.",
+                "Unlock the Master Password Vault to use your saved password, or continue without it.",
+            ),
+            t(locale, "Kilidi Aç ve Bağlan", "Unlock & Connect"),
+            t(
+                locale,
+                "Kayıtlı parola olmadan devam et",
+                "Continue without saved password",
+            ),
+        ),
+        VaultUnlockPurpose::Save { target } => (
+            target.as_str(),
+            t(
+                locale,
+                "Kasa kilitli olduğu için parola henüz kaydedilmedi. Parolayı kaydetmek için kilidi açın veya kaydetmeden geçin.",
+                "The vault is locked, so this password has not been saved yet. Unlock to save it, or skip saving.",
+            ),
+            t(locale, "Kilidi Aç ve Kaydet", "Unlock & Save"),
+            t(locale, "Kaydetmeden geç", "Don't save"),
+        ),
+    }
+}
+
+fn render_vault_unlock_header(
+    ui: &mut egui::Ui,
+    subtitle: &str,
+    explanation: &str,
+    error: Option<&str>,
+    locale: Locale,
+    palette: &AppPalette,
+) {
+    ui.horizontal(|ui| {
+        paint_modal_badge(
+            ui,
+            palette.accent_soft,
+            palette.accent,
+            ModalBadgeKind::Lock,
+        );
+        ui.add_space(4.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(
+                egui::RichText::new(t(
+                    locale,
+                    "Ana Parola Kasası Kilitli",
+                    "Master Password Vault Locked",
+                ))
+                .size(14.5)
+                .strong()
+                .color(palette.text_primary),
+            );
+            ui.label(
+                egui::RichText::new(subtitle)
+                    .size(12.0)
+                    .monospace()
+                    .color(palette.text_secondary),
+            );
+        });
+    });
+
+    ui.add_space(10.0);
+    ui.label(
+        egui::RichText::new(explanation)
+            .size(12.5)
+            .color(palette.text_secondary),
+    );
+
+    if let Some(err) = error {
+        ui.add_space(8.0);
+        egui::Frame::NONE
+            .fill(palette.danger_soft)
+            .stroke(egui::Stroke::new(1.0_f32, palette.danger))
+            .corner_radius(egui::CornerRadius::same(4))
+            .inner_margin(egui::Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new(err).size(12.5).color(palette.danger));
+            });
+    }
+}
+
+fn render_vault_unlock_password_row(
+    ui: &mut egui::Ui,
+    state: &mut VaultUnlockDialogState,
+    pw_edit_id: egui::Id,
+    locale: Locale,
+    palette: &AppPalette,
+) -> egui::Response {
+    ui.label(
+        egui::RichText::new(t(locale, "Ana Parola", "Master Password"))
+            .size(12.0)
+            .color(palette.text_secondary),
+    );
+    ui.add_space(4.0);
+    let pw_resp = ui
+        .horizontal(|ui| {
+            let input_w = (ui.available_width() - 78.0).max(180.0);
+            let resp = ui.add_enabled(
+                !state.busy,
+                egui::TextEdit::singleline(&mut *state.master_password)
+                    .id(pw_edit_id)
+                    .password(!state.show_password)
+                    .desired_width(input_w)
+                    .align(egui::Align2::LEFT_CENTER)
+                    .margin(egui::Margin::symmetric(10, 5)),
+            );
+            let lbl = if state.show_password {
+                t(locale, "Gizle", "Hide")
+            } else {
+                t(locale, "Göster", "Show")
+            };
+            if ui
+                .add_enabled(
+                    !state.busy,
+                    secondary_button(palette, lbl).min_size(egui::vec2(70.0, 32.0)),
+                )
+                .clicked()
+            {
+                state.show_password = !state.show_password;
+            }
+            resp
+        })
+        .inner;
+    if state.busy {
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new().size(14.0).color(palette.accent));
+            ui.label(
+                egui::RichText::new(t(locale, "Anahtar türetiliyor…", "Deriving key…"))
+                    .size(12.5)
+                    .color(palette.text_secondary),
+            );
+        });
+    }
+    pw_resp
+}
+
+/// Renders the Master Password vault unlock prompt when connecting or saving while locked.
+pub fn render_vault_unlock_dialog(
+    ctx: &egui::Context,
+    state: &mut VaultUnlockDialogState,
+    locale: Locale,
+    palette: &AppPalette,
+) -> VaultUnlockDialogAction {
+    let pw_edit_id = egui::Id::unique(VAULT_UNLOCK_PASSWORD_EDIT_ID);
+    let (mut action, escape) = show_compact_modal(
+        ctx,
+        "vault_unlock_modal",
+        420.0,
+        egui::Stroke::new(1.0_f32, palette.card_stroke),
+        palette,
+        |ui| {
+            let mut act = VaultUnlockDialogAction::None;
+            let (subtitle, explanation, unlock_btn, skip_btn) =
+                vault_unlock_copy(&state.purpose, locale);
+            render_vault_unlock_header(
+                ui,
+                subtitle,
+                explanation,
+                state.error.as_deref(),
+                locale,
+                palette,
+            );
+
+            ui.add_space(12.0);
+            paint_hairline(ui, palette.border_subtle);
+            ui.add_space(10.0);
+
+            let pw_resp = render_vault_unlock_password_row(ui, state, pw_edit_id, locale, palette);
+
+            ui.add_space(12.0);
+            paint_hairline(ui, palette.border_subtle);
+            ui.add_space(10.0);
+
+            let can_submit = !state.busy && !state.master_password.is_empty();
+            let enter =
+                can_submit && pw_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        can_submit,
+                        primary_button(palette, unlock_btn).min_size(egui::vec2(0.0, 30.0)),
+                    )
+                    .clicked()
+                    || enter
+                {
+                    act = VaultUnlockDialogAction::Unlock;
+                }
+                if ui
+                    .add_enabled(
+                        !state.busy,
+                        secondary_button(palette, skip_btn).min_size(egui::vec2(0.0, 30.0)),
+                    )
+                    .clicked()
+                {
+                    act = VaultUnlockDialogAction::ContinueWithout;
+                }
+                if ui
+                    .add(
+                        secondary_button(palette, t(locale, "İptal", "Cancel"))
+                            .min_size(egui::vec2(0.0, 30.0)),
+                    )
+                    .clicked()
+                {
+                    act = VaultUnlockDialogAction::Cancel;
+                }
+            });
+
+            act
+        },
+    );
+
+    if action == VaultUnlockDialogAction::None && escape {
+        action = VaultUnlockDialogAction::Cancel;
+    }
+    match action {
+        VaultUnlockDialogAction::Cancel | VaultUnlockDialogAction::ContinueWithout => {
+            state.master_password.zeroize();
+            clear_password_edit_state(ctx, pw_edit_id);
+        }
+        VaultUnlockDialogAction::Unlock => {
+            clear_password_edit_state(ctx, pw_edit_id);
+        }
+        VaultUnlockDialogAction::None => {}
+    }
     action
 }
 
@@ -705,7 +1063,11 @@ pub fn render_security_prompt_modal(
 ) -> Option<TrustDecision> {
     let border_stroke = match prompt {
         VerificationPrompt::FirstUse { .. } => egui::Stroke::new(1.0_f32, palette.card_stroke),
-        VerificationPrompt::IdentityChanged { .. } => egui::Stroke::new(1.5_f32, palette.danger),
+        VerificationPrompt::IdentityChanged { .. }
+        | VerificationPrompt::IdentityKindChanged { .. }
+        | VerificationPrompt::EncryptionDowngrade { .. } => {
+            egui::Stroke::new(1.5_f32, palette.danger)
+        }
         VerificationPrompt::UnencryptedConnection { .. } => {
             egui::Stroke::new(1.0_f32, palette.warning)
         }
@@ -738,10 +1100,33 @@ pub fn render_security_prompt_modal(
                 locale,
                 palette,
             ),
+            VerificationPrompt::IdentityKindChanged {
+                host,
+                known_kind,
+                known_hex,
+                observed_kind,
+                observed,
+            } => render_identity_kind_changed_body(
+                ui,
+                ctx,
+                &IdentityKindChangedInfo {
+                    host,
+                    known_kind: *known_kind,
+                    known_hex,
+                    observed_kind: *observed_kind,
+                    observed,
+                },
+                locale,
+                palette,
+            ),
             VerificationPrompt::UnencryptedConnection {
                 host,
                 security_type,
             } => render_unencrypted_body(ui, host, *security_type, locale, palette),
+            VerificationPrompt::EncryptionDowngrade {
+                host,
+                security_type,
+            } => render_encryption_downgrade_body(ui, host, *security_type, locale, palette),
         },
     );
 
@@ -1000,6 +1385,287 @@ fn render_identity_changed_body(
             .clicked()
         {
             decision = Some(TrustDecision::AcceptAndTrust);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(
+                    primary_button(
+                        palette,
+                        t(locale, "Reddet (Önerilen)", "Reject (Recommended)"),
+                    )
+                    .min_size(egui::vec2(146.0, 30.0)),
+                )
+                .clicked()
+            {
+                decision = Some(TrustDecision::Reject);
+            }
+        });
+    });
+
+    decision
+}
+
+struct IdentityKindChangedInfo<'a> {
+    host: &'a str,
+    known_kind: HostIdentityKind,
+    known_hex: &'a str,
+    observed_kind: HostIdentityKind,
+    observed: &'a rfb_crypto::HostFingerprint,
+}
+
+fn render_identity_kind_changed_body(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    info: &IdentityKindChangedInfo<'_>,
+    locale: Locale,
+    palette: &AppPalette,
+) -> Option<TrustDecision> {
+    let mut decision = None;
+    let known_lbl = short_identity_kind(info.known_kind);
+    let observed_lbl = short_identity_kind(info.observed_kind);
+
+    render_danger_header(
+        ui,
+        palette,
+        t(
+            locale,
+            "Sunucu Kimlik Türü Değişti!",
+            "Server Identity Type Changed!",
+        ),
+        info.host,
+        observed_lbl,
+    );
+
+    ui.add_space(6.0);
+    let warning_msg = match locale {
+        Locale::Tr => format!(
+            "Bu sunucu daha önce başka bir kimlik türüyle ({known_lbl}) tanınıyordu, ancak şimdi {observed_lbl} kimliği sunuyor. Bu bir saldırı olabilir; sunucunun güvenlik ayarları değiştirildiğinde de yaşanabilir."
+        ),
+        Locale::En => format!(
+            "This server was previously known by another kind of identity ({known_lbl}), but is now presenting {observed_lbl}. This may be an attack, though it can also happen when the server's security settings changed."
+        ),
+    };
+    render_danger_banner(ui, palette, &warning_msg);
+
+    ui.add_space(6.0);
+    render_signature_card(
+        ui,
+        ctx,
+        "kind_changed_observed",
+        locale,
+        palette,
+        Some(&info.observed.words),
+        &info.observed.sha256_hex,
+        Some(t(
+            locale,
+            "YENİ GÖZLENEN İMZA (6 KELİME)",
+            "NEW OBSERVED SIGNATURE (6 WORDS)",
+        )),
+        palette.warning_soft,
+        palette.warning,
+    );
+
+    ui.add_space(8.0);
+    render_previous_identity_box(ui, palette, locale, known_lbl, info.known_hex);
+
+    ui.add_space(6.0);
+    paint_hairline(ui, palette.border_subtle);
+    ui.add_space(6.0);
+
+    ui.horizontal(|ui| {
+        if ui
+            .add(
+                danger_button(palette, t(locale, "Yeni Kimliği Ekle", "Trust New Key"))
+                    .min_size(egui::vec2(118.0, 30.0)),
+            )
+            .clicked()
+        {
+            decision = Some(TrustDecision::AcceptAndTrust);
+        }
+        if ui
+            .add(
+                secondary_button(palette, t(locale, "Tek Sefer", "Once"))
+                    .min_size(egui::vec2(72.0, 30.0)),
+            )
+            .clicked()
+        {
+            decision = Some(TrustDecision::AcceptOnce);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(
+                    primary_button(
+                        palette,
+                        t(locale, "Reddet (Önerilen)", "Reject (Recommended)"),
+                    )
+                    .min_size(egui::vec2(146.0, 30.0)),
+                )
+                .clicked()
+            {
+                decision = Some(TrustDecision::Reject);
+            }
+        });
+    });
+
+    decision
+}
+
+fn render_previous_identity_box(
+    ui: &mut egui::Ui,
+    palette: &AppPalette,
+    locale: Locale,
+    known_lbl: &str,
+    known_hex: &str,
+) {
+    egui::Frame::NONE
+        .fill(palette.sidebar_bg)
+        .stroke(egui::Stroke::new(1.0_f32, palette.border_subtle))
+        .corner_radius(egui::CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(t(
+                        locale,
+                        "ÖNCEKİ KAYITLI KİMLİK",
+                        "PREVIOUSLY KNOWN IDENTITY",
+                    ))
+                    .size(10.5)
+                    .strong()
+                    .color(palette.text_muted),
+                );
+                badge_pill(ui, palette.card_bg, palette.text_secondary, known_lbl);
+            });
+            ui.add_space(3.0);
+            ui.label(
+                egui::RichText::new(format_sha256_lines(known_hex))
+                    .monospace()
+                    .size(11.0)
+                    .color(palette.text_muted),
+            );
+        });
+}
+
+fn render_danger_header(
+    ui: &mut egui::Ui,
+    palette: &AppPalette,
+    title: &str,
+    host: &str,
+    badge: &str,
+) {
+    ui.horizontal(|ui| {
+        paint_modal_badge(
+            ui,
+            palette.danger_soft,
+            palette.danger,
+            ModalBadgeKind::ShieldAlert,
+        );
+        ui.add_space(4.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(
+                egui::RichText::new(title)
+                    .size(14.5)
+                    .strong()
+                    .color(palette.danger),
+            );
+            security_endpoint(
+                ui,
+                host,
+                badge,
+                palette.danger_soft,
+                palette.danger,
+                palette,
+            );
+        });
+    });
+}
+
+fn render_danger_banner(ui: &mut egui::Ui, palette: &AppPalette, message: &str) {
+    egui::Frame::NONE
+        .fill(palette.danger_soft)
+        .stroke(egui::Stroke::new(1.0_f32, palette.danger))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new(message)
+                    .size(12.5)
+                    .color(palette.danger),
+            );
+        });
+}
+
+fn render_encryption_downgrade_body(
+    ui: &mut egui::Ui,
+    host: &str,
+    security_type: rfb_core::SecurityTypeId,
+    locale: Locale,
+    palette: &AppPalette,
+) -> Option<TrustDecision> {
+    let mut decision = None;
+
+    ui.horizontal(|ui| {
+        paint_modal_badge(
+            ui,
+            palette.danger_soft,
+            palette.danger,
+            ModalBadgeKind::ShieldAlert,
+        );
+        ui.add_space(4.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(
+                egui::RichText::new(t(locale, "Şifreleme Düşürüldü!", "Encryption Downgraded!"))
+                    .size(14.5)
+                    .strong()
+                    .color(palette.danger),
+            );
+            security_endpoint(
+                ui,
+                host,
+                &format!("{security_type:?}"),
+                palette.danger_soft,
+                palette.danger,
+                palette,
+            );
+        });
+    });
+
+    ui.add_space(10.0);
+    egui::Frame::NONE
+        .fill(palette.danger_soft)
+        .stroke(egui::Stroke::new(1.0_f32, palette.danger))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new(t(
+                    locale,
+                    "Bu sunucuya daha önce şifreli bağlanıldı, ancak şimdi şifresiz bağlantı sunuyor. Bu bir düşürme saldırısı olabilir; ekran görüntüsü ve tuş vuruşları açık metin gider. Bu onay kalıcı olarak kaydedilemez.",
+                    "This server previously used an encrypted connection, but is now negotiating an unencrypted one. This may be a downgrade attack; screen imagery and keystrokes will be sent in clear text. This choice cannot be remembered.",
+                ))
+                .size(12.5)
+                .color(palette.danger),
+            );
+        });
+
+    ui.add_space(12.0);
+    paint_hairline(ui, palette.border_subtle);
+    ui.add_space(10.0);
+
+    ui.horizontal(|ui| {
+        if ui
+            .add(
+                danger_button(palette, t(locale, "Yalnızca Bu Sefer", "Connect Once"))
+                    .min_size(egui::vec2(124.0, 30.0)),
+            )
+            .clicked()
+        {
+            decision = Some(TrustDecision::AcceptOnce);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
@@ -1455,7 +2121,7 @@ fn render_update_available_body(
                 &format!("{mode_lbl} • {}", format_bytes(asset.size_bytes)),
             );
         }
-        if update.expected_sha256.is_some() {
+        if update.expected_sha256.is_ok() {
             badge_pill(
                 ui,
                 palette.success_soft,
@@ -1472,6 +2138,20 @@ fn render_update_available_body(
             badge_pill(ui, palette.control_bg, palette.text_muted, date);
         }
     });
+
+    if let Err(reason) = &update.expected_sha256 {
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new(t(
+                locale,
+                "Bu sürümün SHA-256 özeti alınamadı, bu yüzden uygulama içinden kurulamaz. GitHub sayfasından indirebilirsiniz.",
+                "The SHA-256 digest of this release is not available, so it cannot be installed from the app. You can download it from GitHub.",
+            ))
+            .size(12.0)
+            .color(palette.warning),
+        )
+        .on_hover_text(reason);
+    }
 
     if !update.release_notes.trim().is_empty() {
         ui.add_space(10.0);
@@ -1519,7 +2199,7 @@ fn render_update_available_body(
             act = UpdateDialogAction::OpenReleasePage(update.html_url.clone());
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if update.asset.is_some()
+            if update.expected_sha256.is_ok()
                 && ui
                     .add(
                         primary_button(
@@ -1664,18 +2344,12 @@ fn render_update_ready_body(
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let sha_lbl = if staged.checksum_matched {
-                t(locale, "SHA-256 DOĞRULANDI", "SHA-256 VERIFIED")
-            } else {
-                t(locale, "SHA-256 ÖZETİ", "SHA-256 DIGEST")
-            };
-            ui.label(egui::RichText::new(sha_lbl).size(10.5).strong().color(
-                if staged.checksum_matched {
-                    palette.success
-                } else {
-                    palette.text_muted
-                },
-            ));
+            ui.label(
+                egui::RichText::new(t(locale, "SHA-256 DOĞRULANDI", "SHA-256 VERIFIED"))
+                    .size(10.5)
+                    .strong()
+                    .color(palette.success),
+            );
             ui.add_space(3.0);
             ui.label(
                 egui::RichText::new(&staged.verified_sha256)
@@ -1792,7 +2466,59 @@ fn render_update_error_body(
 
 #[cfg(test)]
 mod tests {
-    use super::format_sha256_lines;
+    use rfb_core::SecurityTypeId;
+    use rfb_crypto::{HostFingerprint, HostIdentityKind, VerificationPrompt};
+
+    use super::{format_sha256_lines, render_security_prompt_modal};
+    use crate::i18n::{Locale, t};
+    use crate::theme::apply_theme;
+
+    fn collect_texts(output: &egui::FullOutput) -> String {
+        fn walk(shape: &egui::epaint::Shape, out: &mut String) {
+            match shape {
+                egui::epaint::Shape::Text(text) => {
+                    out.push_str(text.galley.text());
+                    out.push('\n');
+                }
+                egui::epaint::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn render_prompt(prompt: &VerificationPrompt, locale: Locale) -> String {
+        let ctx = egui::Context::default();
+        crate::theme::configure_fonts(&ctx);
+        let palette = apply_theme(&ctx, true);
+        let mut last = String::new();
+        // Run two frames so auto-sized modal areas finish measuring on frame 1 and paint on frame 2.
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640.0, 520.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = render_security_prompt_modal(ui.ctx(), prompt, locale, &palette);
+                },
+            );
+            output.textures_delta.clear();
+            last = collect_texts(&output);
+        }
+        last
+    }
 
     #[test]
     fn formats_32_byte_sha256_into_two_even_lines() {
@@ -1808,5 +2534,58 @@ mod tests {
     #[test]
     fn preserves_short_strings_without_panicking() {
         assert_eq!(format_sha256_lines("AB:CD"), "AB:CD");
+    }
+
+    #[test]
+    fn identity_kind_changed_dialog_shows_strong_warning_and_both_identities() {
+        let known = HostFingerprint::from_bytes(b"known-cert");
+        let observed = HostFingerprint::from_bytes(b"new-rsa");
+        let prompt = VerificationPrompt::IdentityKindChanged {
+            host: "box.lan:5900".to_owned(),
+            known_kind: HostIdentityKind::X509Certificate,
+            known_hex: known.sha256_hex.clone(),
+            observed_kind: HostIdentityKind::RsaPublicKey,
+            observed: observed.clone(),
+        };
+        for locale in [Locale::Tr, Locale::En] {
+            let text = render_prompt(&prompt, locale);
+            assert!(text.contains(t(
+                locale,
+                "Sunucu Kimlik Türü Değişti!",
+                "Server Identity Type Changed!"
+            )));
+            assert!(text.contains("box.lan:5900"));
+            assert!(text.contains("X.509 TLS"));
+            assert!(text.contains("RSA / RA256"));
+            assert!(text.contains(t(locale, "Reddet (Önerilen)", "Reject (Recommended)")));
+        }
+    }
+
+    #[test]
+    fn downgrade_dialog_hides_remember_while_normal_unencrypted_offers_it() {
+        let downgrade = VerificationPrompt::EncryptionDowngrade {
+            host: "secure.lan:5900".to_owned(),
+            security_type: SecurityTypeId::VncAuth,
+        };
+        let normal = VerificationPrompt::UnencryptedConnection {
+            host: "plain.lan:5900".to_owned(),
+            security_type: SecurityTypeId::VncAuth,
+        };
+        for locale in [Locale::Tr, Locale::En] {
+            let down_text = render_prompt(&downgrade, locale);
+            assert!(down_text.contains(t(
+                locale,
+                "Şifreleme Düşürüldü!",
+                "Encryption Downgraded!"
+            )));
+            assert!(down_text.contains(t(locale, "Yalnızca Bu Sefer", "Connect Once")));
+            assert!(
+                !down_text.contains(t(locale, "Hatırla", "Remember")),
+                "downgrade dialog must not show Remember"
+            );
+
+            let norm_text = render_prompt(&normal, locale);
+            assert!(norm_text.contains(t(locale, "Hatırla", "Remember")));
+        }
     }
 }

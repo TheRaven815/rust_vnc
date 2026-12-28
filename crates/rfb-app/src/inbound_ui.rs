@@ -59,8 +59,8 @@ pub struct InboundServerState {
     pub desktop_name: String,
     /// Maximum concurrent viewers (`ConcurrentSessions` cap).
     pub max_viewers: usize,
-    /// Shared VNC / RA256 / `VeNCrypt` password.
-    pub password: String,
+    /// Shared VNC / RA256 / `VeNCrypt` password (zeroized on drop; redacted in `Debug`).
+    pub password: Zeroizing<String>,
     /// Toggle password visibility in the settings form.
     pub show_password: bool,
     /// Enable `VeNCrypt (19)` TLS 1.3 transport.
@@ -114,7 +114,7 @@ impl Default for InboundServerState {
             bind_addr: "0.0.0.0:5900".to_owned(),
             desktop_name: format!("{host} (RustVNC)"),
             max_viewers: 4,
-            password: String::new(),
+            password: Zeroizing::new(String::new()),
             show_password: false,
             enable_vencrypt_tls: true,
             enable_ra256: true,
@@ -207,6 +207,7 @@ impl InboundServerState {
                 enable_vencrypt_tls: self.enable_vencrypt_tls,
                 enable_ra256: self.enable_ra256 && !allow_none,
                 enable_ra2: false,
+                allow_x509_vnc: !allow_none,
                 allow_unencrypted_vnc_auth: self.allow_vnc_auth && !allow_none,
                 allow_none,
                 vnc_password: (!allow_none).then(|| Zeroizing::new(trimmed_pw.to_owned())),
@@ -226,7 +227,16 @@ impl InboundServerState {
                 ..PrivacyConfig::default()
             },
             rsa_bits: 2048,
+            identity_path: rfb_server::default_identity_path(),
+            ..ServerConfig::default()
         };
+
+        if cfg.auth.has_des_truncated_password() {
+            self.push_log(
+                "Warning: password exceeds 8 bytes; X509Vnc/VncAuth only use the first 8 bytes"
+                    .to_owned(),
+            );
+        }
 
         let (approver, approval_rx): (
             Arc<dyn ConnectionApprover>,
@@ -381,7 +391,8 @@ impl InboundServerState {
         }
     }
 
-    /// Engages or releases Privacy Mode immediately on the running server.
+    /// Passes the Privacy Mode settings to the running server, which engages them only while a
+    /// permitted viewer is connected.
     pub fn apply_live_privacy(&mut self) {
         if let Some(ref handle) = self.handle {
             let mut cfg = handle.privacy.config();
@@ -389,10 +400,7 @@ impl InboundServerState {
             cfg.lock_local_input = self.lock_local_input;
             let trimmed = self.curtain_jpeg_path.trim();
             cfg.curtain_jpeg_path = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
-            handle.privacy.update_config(cfg);
-            let _ = handle
-                .privacy
-                .set_privacy(self.blank_screen, self.lock_local_input);
+            let _ = handle.privacy.update_config(cfg);
         }
     }
 
@@ -620,7 +628,7 @@ pub fn render_inbound_panel(
                             ui.horizontal(|ui| {
                                 ui.add_sized(
                                     [field_width - 72.0, 30.0],
-                                    egui::TextEdit::singleline(&mut state.password)
+                                    egui::TextEdit::singleline(&mut *state.password)
                                         .password(!state.show_password)
                                         .hint_text(t(
                                             locale,

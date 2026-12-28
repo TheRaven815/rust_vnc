@@ -53,7 +53,7 @@
 
 ## Ed25519 Signed Update Manifest (`P7.5`)
 
-Release automation publishes a `SignedUpdateManifest` JSON envelope signed offline with an Ed25519 release key (`rfb_config::SignedUpdateManifest`):
+Optional and not used by official releases: the built-in updater checks packages against `SHA256SUMS.txt`, and the published `update-manifest.json` is unsigned. Anyone who distributes their own builds can sign a manifest with `rfb_config::SignedUpdateManifest` and check it with `verify-update`:
 
 - **Domain Separator:** `RUSTVNC-UPDATE-MANIFEST-V1\n` + `format_version (u32 BE)` + canonical `manifest_json`
 - **Security Invariants Enforced by Verifier:**

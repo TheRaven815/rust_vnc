@@ -252,8 +252,12 @@ fn send_inputs(inputs: &[INPUT]) -> Result<(), ServerError> {
         return Ok(());
     }
     let cb_size = i32::try_from(std::mem::size_of::<INPUT>()).unwrap_or(40);
-    // SAFETY: `inputs` is a valid contiguous slice of `INPUT` structs.
-    let sent = unsafe { SendInput(inputs, cb_size) };
+    let inputs = inputs.to_vec();
+    let sent = super::os_thread::run(move || {
+        // SAFETY: `inputs` is a valid contiguous slice of `INPUT` structs.
+        unsafe { SendInput(&inputs, cb_size) }
+    })
+    .unwrap_or(0);
     if sent == 0 {
         return Err(ServerError::Input(
             "Win32 SendInput returned 0 (possibly blocked by UIPI/elevated window)".to_owned(),

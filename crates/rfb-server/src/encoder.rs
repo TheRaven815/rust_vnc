@@ -7,7 +7,10 @@
 
 use bytes::{BufMut, BytesMut};
 use flate2::{Compress, Compression, FlushCompress, Status};
-use rfb_core::{Encoding, EncodingId, PixelFormat, PseudoEncoding, Rect, RectHeader, RfbError};
+use rfb_core::{
+    Encoding, EncodingId, PixelFormat, PseudoEncoding, Rect, RectHeader, RfbError, ServerMessage,
+    fence_flags,
+};
 use rfb_framebuffer::OutputPixelOrder;
 
 /// Hardware/OS screen region move reported by DXGI Desktop Duplication (maps to RFB `CopyRect`).
@@ -150,8 +153,12 @@ pub struct ClientEncoderState {
     pub supports_text_chat: bool,
     /// Viewer supports `FileTransfer (7)`.
     pub supports_file_transfer: bool,
-    /// Whether initial capability pseudo-rectangles have already been announced to the viewer.
-    pub capabilities_announced: bool,
+    /// `ServerFence` support message already sent.
+    fence_announced: bool,
+    /// `EndOfContinuousUpdates` support message already sent.
+    continuous_updates_announced: bool,
+    /// `QemuExtendedKeyEvent` pseudo-rectangle already sent.
+    qemu_extended_keys_announced: bool,
     /// Persistent `ZRLE` zlib compressor for this viewer.
     zrle_comp: Compress,
     /// Persistent `Tight` zlib compressor streams (`0..4`) for this viewer.
@@ -198,7 +205,9 @@ impl ClientEncoderState {
             supports_xvp: false,
             supports_text_chat: false,
             supports_file_transfer: false,
-            capabilities_announced: false,
+            fence_announced: false,
+            continuous_updates_announced: false,
+            qemu_extended_keys_announced: false,
             zrle_comp: Compress::new(lvl, true),
             tight_comps: [
                 Compress::new(lvl, true),
@@ -261,10 +270,15 @@ impl ClientEncoderState {
                         let clamped = u8::try_from(raw + 256).unwrap_or(2);
                         if clamped != self.compress_level {
                             self.compress_level = clamped;
-                            let c = Compression::new(u32::from(clamped));
-                            self.zrle_comp = Compress::new(c, true);
-                            for tc in &mut self.tight_comps {
-                                *tc = Compress::new(c, true);
+                            // The viewer keeps inflating the same zlib streams, so only the
+                            // level may change. New streams would desynchronize it.
+                            let level = Compression::new(u32::from(clamped));
+                            for comp in
+                                std::iter::once(&mut self.zrle_comp).chain(&mut self.tight_comps)
+                            {
+                                if let Err(err) = comp.set_level(level) {
+                                    tracing::warn!(target: "RfbServer", %err, "Keeping previous zlib level");
+                                }
                             }
                         }
                     } else if (-32..=-23).contains(&raw) {
@@ -280,6 +294,26 @@ impl ClientEncoderState {
         }
     }
 
+    /// Appends the messages that tell the viewer `Fence` and `ContinuousUpdates` are supported.
+    ///
+    /// The protocol requires them once, right after the first `SetEncodings` that requests each
+    /// extension. Until then the viewer may not use it.
+    pub fn announce_extensions(&mut self, out: &mut BytesMut) -> Result<(), RfbError> {
+        if self.supports_fence && !self.fence_announced {
+            self.fence_announced = true;
+            ServerMessage::ServerFence {
+                flags: fence_flags::REQUEST,
+                payload: vec![0],
+            }
+            .encode(out)?;
+        }
+        if self.supports_continuous_updates && !self.continuous_updates_announced {
+            self.continuous_updates_announced = true;
+            ServerMessage::EndOfContinuousUpdates.encode(out)?;
+        }
+        Ok(())
+    }
+
     /// Selects the highest-priority supported pixel encoding for this client.
     #[must_use]
     pub fn primary_encoding(&self) -> Encoding {
@@ -291,9 +325,9 @@ impl ClientEncoderState {
 
     /// Encodes a complete `FramebufferUpdate (0)` message into `out` for `move_rects` and
     /// `dirty_rects` sourced from `fb_pixels` (`width x height`, `fb_order`).
+    /// Moves are sent as pixels when the viewer cannot apply them with `CopyRect`.
     ///
-    /// Automatically prepends capability announcement pseudo-rectangles (`Fence`,
-    /// `ContinuousUpdates`, `QemuExtendedKeyEvent`) on the very first update.
+    /// Prepends the `QemuExtendedKeyEvent` support pseudo-rectangle once.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn encode_framebuffer_update(
         &mut self,
@@ -308,41 +342,27 @@ impl ClientEncoderState {
         let mut rect_payloads = BytesMut::with_capacity(64 * 1024);
         let mut rect_count: usize = 0;
 
-        // 1. Announce server-supported P3 extensions once on first FramebufferUpdate.
-        if !self.capabilities_announced {
-            self.capabilities_announced = true;
-            if self.supports_fence {
-                write_pseudo_header(
-                    Rect::new(0, 0, 0, 0),
-                    PseudoEncoding::Fence,
-                    &mut rect_payloads,
-                );
-                rect_count += 1;
-            }
-            if self.supports_continuous_updates {
-                write_pseudo_header(
-                    Rect::new(0, 0, 0, 0),
-                    PseudoEncoding::ContinuousUpdates,
-                    &mut rect_payloads,
-                );
-                rect_count += 1;
-            }
-            if self.supports_qemu_extended_keys {
-                write_pseudo_header(
-                    Rect::new(0, 0, 0, 0),
-                    PseudoEncoding::QemuExtendedKeyEvent,
-                    &mut rect_payloads,
-                );
-                rect_count += 1;
-            }
+        // 1. Announce QEMU extended key events once.
+        if self.supports_qemu_extended_keys && !self.qemu_extended_keys_announced {
+            self.qemu_extended_keys_announced = true;
+            write_pseudo_header(
+                Rect::new(0, 0, 0, 0),
+                PseudoEncoding::QemuExtendedKeyEvent,
+                &mut rect_payloads,
+            );
+            rect_count += 1;
         }
 
         // 2. Emit CopyRect rectangles for hardware DXGI MoveRects when supported by client.
-        if self.supports_copyrect {
-            for mv in move_rects {
-                if mv.dst.is_empty() || mv.dst.validate_bounds(width, height).is_err() {
-                    continue;
-                }
+        // Moves build on each other, so a single invalid one means all are sent as pixels.
+        let use_copyrect = self.supports_copyrect
+            && move_rects.iter().all(|mv| {
+                let src = Rect::new(mv.src_x, mv.src_y, mv.dst.width, mv.dst.height);
+                mv.dst.validate_bounds(width, height).is_ok()
+                    && src.validate_bounds(width, height).is_ok()
+            });
+        if use_copyrect {
+            for mv in move_rects.iter().filter(|mv| !mv.dst.is_empty()) {
                 RectHeader {
                     rect: mv.dst,
                     encoding: EncodingId::Encoding(Encoding::CopyRect),
@@ -356,7 +376,12 @@ impl ClientEncoderState {
 
         // 3. Emit pixel rectangles using the viewer's highest-priority encoding.
         let enc = self.primary_encoding();
-        for &raw_rect in dirty_rects {
+        let moved_pixels = if use_copyrect { &[] } else { move_rects };
+        for raw_rect in moved_pixels
+            .iter()
+            .map(|mv| mv.dst)
+            .chain(dirty_rects.iter().copied())
+        {
             let Some(rect) = clamp_rect(raw_rect, width, height) else {
                 continue;
             };
@@ -981,6 +1006,108 @@ mod tests {
                 frame.as_slice(),
                 "pixel mismatch for encoding {enc:?}"
             );
+        }
+        Ok(())
+    }
+
+    /// Applies one server update to a viewer-side framebuffer and returns the rectangle count.
+    async fn apply_update(
+        wire: &[u8],
+        dispatcher: &mut Dispatcher,
+        fb: &mut FullFramePixelBuffer,
+    ) -> Result<u16, RfbError> {
+        let count = u16::from_be_bytes([wire[2], wire[3]]);
+        let mut slice = &wire[4..];
+        for _ in 0..count {
+            let hdr = RectHeader::decode(&mut slice)?;
+            dispatcher.dispatch(hdr, &mut slice, fb).await?;
+        }
+        assert_eq!(slice.len(), 0, "unread bytes after update");
+        Ok(count)
+    }
+
+    #[tokio::test]
+    async fn changing_compress_level_keeps_viewer_streams_in_sync() -> Result<(), RfbError> {
+        let (w, h) = (128u16, 96u16);
+        let pf = PixelFormat::rgba8888();
+        for enc in [Encoding::Zrle, Encoding::Tight] {
+            let mut encoder = ClientEncoderState::new(pf);
+            let mut dispatcher = Dispatcher::new();
+            let mut fb = FullFramePixelBuffer::new(w, h, pf, OutputPixelOrder::Rgba8)?;
+            let mut frame = sample_rgba_frame(w, h);
+            // Twice in a row without a frame in between, and through every level.
+            for level in [2, 6, 9, 0, 1, 0, 9, 3, 8, 4, 7, 5, 1, 6, 2] {
+                for raw in [-256 + (level + 5) % 10, -256 + level] {
+                    encoder
+                        .apply_set_encodings(&[EncodingId::Encoding(enc), EncodingId::from(raw)]);
+                }
+                assert_eq!(i32::from(encoder.compress_level), level);
+                for px in frame.as_chunks_mut::<4>().0 {
+                    px[0] = px[0].wrapping_mul(7).wrapping_add(px[1]);
+                }
+                let mut wire = BytesMut::new();
+                encoder.encode_framebuffer_update(
+                    w,
+                    h,
+                    OutputPixelOrder::Rgba8,
+                    &frame,
+                    &[],
+                    &[Rect::new(0, 0, w, h)],
+                    &mut wire,
+                )?;
+                apply_update(&wire, &mut dispatcher, &mut fb).await?;
+                assert_eq!(fb.as_bytes(), frame.as_slice(), "{enc:?} level {level}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn moved_regions_reach_viewers_with_and_without_copyrect() -> Result<(), RfbError> {
+        let (w, h) = (128u16, 96u16);
+        let pf = PixelFormat::rgba8888();
+        let before = sample_rgba_frame(w, h);
+        // Move a 32x16 block from (70, 10) to (8, 72).
+        let good = MoveRect {
+            src_x: 70,
+            src_y: 10,
+            dst: Rect::new(8, 72, 32, 16),
+        };
+        let mut after = before.clone();
+        for y in 0..16usize {
+            let from = ((10 + y) * 128 + 70) * 4;
+            let to = ((72 + y) * 128 + 8) * 4;
+            after[to..to + 32 * 4].copy_from_slice(&before[from..from + 32 * 4]);
+        }
+        let bad_source = MoveRect { src_x: 120, ..good };
+
+        for (copyrect, mv, expect_pixels) in [
+            (true, good, false),
+            (false, good, true),
+            (true, bad_source, true),
+        ] {
+            let mut encoder = ClientEncoderState::new(pf);
+            let mut encodings = vec![EncodingId::Encoding(Encoding::Raw)];
+            if copyrect {
+                encodings.push(EncodingId::Encoding(Encoding::CopyRect));
+            }
+            encoder.apply_set_encodings(&encodings);
+            let mut dispatcher = Dispatcher::new();
+            let mut fb = FullFramePixelBuffer::new(w, h, pf, OutputPixelOrder::Rgba8)?;
+
+            let mut wire = BytesMut::new();
+            let full = [Rect::new(0, 0, w, h)];
+            let order = OutputPixelOrder::Rgba8;
+            encoder.encode_framebuffer_update(w, h, order, &before, &[], &full, &mut wire)?;
+            apply_update(&wire, &mut dispatcher, &mut fb).await?;
+
+            wire.clear();
+            let sent =
+                encoder.encode_framebuffer_update(w, h, order, &after, &[mv], &[], &mut wire)?;
+            assert_eq!(sent, 1);
+            assert_eq!(wire.len() > 32 * 16 * 4, expect_pixels);
+            apply_update(&wire, &mut dispatcher, &mut fb).await?;
+            assert_eq!(fb.as_bytes(), after.as_slice());
         }
         Ok(())
     }

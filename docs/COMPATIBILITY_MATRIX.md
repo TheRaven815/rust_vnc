@@ -6,7 +6,7 @@
 |---|---|---|---|---|
 | **RealVNC Server** | RFB 3.8 (downgrades cleanly from 5.x/6.x) | `RA256 (129)`, `RA2 (5)`, `VeNCrypt (19)` | `Tight`, `ZRLE`, `TRLE`, `Hextile`, `CopyRect`, `Raw` | Wire-verified against live server (`docs/RA2_RA256_PROTOCOL.md`) |
 | **WayVNC** (wlroots / Raspberry Pi) | RFB 3.8 | `VeNCrypt (19)` TLS, `RA256`, `VncAuth`, `None` | `Tight` + JPEG, `ZRLE`, `Hextile`, `Raw` | Live-verified on LAN |
-| **TigerVNC (`Xvnc` / `x0vncserver`)** | RFB 3.8 | `VeNCrypt (19)` (`TLS*`, `X509*`), `RA2/RA256`, `VncAuth` | `Tight`, `ZRLE`, `TRLE`, `Hextile`, `CopyRect`, `Raw` | Full `ExtendedDesktopSize`, `Fence`, `ContinuousUpdates`, `ExtendedClipboard` |
+| **TigerVNC (`Xvnc` / `x0vncserver`)** | RFB 3.8 | `VeNCrypt (19)` (`TLS*`, `X509*`), `RA2/RA256`, `VncAuth` | `Tight`, `ZRLE`, `Hextile`, `CopyRect`, `Raw` | Full `ExtendedDesktopSize`, `Fence`, `ContinuousUpdates`, `ExtendedClipboard` |
 | **TightVNC** | RFB 3.8 | `VncAuth (2)`, `None (1)` | `Tight` + JPEG, `Hextile`, `CopyRect`, `RRE`, `Raw` | Pure-Rust `zune-jpeg` + 4-stream `zlib-rs` |
 | **x11vnc** | RFB 3.8 | `VeNCrypt`, `VncAuth`, `None` | `Tight`, `ZRLE`, `Zlib`, `Hextile`, `CopyRect`, `Raw` | Supports legacy `ClientCutText` / `ServerCutText` |
 | **QEMU VNC** | RFB 3.8 | `VeNCrypt` TLS/X.509, `VncAuth`, `None` | `Tight`, `ZRLE`, `Hextile`, `Raw` | Supports `QEMU Extended Key (-258)`, `LED State (-261)`, `QEMU Audio (-259)` |
@@ -27,7 +27,7 @@
 - [x] `RRE (2)`
 - [x] `Hextile (5)` (all subencoding flags)
 - [x] `Zlib (6)` (persistent session zlib stream + decompression-bomb cap)
-- [x] `TRLE (15)` and `ZRLE (16)` (64×64 tiles, 3-byte `CPIXEL`, Solid/Raw/Packed Palette/Plain RLE/Palette RLE)
+- [x] `TRLE (15)` (16×16 tiles) and `ZRLE (16)` (64×64 tiles, both with 3-byte `CPIXEL`, Solid/Raw/Packed Palette/Plain RLE/Palette RLE)
 - [x] `Tight (7)` (4 zlib streams, Fill/Basic/JPEG, Copy/Palette/Gradient filters, `zune-jpeg`)
 - [x] `JPEG (21)` standalone JPEG + `VideoDecoder` trait ready for optional `--features h264`
 

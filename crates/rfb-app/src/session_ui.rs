@@ -122,6 +122,18 @@ pub fn render_session_view(
                     }
                 });
             });
+    } else if session.closed_reason.is_some()
+        && let Some(ref note) = session.status_note
+    {
+        egui::Panel::top(format!("closed_banner_{}", session.id))
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.warning_soft)
+                    .inner_margin(egui::Margin::symmetric(8, 3)),
+            )
+            .show(root_ui, |ui| {
+                ui.label(egui::RichText::new(note).size(12.0).color(palette.warning));
+            });
     }
 
     // 2. Session Control Toolbar:
@@ -1932,6 +1944,54 @@ fn render_file_manager_window(
             if let Some(ref msg) = session.file_manager.status_message {
                 ui.label(egui::RichText::new(msg).color(palette.warning));
             }
+            if let Some(pending) = &session.file_manager.pending_overwrite {
+                let path = pending.local_path.display().to_string();
+                let mut confirm = None;
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "{} {}",
+                            t(
+                                locale,
+                                "Bu dosya zaten var. Üzerine yazılsın mı?",
+                                "This file already exists. Replace it?",
+                            ),
+                            pending.name
+                        ))
+                        .color(palette.warning),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(path);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            danger_button(palette, t(locale, "Üzerine yaz", "Replace"))
+                                .min_size(egui::vec2(0.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        confirm = Some(true);
+                    }
+                    if ui
+                        .add(
+                            secondary_button(palette, t(locale, "Vazgeç", "Cancel"))
+                                .min_size(egui::vec2(0.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        confirm = Some(false);
+                    }
+                });
+                match confirm {
+                    Some(true) => match session.file_manager.confirm_overwrite() {
+                        Ok(pkt) => actions.extra_inputs.extend(pkt),
+                        Err(e) => session.file_manager.status_message = Some(e),
+                    },
+                    Some(false) => session.file_manager.pending_overwrite = None,
+                    None => {}
+                }
+            }
             ui.separator();
 
             // Both panes share the remaining space, even when one directory is empty.
@@ -2045,11 +2105,10 @@ fn render_file_manager_window(
                 {
                     upload_path.clone_from(&session.file_manager.selected_local);
                 }
-                if let Some(p) = upload_path {
-                    match session.file_manager.enqueue_upload(&p) {
-                        Ok(pkts) => actions.extra_inputs.extend(pkts),
-                        Err(e) => session.file_manager.status_message = Some(e),
-                    }
+                if let Some(p) = upload_path
+                    && let Err(e) = session.file_manager.enqueue_upload(&p)
+                {
+                    session.file_manager.status_message = Some(e);
                 }
 
                 // Right Pane: Remote Filesystem
@@ -2221,7 +2280,7 @@ fn render_file_manager_window(
                 });
                 if let Some(ent) = download_entry {
                     match session.file_manager.enqueue_download(&ent) {
-                        Ok(pkt) => actions.extra_inputs.push(pkt),
+                        Ok(pkt) => actions.extra_inputs.extend(pkt),
                         Err(e) => session.file_manager.status_message = Some(e),
                     }
                 }
@@ -2237,7 +2296,6 @@ fn render_file_manager_window(
                         .color(palette.text_primary),
                 );
                 let mut cancel_id = None;
-                let mut resume_id = None;
                 for item in &mut session.file_manager.transfers {
                     ui.horizontal_wrapped(|ui| {
                         let arrow = match item.direction {
@@ -2286,8 +2344,26 @@ fn render_file_manager_window(
                                     .clicked()
                                 {
                                     item.status = TransferStatus::Active;
-                                    resume_id = Some(item.id);
                                 }
+                                if ui
+                                    .add(
+                                        danger_button(palette, t(locale, "İptal", "Cancel"))
+                                            .min_size(egui::vec2(0.0, 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    cancel_id = Some(item.id);
+                                }
+                            }
+                            TransferStatus::AwaitingConfirmation => {
+                                ui.label(
+                                    egui::RichText::new(t(
+                                        locale,
+                                        "Sunucu onayı bekleniyor",
+                                        "Waiting for server confirmation",
+                                    ))
+                                    .color(palette.text_muted),
+                                );
                                 if ui
                                     .add(
                                         danger_button(palette, t(locale, "İptal", "Cancel"))
@@ -2327,11 +2403,6 @@ fn render_file_manager_window(
                     actions
                         .extra_inputs
                         .push(session.file_manager.cancel_transfer(id));
-                }
-                if let Some(id) = resume_id
-                    && let Ok(Some(pkt)) = session.file_manager.pump_upload_chunk(id)
-                {
-                    actions.extra_inputs.push(pkt);
                 }
             }
         });
@@ -2568,6 +2639,58 @@ fn render_print_queue_modal(
     }
 }
 
+/// Sanitizes untrusted server-supplied text (such as redirect hostnames or X.509 subjects)
+/// for safe UI display: strips control characters, line breaks, Unicode bidi overrides/marks,
+/// and zero-width format characters, and bounds the displayed length.
+#[must_use]
+pub fn sanitize_server_display_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut truncated = false;
+    for ch in raw.chars() {
+        if is_unsafe_display_char(ch) {
+            continue;
+        }
+        if count >= max_chars {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    if truncated {
+        out.push('…');
+    }
+    out.trim().to_owned()
+}
+
+fn is_unsafe_display_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Formats a server-supplied redirect `(host, port)` safely for UI display.
+#[must_use]
+pub fn format_redirect_target_display(host: &str, port: u16) -> String {
+    let clean = sanitize_server_display_text(host, 128);
+    if clean.is_empty() {
+        return String::new();
+    }
+    if clean.contains(':') && !clean.starts_with('[') {
+        format!("[{clean}]:{port}")
+    } else {
+        format!("{clean}:{port}")
+    }
+}
+
 fn render_redirect_confirm_modal(
     ctx: &egui::Context,
     session: &mut SessionTab,
@@ -2578,33 +2701,59 @@ fn render_redirect_confirm_modal(
     let Some(redir) = session.pending_redirect.clone() else {
         return;
     };
+    let display_target = format_redirect_target_display(&redir.host, redir.port);
+    let clean_host = sanitize_server_display_text(&redir.host, 253);
+    let clean_subject = sanitize_server_display_text(&redir.x509_subject, 160);
+    let can_redirect = !clean_host.is_empty() && redir.port > 0;
+
     let ((), escape) = show_compact_modal(
         ctx,
         &format!("redirect_confirm_{}", session.id),
-        440.0,
+        460.0,
         egui::Stroke::new(1.5_f32, palette.accent),
         palette,
         |ui| {
             ui.label(
+                egui::RichText::new(t(locale, "Sunucu Yönlendirmesi", "Server Redirect Request"))
+                    .size(15.0)
+                    .strong()
+                    .color(palette.text_primary),
+            );
+            ui.add_space(6.0);
+            ui.label(
                 egui::RichText::new(t(
                     locale,
-                    "Sunucu Yönlendirmesi (ClientRedirect)",
-                    "Server Redirect Request",
+                    "Bağlı olduğunuz sunucu sizi başka bir adrese yönlendirmek istiyor. Mevcut oturumun parolası yeni sunucuya gönderilmez; yeni sunucu için parola yeniden sorulacaktır.",
+                    "This server wants to send the viewer to another address. Your current password will not be sent to the new server; you will be asked for a password again if needed.",
                 ))
-                .size(15.0)
-                .strong()
-                .color(palette.text_primary),
+                .size(12.5)
+                .color(palette.text_secondary),
             );
             ui.add_space(8.0);
-            ui.label(format!(
-                "{} {}:{}",
-                t(locale, "Yeni hedef:", "New target:"),
-                redir.host,
-                redir.port
-            ));
-            if !redir.x509_subject.is_empty() {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    egui::RichText::new(format!("X.509: {}", redir.x509_subject))
+                    egui::RichText::new(t(locale, "Yeni adres:", "New address:"))
+                        .size(12.5)
+                        .color(palette.text_secondary),
+                );
+                let shown = if display_target.is_empty() {
+                    t(locale, "(geçersiz adres)", "(invalid address)").to_owned()
+                } else {
+                    display_target.clone()
+                };
+                ui.label(
+                    egui::RichText::new(shown)
+                        .monospace()
+                        .strong()
+                        .size(13.0)
+                        .color(palette.text_primary),
+                );
+            });
+            if !clean_subject.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!("X.509: {clean_subject}"))
+                        .monospace()
                         .size(12.0)
                         .color(palette.text_secondary),
                 );
@@ -2612,13 +2761,14 @@ fn render_redirect_confirm_modal(
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if ui
-                    .add(
+                    .add_enabled(
+                        can_redirect,
                         primary_button(palette, t(locale, "Yönlendir", "Redirect"))
                             .min_size(egui::vec2(104.0, 30.0)),
                     )
                     .clicked()
                 {
-                    actions.accept_redirect = Some((redir.host.clone(), redir.port));
+                    actions.accept_redirect = Some((clean_host.clone(), redir.port));
                     session.pending_redirect = None;
                 }
                 if ui

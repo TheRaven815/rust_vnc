@@ -194,7 +194,7 @@ rust_vnc/
 
 #### P3.1 — Yüksek Sıkıştırmalı Encoding'ler (`rfb-decode`, Varsayılan Saf Rust)
 - [x] **P3.1.1 — Kalıcı Zlib Akışı ve `ZlibDecoder (6)`:** Oturum boyunca tek `flate2::Decompress` (`zlib-rs` saf Rust backend) bağlamını koruyan akış + decompression-bomb üst limiti.
-- [x] **P3.1.2 — `TRLEDecoder (15)` ve `ZRLEDecoder (16)`:** 64×64 tile, `CPIXEL` (24-bit sıkıştırılmış true-color!) desteği, tüm subencoding tipleri (Raw, Solid, Packed Palette 2/4/16 renk, Plain RLE, Palette RLE) ve sıkı sınır denetimleri.
+- [x] **P3.1.2 — `TRLEDecoder (15)` ve `ZRLEDecoder (16)`:** TRLE için 16×16, ZRLE için 64×64 tile, `CPIXEL` (24-bit sıkıştırılmış true-color!) desteği, tüm subencoding tipleri (Raw, Solid, Packed Palette 2/4/16 renk, Plain RLE, Palette RLE) ve sıkı sınır denetimleri.
 - [x] **P3.1.3 — `TightDecoder (7)` + `JPEG` Desteği:** 4 bağımsız zlib stream'i, Basic/Fill/JPEG alt modları, Copy/Palette/Gradient filtreleri ve saf Rust JPEG çözme (`zune-jpeg` / `jpeg-decoder`; opsiyonel `--features turbojpeg` hızlandırıcı); `-23..-32` JPEG kalite ve `-247..-256` sıkıştırma seviyesi pseudo-encoding'leri.
 - [x] **P3.1.4 — `JpegDecoder (21)` (Standalone JPEG) ve Video Codec Hazırlığı:** `VideoDecoder` trait soyutlaması; ileride opsiyonel `--features h264` (`20` / `50`) eklemeye hazır arayüz.
 
@@ -320,7 +320,7 @@ rust_vnc/
   - `.vnc` ve imzalı `.pkg` config parser'ları (`rfb-config` — `fuzz/fuzz_targets/fuzz_rfb_config.rs` + `crates/rfb-config/tests/fuzz_corpus.rs` + `.github/workflows/fuzz.yml`)
 - [x] **P7.2 — İşletim Sistemi Süreç Sertleştirme (Process Mitigation):**
   - **Windows:** `SetProcessMitigationPolicy` (DEP, ASLR, `ExtensionPointDisable`, `ImageLoadPolicy`, uyumluysa `DynamicCode`) + GPO/config/env/CLI üzerinden acil opt-out anahtarı (`RestrictedMode`, `RUSTVNC_DISABLE_MITIGATIONS`, `--no-mitigations`).
-  - **Linux:** `PR_SET_DUMPABLE=0`, `PR_SET_NO_NEW_PRIVS`, Landlock dosya sistemi kısıtlaması ve `seccomp-bpf` denylist (`crates/rfb-hardening`).
+  - **Linux:** `PR_SET_DUMPABLE=0`, `PR_SET_NO_NEW_PRIVS`, `seccomp-bpf` denylist ve isteğe bağlı Landlock dosya sistemi kısıtlaması (`FilesystemSandbox`, varsayılan kapalı) (`crates/rfb-hardening`).
 - [x] **P7.3 — Performans Benchmark ve Profilleme (`criterion` + `tracy`/`tokio-console`):**
   - `rfb-framebuffer` (`fb_bench`) ve `rfb-decode` (`decode_bench`) Criterion benchmark'ları yazıldı ve ölçüldü; `ColorConverter` fast-path (`SwapRb32` + `RGB565` LUT) ile 1080p dönüşüm süresi %73–%87 hızlandırıldı (`docs/PERFORMANCE_BENCHMARKS.md`).
 - [x] **P7.4 — Kurulum Paketleri ve Platform Manifestleri:**

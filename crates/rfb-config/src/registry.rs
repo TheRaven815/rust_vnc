@@ -215,11 +215,21 @@ impl ConfigRegistry {
                 "RestrictedMode",
                 ParamSpec {
                     kind: ConfigKind::Bool,
-                    description: "Enable OS process mitigations (Windows SetProcessMitigationPolicy / Linux Landlock+seccomp)",
+                    description: "Enable OS process mitigations (Windows SetProcessMitigationPolicy / Linux seccomp)",
                     int_range: None,
                     allowed_strings: None,
                 },
                 ConfigValue::Bool(true),
+            ),
+            (
+                "FilesystemSandbox",
+                ParamSpec {
+                    kind: ConfigKind::Bool,
+                    description: "Limit file access to the application's own folders (Linux Landlock; needs RestrictedMode)",
+                    int_range: None,
+                    allowed_strings: None,
+                },
+                ConfigValue::Bool(false),
             ),
             (
                 "CheckUpdatesOnStartup",

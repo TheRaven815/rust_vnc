@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod credentials;
 pub mod diagnostics;
 pub mod error;
 pub mod pkg;
@@ -13,6 +14,11 @@ pub mod thumbnail;
 pub mod updater;
 pub mod vnc_file;
 
+pub use credentials::{
+    ConnectCredentialLookup, CredentialManager, MigrationFailure, MigrationReport,
+    SETTING_KEYRING_HAS_SAVED, SETTING_SECRET_BACKEND, SETTING_VAULT_TIMEOUT_SECS, SecretBackend,
+    account_key, canonical_host_port, legacy_account_keys, normalize_host, parse_stored_host_port,
+};
 pub use diagnostics::{
     DiagnosticsBundleInput, REDACTED_PLACEHOLDER, build_redacted_diagnostics_zip,
     redact_sensitive_text, write_redacted_diagnostics_zip,
@@ -22,9 +28,16 @@ pub use pkg::{SignatureAlgorithm, SignedConfigPackage};
 pub use registry::{
     ConfigEntry, ConfigKind, ConfigPriority, ConfigRegistry, ConfigValue, ParamSpec,
 };
-pub use secrets::{MasterPasswordVault, OsKeyringStore, SecretStore};
+pub use secrets::{
+    Argon2Params, DEFAULT_ARGON2_M_KIB, DEFAULT_ARGON2_P_COST, DEFAULT_ARGON2_T_COST,
+    MAX_ARGON2_M_KIB, MAX_ARGON2_P_COST, MAX_ARGON2_T_COST, MAX_VAULT_CIPHERTEXT_B64_LEN,
+    MAX_VAULT_FILE_BYTES, MIN_ARGON2_M_KIB, MIN_ARGON2_P_COST, MIN_ARGON2_T_COST,
+    MIN_MASTER_PASSWORD_CHARS, MasterPasswordVault, OsKeyringStore, PreparedPasswordChange,
+    PreparedVaultInit, SecretStore, UnlockedVaultData,
+};
 pub use storage::{
-    AppPaths, AppStore, BookmarkEntry, RecentEntry, TofuIdentityRecord, WindowPlacement,
+    AppPaths, AppStore, BookmarkEntry, RecentEntry, TofuIdentityRecord, UnencryptedApprovalRecord,
+    WindowPlacement,
 };
 pub use thumbnail::{decode_rgba_png, encode_rgba_png, encode_rgba_thumbnail_png};
 pub use updater::{
@@ -176,6 +189,31 @@ mod tests {
         assert!(!store.is_unencrypted_allowed("192.0.2.10:5900")?);
         store.allow_unencrypted("192.0.2.10:5900")?;
         assert!(store.is_unencrypted_allowed("192.0.2.10:5900")?);
+        assert_eq!(store.list_unencrypted_approvals()?.len(), 1);
+        assert!(store.delete_unencrypted_approval("192.0.2.10:5900")?);
+        assert!(!store.is_unencrypted_allowed("192.0.2.10:5900")?);
+        assert_eq!(store.list_unencrypted_approvals()?, []);
+
+        // RSA identity alone does NOT prove prior encryption, while X.509 or encrypted_hosts does.
+        assert!(!store.has_encrypted_host("192.0.2.10:5900")?);
+        store.record_encrypted_host("192.0.2.10:5900")?;
+        assert!(store.has_encrypted_host("192.0.2.10:5900")?);
+        assert!(store.delete_tofu_identity("192.0.2.10:5900", "rsa")?);
+        assert!(
+            !store.has_encrypted_host("192.0.2.10:5900")?,
+            "removing the server's last identity clears encrypted-session evidence"
+        );
+
+        // Legacy X.509 row counts as encrypted evidence even without an encrypted_hosts row.
+        store.save_tofu_fingerprint(
+            "legacy.example:5900",
+            "x509",
+            "11:22:33",
+            "amber-anchor-atlas-aurora-badger-beacon",
+        )?;
+        assert!(store.has_encrypted_host("legacy.example:5900")?);
+        assert!(store.delete_tofu_identity("legacy.example:5900", "x509")?);
+        assert!(!store.has_encrypted_host("legacy.example:5900")?);
 
         assert_eq!(store.get_setting("locale")?, None);
         store.set_setting("locale", "en_US")?;

@@ -491,8 +491,20 @@ async fn mock_rfb38_p3_extensions_pipeline_clipboard_and_flow_control() -> Resul
             let _ = read_client_msg(&mut s).await?;
         }
 
-        // Send FramebufferUpdate announcing P3 pseudo-encodings + Tight Fill rect + LastRect
+        // Fence and ContinuousUpdates support is announced with messages, as TigerVNC does.
         let mut upd = BytesMut::new();
+        for msg in [
+            ServerMessage::ServerFence {
+                flags: fence_flags::REQUEST,
+                payload: vec![0],
+            },
+            ServerMessage::EndOfContinuousUpdates,
+        ] {
+            msg.encode(&mut upd)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+        }
+
+        // Send FramebufferUpdate announcing P3 pseudo-encodings + Tight Fill rect + LastRect
         ServerMessage::FramebufferUpdate {
             number_of_rectangles: 0xFFFF, // terminated by LastRect (-224)
         }
@@ -525,10 +537,8 @@ async fn mock_rfb38_p3_extensions_pipeline_clipboard_and_flow_control() -> Resul
         }
         .encode(&mut upd);
 
-        // 3. Fence (-312), ContinuousUpdates (-313), QEMU ExtKey (-258), ExtMouse (-316)
+        // 3. QEMU ExtKey (-258), ExtMouse (-316)
         for pseudo in [
-            PseudoEncoding::Fence,
-            PseudoEncoding::ContinuousUpdates,
             PseudoEncoding::QemuExtendedKeyEvent,
             PseudoEncoding::ExtendedMouseButtons,
         ] {
@@ -583,11 +593,12 @@ async fn mock_rfb38_p3_extensions_pipeline_clipboard_and_flow_control() -> Resul
         s.write_all(&upd).await?;
         s.flush().await?;
 
-        // Collect client replies: EnableContinuousUpdates(x2), ClientFence reply,
+        // Collect client replies: ClientFence replies (x2), EnableContinuousUpdates and the full
+        // refresh after the resize,
         // ExtendedCutText CAPS reply, SetDesktopSize, QemuExtendedKeyEvent,
         // ExtendedPointerEvent, ExtendedCutText PROVIDE, and KeyEvent pairs from TypeText.
         let mut received = Vec::new();
-        for _ in 0..10 {
+        for _ in 0..11 {
             match read_client_msg(&mut s).await {
                 Ok(m) => received.push(m),
                 Err(_) => break,
@@ -683,10 +694,18 @@ async fn mock_rfb38_p3_extensions_pipeline_clipboard_and_flow_control() -> Resul
         .await
         .map_err(|e| RfbError::ProtocolViolation(e.to_string()))??;
 
-    assert!(received.iter().any(|m| matches!(
-        m,
-        ClientMessage::EnableContinuousUpdates { enable: true, .. }
-    )));
+    // Streaming is enabled once, after the first update and with the size it announced.
+    let streaming: Vec<_> = received
+        .iter()
+        .filter(|m| matches!(m, ClientMessage::EnableContinuousUpdates { .. }))
+        .collect();
+    assert_eq!(
+        streaming,
+        [&ClientMessage::EnableContinuousUpdates {
+            enable: true,
+            rect: Rect::new(0, 0, 8, 6),
+        }]
+    );
     assert!(received.iter().any(|m| matches!(
         m,
         ClientMessage::ClientFence { flags, payload }
@@ -1003,5 +1022,84 @@ async fn mock_rfb38_drops_unnegotiated_file_transfer_without_disconnecting() -> 
 
     let _ = handle.input_tx.send(SessionInput::Disconnect).await;
     let _ = handle.task.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pixel_format_changes_while_streaming_use_a_single_barrier() -> Result<(), RfbError> {
+    use rfb_decode::QualityMode;
+
+    let (client_io, mut s) = tokio::io::duplex(32 * 1024);
+    let encode = |msg: ServerMessage| -> Result<BytesMut, RfbError> {
+        let mut out = BytesMut::new();
+        msg.encode(&mut out)?;
+        Ok(out)
+    };
+
+    let client = tokio::spawn(connect_with_stream(
+        BoxedStream::new(client_io, "duplex-cu"),
+        SessionConfig::new("mock-cu:5900"),
+    ));
+    s.write_all(RFB_38_BANNER).await?;
+    s.read_exact(&mut [0u8; 12]).await?;
+    s.write_all(&[1, 1]).await?;
+    let _chosen = s.read_u8().await?;
+    s.write_all(&0u32.to_be_bytes()).await?;
+    let _shared = s.read_u8().await?;
+    let mut init = BytesMut::from(&[0u8, 4, 0, 4][..]);
+    PixelFormat::rgba8888().encode(&mut init);
+    init.extend_from_slice(&[0, 0, 0, 1, b'x']);
+    s.write_all(&init).await?;
+    // SetPixelFormat, SetEncodings, initial FramebufferUpdateRequest
+    for _ in 0..3 {
+        let _ = read_client_msg(&mut s).await?;
+    }
+    let handle = client
+        .await
+        .map_err(|e| RfbError::ProtocolViolation(e.to_string()))??;
+
+    // The announcement alone starts nothing. The first update does.
+    s.write_all(&encode(ServerMessage::EndOfContinuousUpdates)?)
+        .await?;
+    s.write_all(&encode(ServerMessage::FramebufferUpdate {
+        number_of_rectangles: 0,
+    })?)
+    .await?;
+    let rect = Rect::new(0, 0, 4, 4);
+    let start = ClientMessage::EnableContinuousUpdates { enable: true, rect };
+    assert_eq!(read_client_msg(&mut s).await?, start);
+
+    // Three changes arrive before the server confirms the first pause.
+    for mode in [QualityMode::Low, QualityMode::High, QualityMode::Low] {
+        let _ = handle
+            .input_tx
+            .send(SessionInput::SetQualityMode(mode))
+            .await;
+    }
+    let mut pauses = 0;
+    let mut encodings = 0;
+    while encodings < 3 || pauses < 1 {
+        match read_client_msg(&mut s).await? {
+            ClientMessage::SetEncodings(_) => encodings += 1,
+            ClientMessage::EnableContinuousUpdates { enable: false, .. } => pauses += 1,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    s.write_all(&encode(ServerMessage::EndOfContinuousUpdates)?)
+        .await?;
+    let ClientMessage::SetPixelFormat(pf) = read_client_msg(&mut s).await? else {
+        panic!("the switch must directly follow the confirmation");
+    };
+    assert_eq!(pf.bits_per_pixel, 16, "the last requested mode wins");
+    assert_eq!(read_client_msg(&mut s).await?, start);
+    assert_eq!(
+        read_client_msg(&mut s).await?,
+        ClientMessage::FramebufferUpdateRequest {
+            incremental: false,
+            rect,
+        }
+    );
+    handle.cancel.cancel();
     Ok(())
 }

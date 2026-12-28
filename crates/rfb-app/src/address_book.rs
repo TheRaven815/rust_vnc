@@ -1,14 +1,23 @@
 //! Terminal board: direct connection, device directory, discovery and local hosting.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 
-use rfb_config::{BookmarkEntry, RecentEntry};
+use rfb_config::{BookmarkEntry, RecentEntry, SecretBackend};
 use rfb_core::branding;
 use rfb_crypto::EncryptionLevel;
 use rfb_decode::QualityMode;
 use rfb_transport::DiscoveredServer;
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::dialogs::{paint_hairline, show_compact_modal};
+use crate::dialogs::{
+    clear_password_edit_state, paint_hairline, secret_backend_label, show_compact_modal,
+};
+
+/// Stable egui widget ID for the quick-connect password field.
+pub const QUICK_PASSWORD_EDIT_ID: &str = "quick_connect_password_edit";
+/// Stable egui widget ID for the bookmark editor password field.
+pub const BOOKMARK_PASSWORD_EDIT_ID: &str = "bookmark_editor_password_edit";
 use crate::i18n::{Locale, TextKey, encryption_label, quality_label, scaling_label, t, tr};
 use crate::inbound_ui::{InboundPanelActions, InboundServerState, render_inbound_panel};
 use crate::session_state::ScalingMode;
@@ -62,7 +71,7 @@ pub enum SortOrder {
 }
 
 /// State of the Bookmark Properties modal (Create / Edit).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct BookmarkEditorState {
     /// Existing bookmark ID (empty -> generate on save).
@@ -75,9 +84,9 @@ pub struct BookmarkEditorState {
     pub port_text: String,
     /// Optional username.
     pub username: String,
-    /// Optional password to store in OS Keyring.
-    pub password: String,
-    /// Save password in OS Keyring flag.
+    /// Optional password to store in the active credential store (zeroized on drop; redacted in `Debug`).
+    pub password: Zeroizing<String>,
+    /// Save password in the active credential store flag.
     pub save_password_in_keyring: bool,
     /// Comma-separated labels / folders.
     pub labels: String,
@@ -97,6 +106,28 @@ pub struct BookmarkEditorState {
     pub favorite: bool,
 }
 
+impl fmt::Debug for BookmarkEditorState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BookmarkEditorState")
+            .field("id", &self.id)
+            .field("friendly_name", &self.friendly_name)
+            .field("host", &self.host)
+            .field("port_text", &self.port_text)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("save_password_in_keyring", &self.save_password_in_keyring)
+            .field("labels", &self.labels)
+            .field("scope", &self.scope)
+            .field("encryption", &self.encryption)
+            .field("quality", &self.quality)
+            .field("scaling", &self.scaling)
+            .field("view_only", &self.view_only)
+            .field("shared", &self.shared)
+            .field("favorite", &self.favorite)
+            .finish()
+    }
+}
+
 impl BookmarkEditorState {
     /// Creates an empty modal pre-populated with `target` if provided.
     #[must_use]
@@ -108,7 +139,7 @@ impl BookmarkEditorState {
             host,
             port_text: port.to_string(),
             username: String::new(),
-            password: String::new(),
+            password: Zeroizing::new(String::new()),
             save_password_in_keyring: false,
             labels: String::new(),
             scope: "Local".to_owned(),
@@ -136,7 +167,7 @@ impl BookmarkEditorState {
             host: bm.host.clone(),
             port_text: bm.port.to_string(),
             username: bm.username.clone().unwrap_or_default(),
-            password: String::new(),
+            password: Zeroizing::new(String::new()),
             save_password_in_keyring: false,
             labels: bm.labels.clone(),
             scope: if bm.scope.is_empty() {
@@ -252,7 +283,7 @@ impl Default for AddressBookState {
 }
 
 /// Actions emitted by one frame of the Address Book UI.
-#[derive(Debug, Default)]
+#[derive(Default)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct AddressBookActions {
     /// Connect using the Direct Connection bar (`direct_target`) + quick form options.
@@ -261,11 +292,11 @@ pub struct AddressBookActions {
     pub connect_bookmark: Option<BookmarkEntry>,
     /// Connect directly to a recent or mDNS target `(target, optional_username)`.
     pub connect_target: Option<(String, Option<String>)>,
-    /// Save a created or edited bookmark `(entry, optional_new_password_for_keyring)`.
-    pub save_bookmark: Option<(BookmarkEntry, Option<String>)>,
+    /// Save a created or edited bookmark `(entry, optional_new_password_for_store)`.
+    pub save_bookmark: Option<(BookmarkEntry, Option<Zeroizing<String>>)>,
     /// Toggle favorite flag on a bookmark ID.
     pub toggle_favorite: Option<String>,
-    /// Delete bookmark (and optionally forget stored keyring password).
+    /// Delete bookmark (and optionally forget stored password).
     pub delete_bookmark: Option<(String, bool)>,
     /// Export bookmark as a `.vnc` file into the user's config folder.
     pub export_vnc_file: Option<BookmarkEntry>,
@@ -283,6 +314,33 @@ pub struct AddressBookActions {
     pub open_update_modal: bool,
     /// Actions emitted by the embedded Inbound Server panel ("This Device").
     pub inbound: InboundPanelActions,
+}
+
+impl fmt::Debug for AddressBookActions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AddressBookActions")
+            .field("connect_direct", &self.connect_direct)
+            .field("connect_bookmark", &self.connect_bookmark)
+            .field("connect_target", &self.connect_target)
+            .field(
+                "save_bookmark",
+                &self
+                    .save_bookmark
+                    .as_ref()
+                    .map(|(bm, pw)| (bm, pw.as_ref().map(|_| "[REDACTED]"))),
+            )
+            .field("toggle_favorite", &self.toggle_favorite)
+            .field("delete_bookmark", &self.delete_bookmark)
+            .field("export_vnc_file", &self.export_vnc_file)
+            .field("toggle_listen", &self.toggle_listen)
+            .field("scan_mdns", &self.scan_mdns)
+            .field("cycle_theme", &self.cycle_theme)
+            .field("open_settings", &self.open_settings)
+            .field("open_about", &self.open_about)
+            .field("open_update_modal", &self.open_update_modal)
+            .field("inbound", &self.inbound)
+            .finish()
+    }
 }
 
 /// Read-only view data passed into [`render_address_book`].
@@ -309,6 +367,9 @@ pub struct AddressBookView<'a> {
     pub last_error: Option<&'a str>,
     /// Informational status banner.
     pub info_note: Option<&'a str>,
+    /// Active password storage backend when saving passwords is enabled (`None` if disabled by
+    /// `RememberPasswords = false`).
+    pub password_save_backend: Option<SecretBackend>,
     /// Active UI locale.
     pub locale: Locale,
     /// Active theme preference.
@@ -779,7 +840,8 @@ fn render_connection_details(
                     quick_field(ui, 280.0, t(loc, "Parola:", "Password:"), |ui| {
                         ui.add_sized(
                             [136.0, 26.0],
-                            egui::TextEdit::singleline(&mut quick_form.password)
+                            egui::TextEdit::singleline(&mut *quick_form.password)
+                                .id(egui::Id::unique(QUICK_PASSWORD_EDIT_ID))
                                 .password(!*show_password)
                                 .align(egui::Align2::LEFT_CENTER)
                                 .margin(egui::Margin::symmetric(8, 3)),
@@ -796,10 +858,16 @@ fn render_connection_details(
                             *show_password = !*show_password;
                         }
                     });
-                    ui.checkbox(
-                        &mut quick_form.remember_password,
-                        t(loc, "Keyring'e kaydet", "Save to Keyring"),
-                    );
+                    if let Some(backend) = view.password_save_backend {
+                        let backend_name = secret_backend_label(loc, backend);
+                        let save_lbl = match loc {
+                            Locale::Tr => format!("Parolayı kaydet ({backend_name})"),
+                            Locale::En => format!("Save password ({backend_name})"),
+                        };
+                        ui.checkbox(&mut quick_form.remember_password, save_lbl);
+                    } else {
+                        quick_form.remember_password = false;
+                    }
                     ui.checkbox(&mut quick_form.shared, t(loc, "Paylaşımlı", "Shared"));
                     ui.checkbox(
                         &mut quick_form.view_only,
@@ -2022,13 +2090,24 @@ fn render_bookmark_editor_modal(
                         egui::RichText::new(t(loc, "Yeni Parola:", "New Password:"))
                             .color(pal.text_secondary),
                     );
-                    ui.add_sized(
-                        field,
-                        egui::TextEdit::singleline(&mut ed.password)
+                    let pw_hint = if let Some(backend) = view.password_save_backend {
+                        let backend_name = secret_backend_label(loc, backend);
+                        match loc {
+                            Locale::Tr => format!("(opsiyonel — {backend_name})"),
+                            Locale::En => format!("(optional — {backend_name})"),
+                        }
+                    } else {
+                        t(loc, "(parola kaydetme kapalı)", "(saving disabled)").to_owned()
+                    };
+                    ui.add_enabled(
+                        view.password_save_backend.is_some(),
+                        egui::TextEdit::singleline(&mut *ed.password)
+                            .id(egui::Id::unique(BOOKMARK_PASSWORD_EDIT_ID))
                             .password(true)
+                            .desired_width(field[0])
                             .align(egui::Align2::LEFT_CENTER)
                             .margin(egui::Margin::symmetric(8, 4))
-                            .hint_text(t(loc, "(opsiyonel — Keyring)", "(optional — Keyring)")),
+                            .hint_text(pw_hint),
                     );
                     ui.end_row();
 
@@ -2142,9 +2221,16 @@ fn render_bookmark_editor_modal(
                         )
                         .clicked()
                     {
-                        let pw = if ed.save_password_in_keyring && !ed.password.is_empty() {
-                            Some(ed.password.clone())
+                        let pw = if view.password_save_backend.is_some()
+                            && ed.save_password_in_keyring
+                            && !ed.password.is_empty()
+                        {
+                            Some(std::mem::replace(
+                                &mut ed.password,
+                                Zeroizing::new(String::new()),
+                            ))
                         } else {
+                            ed.password.zeroize();
                             None
                         };
                         actions.save_bookmark = Some((ed.to_bookmark(), pw));
@@ -2157,6 +2243,7 @@ fn render_bookmark_editor_modal(
                         )
                         .clicked()
                     {
+                        ed.password.zeroize();
                         *keep_open = false;
                     }
                 });
@@ -2164,7 +2251,12 @@ fn render_bookmark_editor_modal(
         },
     );
     if escape {
+        ed.password.zeroize();
         *keep_open = false;
+    }
+    if !*keep_open {
+        ed.password.zeroize();
+        clear_password_edit_state(ctx, egui::Id::unique(BOOKMARK_PASSWORD_EDIT_ID));
     }
 }
 

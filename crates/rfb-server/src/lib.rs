@@ -24,7 +24,9 @@ pub mod cloud_inbound;
 pub mod connection;
 pub mod encoder;
 pub mod error;
+pub mod identity;
 pub mod input;
+pub mod limits;
 pub mod privacy;
 pub mod rbac;
 pub mod server;
@@ -48,8 +50,15 @@ pub use cloud_inbound::{
 pub use connection::{ServerEvent, SidebandEvent};
 pub use encoder::{ClientEncoderState, MoveRect, TileDiffer};
 pub use error::ServerError;
+pub use identity::default_identity_path;
 pub use input::{InputInjector, NoopInputInjector, RecordedInput, RecordingInputInjector};
-pub use privacy::{BlankablePixelBuffer, PrivacyConfig, PrivacyController, PrivacyStatus};
+pub use limits::{
+    AuthCheckOutcome, AuthRateLimiter, AuthRateLimiterConfig, ClientKey, HandshakeTimeouts,
+    PendingHandshakeGuard, PendingHandshakeLimiter, ViewerGuard,
+};
+pub use privacy::{
+    BlankablePixelBuffer, PrivacyConfig, PrivacyController, PrivacyLease, PrivacyStatus,
+};
 pub use rbac::{
     ApprovalDecision, ApprovalRequest, AuthenticatedPrincipal, ChannelApprover, ClientPermissions,
     ConnectionApprover, NativePromptApprover, PendingApproval, Role, StaticApprover, UserAccount,

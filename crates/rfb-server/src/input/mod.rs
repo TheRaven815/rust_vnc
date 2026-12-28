@@ -5,6 +5,8 @@
 //! - **macOS:** `CGEventPost` descriptor
 //! - **Recording:** In-memory deterministic injector for CI & unit tests
 
+#[cfg(windows)]
+pub(crate) mod os_thread;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod unix;
 #[cfg(windows)]

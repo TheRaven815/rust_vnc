@@ -1,4 +1,5 @@
-//! RFC 6143 §7.7.5 `TRLE (15)` and §7.7.6 `ZRLE (16)` 64x64 tiled decoders with full `CPIXEL` support.
+//! RFC 6143 §7.7.5 `TRLE (15)` (16x16 tiles) and §7.7.6 `ZRLE (16)` (64x64 tiles) decoders with
+//! full `CPIXEL` support.
 
 use flate2::Decompress;
 use rfb_core::{PixelFormat, Rect, RfbError};
@@ -7,8 +8,11 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::zlib::{MAX_COMPRESSED_RECT_BYTES, MAX_DECOMPRESSED_RECT_BYTES, inflate_bounded};
 
-/// Tile edge length in pixels for both `TRLE` and `ZRLE`.
-const TILE_DIM: u16 = 64;
+/// `TRLE` tile edge length in pixels (RFC 6143 §7.7.5).
+const TRLE_TILE_DIM: u16 = 16;
+
+/// `ZRLE` tile edge length in pixels (RFC 6143 §7.7.6).
+const ZRLE_TILE_DIM: u16 = 64;
 
 /// Maximum palette entries in TRLE/ZRLE (`255 - 128 = 127` for Palette RLE, `16` for Packed).
 const MAX_PALETTE_SIZE: usize = 128;
@@ -129,10 +133,11 @@ impl<'a> SliceReader<'a> {
     }
 }
 
-/// Decodes a sequence of 64x64 TRLE/ZRLE tiles from `data` into `fb` within `rect`.
+/// Decodes a sequence of `tile_dim`-sized TRLE/ZRLE tiles from `data` into `fb` within `rect`.
 fn decode_tiles_from_slice(
     data: &[u8],
     rect: Rect,
+    tile_dim: u16,
     allow_palette_reuse: bool,
     fb: &mut dyn WritableFramebuffer,
 ) -> Result<(), RfbError> {
@@ -148,14 +153,14 @@ fn decode_tiles_from_slice(
     let mut reader = SliceReader::new(data);
     let mut palette = [[0u8; 4]; MAX_PALETTE_SIZE];
     let mut palette_len = 0usize;
-    let mut tile_pixels = vec![0u8; usize::from(TILE_DIM) * usize::from(TILE_DIM) * 4];
+    let mut tile_pixels = vec![0u8; usize::from(tile_dim) * usize::from(tile_dim) * 4];
 
     let mut ty: u16 = 0;
     while ty < rect.height {
-        let th = (rect.height - ty).min(TILE_DIM);
+        let th = (rect.height - ty).min(tile_dim);
         let mut tx: u16 = 0;
         while tx < rect.width {
-            let tw = (rect.width - tx).min(TILE_DIM);
+            let tw = (rect.width - tx).min(tile_dim);
             let tile_rect = Rect::new(rect.x + tx, rect.y + ty, tw, th);
             let subenc = reader.read_u8()?;
 
@@ -172,9 +177,9 @@ fn decode_tiles_from_slice(
                 fb,
             )?;
 
-            tx = tx.saturating_add(TILE_DIM);
+            tx = tx.saturating_add(tile_dim);
         }
-        ty = ty.saturating_add(TILE_DIM);
+        ty = ty.saturating_add(tile_dim);
     }
 
     fb.mark_dirty(rect);
@@ -471,11 +476,11 @@ impl ZrleDecoder {
             &mut self.inflated_buf,
             MAX_DECOMPRESSED_RECT_BYTES,
         )?;
-        decode_tiles_from_slice(&self.inflated_buf, rect, false, fb)
+        decode_tiles_from_slice(&self.inflated_buf, rect, ZRLE_TILE_DIM, false, fb)
     }
 }
 
-/// RFC 6143 §7.7.5 uncompressed `TRLE (15)` 64x64 tiled decoder.
+/// RFC 6143 §7.7.5 uncompressed `TRLE (15)` 16x16 tiled decoder.
 #[derive(Debug, Default)]
 pub struct TrleDecoder {
     tile_buf: Vec<u8>,
@@ -505,7 +510,7 @@ impl TrleDecoder {
         self.tile_buf.clear();
         let cpixel_len = CpixelLayout::from_pixel_format(fb.converter().src_format()).byte_len();
         read_trle_rect_bytes(reader, rect, cpixel_len, &mut self.tile_buf).await?;
-        decode_tiles_from_slice(&self.tile_buf, rect, true, fb)
+        decode_tiles_from_slice(&self.tile_buf, rect, TRLE_TILE_DIM, true, fb)
     }
 }
 
@@ -523,10 +528,10 @@ pub(crate) async fn read_trle_rect_bytes<R: AsyncRead + Unpin + Send>(
     let mut ty: u16 = 0;
 
     while ty < rect.height {
-        let th = usize::from((rect.height - ty).min(TILE_DIM));
+        let th = usize::from((rect.height - ty).min(TRLE_TILE_DIM));
         let mut tx: u16 = 0;
         while tx < rect.width {
-            let tw = usize::from((rect.width - tx).min(TILE_DIM));
+            let tw = usize::from((rect.width - tx).min(TRLE_TILE_DIM));
             let tile_count = tw * th;
 
             let mut sub_byte = [0u8; 1];
@@ -586,9 +591,9 @@ pub(crate) async fn read_trle_rect_bytes<R: AsyncRead + Unpin + Send>(
                 }
             }
 
-            tx = tx.saturating_add(TILE_DIM);
+            tx = tx.saturating_add(TRLE_TILE_DIM);
         }
-        ty = ty.saturating_add(TILE_DIM);
+        ty = ty.saturating_add(TRLE_TILE_DIM);
     }
 
     Ok(())

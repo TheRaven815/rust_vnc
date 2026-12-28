@@ -4,8 +4,61 @@
 //! through typed commands (`UiCommand`) and reactive events (`CoreEvent`), keeping all
 //! networking and protocol state off the UI thread.
 
+use std::fmt;
+use std::sync::atomic::{Ordering, compiler_fence};
+
 use rfb_core::{CloseReason, Encoding, RemoteFileEntry, Screen, XvpCode};
 use tokio::sync::{broadcast, mpsc};
+
+/// Best-effort zeroizing string with redacting `Debug` for IPC credential messages.
+///
+/// Overwrites its UTF-8 buffer on drop using safe Rust (`fill(0)` + `black_box` + `compiler_fence`)
+/// without requiring extra crate edges in `Cargo.lock`.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct SecretString(String);
+
+impl SecretString {
+    /// Wraps `value` in a redacting, zero-on-drop container.
+    #[must_use]
+    pub const fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    /// Borrows the underlying secret text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns `true` if the secret is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("\"[REDACTED]\"")
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        let cap = bytes.capacity();
+        bytes.resize(cap, 0);
+        bytes.fill(0);
+        std::hint::black_box(bytes.as_slice());
+        compiler_fence(Ordering::SeqCst);
+    }
+}
 
 /// Connection initiation parameters passed from the UI layer to the core engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,8 +98,8 @@ pub enum UiCommand {
         session_id: u64,
         /// Username (may be empty for VncAuth-only servers).
         username: String,
-        /// Password secret.
-        password: String,
+        /// Password secret (redacted in `Debug`, wiped on drop).
+        password: SecretString,
     },
     /// Submit user decision after [`CoreEvent::HostVerifyRequired`].
     RespondHostVerify {
@@ -335,5 +388,19 @@ mod tests {
                 encrypted: true,
             })
         );
+    }
+
+    #[test]
+    fn provide_credentials_debug_redacts_password() {
+        let secret = "S3cr3t!ProvideCreds99";
+        let cmd = UiCommand::ProvideCredentials {
+            session_id: 7,
+            username: "alice".to_owned(),
+            password: SecretString::new(secret.to_owned()),
+        };
+        let rendered = format!("{cmd:?}");
+        assert!(!rendered.contains(secret));
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(rendered.contains("alice"));
     }
 }

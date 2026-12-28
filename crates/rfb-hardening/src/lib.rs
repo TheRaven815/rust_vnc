@@ -2,8 +2,8 @@
 //!
 //! - **Windows:** `SetProcessMitigationPolicy` (`DEP`, `ASLR`, `ExtensionPointDisable`,
 //!   `ImageLoadPolicy`, optional `DynamicCode`) with GPO / config / env opt-out (`RestrictedMode`).
-//! - **Linux:** `PR_SET_DUMPABLE=0`, `PR_SET_NO_NEW_PRIVS`, Landlock filesystem sandboxing,
-//!   and a conservative `seccomp-bpf` syscall denylist.
+//! - **Linux:** `PR_SET_DUMPABLE=0`, `PR_SET_NO_NEW_PRIVS`, a conservative `seccomp-bpf`
+//!   syscall denylist, and an optional Landlock filesystem sandbox.
 //! - **Other Unix (macOS/BSD):** disables core dumps (`RLIMIT_CORE = 0`).
 //!
 //! All OS FFI calls are isolated exclusively inside this crate so every other crate in the
@@ -38,9 +38,11 @@ pub struct HardeningConfig {
     /// continue working normally in GUI sessions. Set `false` for strict headless processes.
     pub allow_dynamic_code_for_gpu: bool,
     /// Directories that Linux Landlock should allow read-only access to (in addition to standard
-    /// system paths like `/usr`, `/lib`, `/etc`, `/dev`, `/proc`).
+    /// system paths like `/usr`, `/lib`, `/etc`, `/proc`). Only used with `allowed_write_paths`.
     pub allowed_read_paths: Vec<PathBuf>,
-    /// Directories that Linux Landlock should allow read+write access to (config, data, cache, tmp).
+    /// Existing directories that Linux Landlock should allow read+write access to (config, data,
+    /// cache). The sandbox is only enabled when this is not empty; it also applies to every
+    /// program started later and cannot be lifted.
     pub allowed_write_paths: Vec<PathBuf>,
 }
 

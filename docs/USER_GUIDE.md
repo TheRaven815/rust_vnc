@@ -16,7 +16,10 @@ rustvnc gui
 rustvnc connect 192.0.2.10:5900
 rustvnc connect 192.0.2.10:5900 --encryption always-maximum --encoding auto
 rustvnc connect --vnc-file office.vnc
+# Pass a password without exposing it in process lists:
+printf '%s\n' "$SECRET" | rustvnc connect 192.0.2.10:5900 --password-stdin
 ```
+Passwords can be supplied via `--password-stdin` (preferred for scripts; overrides `VNC_PASSWORD`), the `VNC_PASSWORD` environment variable, or `-p`/`--password` (kept for compatibility, prints a warning to stderr because command-line arguments are visible in process lists; cannot be combined with `--password-stdin`). The same options apply to `rustvnc listen` and `rustvnc-server run` (using `RUSTVNC_SERVER_PASSWORD`). `--help` never displays values of `VNC_PASSWORD`, `RUSTVNC_SERVER_PASSWORD`, or `RUSTVNC_BROKER_TOKEN`.
 
 ### Open a `rustvnc://` URI or `.vnc` File (Single-Instance Wakeup)
 ```bash
@@ -60,10 +63,13 @@ Or click **Scan LAN (mDNS)** in the Address Book sidebar to list `_rfb._tcp.loca
 
 - **Encryption Policy (`Encryption`):**
   - `AlwaysMaximum` — requires `RA256`, `RA2`, or `VeNCrypt` TLS/X.509.
-  - `PreferOn` *(default)* — negotiates strongest encryption; prompts once before falling back to `VncAuth`/`None`.
+  - `PreferOn` *(default)* — negotiates strongest encryption; prompts before falling back to `VncAuth`/`None`.
   - `PreferOff` / `AlwaysOff` — legacy compatibility modes.
-- **TOFU Host Verification (`SecVerifier`):** On first connection to an encrypted server, `rustvnc` displays the SHA-256 fingerprint and human-readable word digest. If the host key ever changes, a red MITM warning blocks the connection.
-- **Credential Storage:** Saved passwords use the OS Keyring by default (Windows Credential Manager, macOS Keychain, Linux Secret Service). An optional Argon2id + AES-256-GCM Master Password vault is also available.
+- **TOFU Host Verification (`SecVerifier`):** On first connection to an encrypted server, `rustvnc` displays the SHA-256 fingerprint and human-readable word digest. If the host key changes, or if a known server switches between X.509 and RSA identity types, a strong warning prompts you to reject or explicitly trust the new identity.
+- **Encryption Downgrade Protection & Known Servers:** If a server previously completed an encrypted connection and later negotiates an unencrypted session, `rustvnc` displays a downgrade warning even if an older unencrypted approval exists; downgrade approvals apply only once and cannot be remembered. Open **Settings -> Known servers** to inspect or remove saved identities and unencrypted approvals (removing a server's records also clears its encrypted-session history so you can start over).
+- **Standalone Server Auth & Rate Limits (`rustvnc-server`):** When `--username` and `--password` are set, only username/password methods (`X509Plain` and `RA256` with username) are enabled by default. Use `--allow-x509-vnc` to opt in to `X509Vnc` or `--allow-vnc-auth` for legacy unencrypted `VncAuth` (both DES-based, using only the first 8 password bytes). The server enforces handshake timeouts, per-IP pending-handshake caps, and temporary IP blocking after 5 consecutive failed logins.
+- **Server Redirects (`ClientRedirect -311`):** Before following a server-requested redirect, `rustvnc` displays the sanitized destination address and closes the prior connection upon acceptance. The current session's password is never sent to the new server; if the new host requires authentication (and you do not already have a saved password for that new host and account), the credentials dialog opens in the same tab.
+- **Credential Storage:** Saved passwords are stored per `(host, port, username)` so multiple users on the same server never share or overwrite each other's entry (older `host:port` entries continue to work when unambiguous and are migrated only after a successful login). The native OS Keyring is used by default (Windows Credential Manager, macOS Keychain, Linux Secret Service). Under **Settings -> Passwords**, you can optionally create and switch to a local encrypted Master Password Vault (`Argon2id` + `AES-256-GCM`) with idle auto-lock (`PasswordMasterTimeout`, default 15 minutes), master password rotation, two-step wipe, and verified migration of known servers' saved passwords when switching backends. Set `RememberPasswords = false` in `config.toml` to disable saving passwords. Clearing password buffers and UI input undo history is best-effort and cannot guarantee that copies never linger in OS, GPU, or allocator memory.
 
 ## Diagnostics Bundle (`P7.6`)
 
@@ -77,9 +83,19 @@ The archive contains `system_info.json`, `config_summary.toml`, `bookmarks_redac
 
 ## Process Hardening Opt-Out (`P7.2`)
 
-By default (`RestrictedMode = true`), `rustvnc` enables OS-level process mitigations at startup (Windows `SetProcessMitigationPolicy` for DEP/ASLR/ExtensionPointDisable/ImageLoad; Linux `PR_SET_DUMPABLE=0`, `PR_SET_NO_NEW_PRIVS`, Landlock, and seccomp-bpf).
+By default (`RestrictedMode = true`), `rustvnc` enables OS-level process mitigations at startup (Windows `SetProcessMitigationPolicy` for DEP/ASLR/ExtensionPointDisable/ImageLoad; Linux `PR_SET_DUMPABLE=0`, `PR_SET_NO_NEW_PRIVS`, and seccomp-bpf).
 
 If an enterprise AV/EDR hook or legacy graphics overlay conflicts with a mitigation, you can opt out via any of:
 1. CLI flag: `rustvnc --no-mitigations`
 2. Environment variable: `RUSTVNC_DISABLE_MITIGATIONS=1`
 3. Config (`config.toml` or Admin Policy): `RestrictedMode = false`
+
+### Linux filesystem sandbox (optional)
+
+Set `FilesystemSandbox = true` in `config.toml` to limit `rustvnc` with Landlock (kernel 5.13 or newer). It is off by default because it hides your own files from the application:
+
+- Only the application's config, data and cache folders, `/tmp`, `/dev/shm` and `/run/user` are writable. System folders, fonts and the X11 cookie stay readable.
+- File transfer and `.vnc` files work only inside those folders.
+- Programs started from RustVNC, such as the browser opened for a release page, inherit the limits and may not start.
+
+`rustvnc info` shows whether the sandbox is active.

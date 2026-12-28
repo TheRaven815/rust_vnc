@@ -68,9 +68,10 @@ Linux’ta her iki çalıştırılabilir dosya da X11 dâhil tüm oturumlarda `l
 - **Linux / Wayland:** Masaüstünün `ScreenCast` portalı ve PipeWire üzerinden tek bir monitör paylaşılır. `RemoteDesktop` izniyle bağlanan kullanıcılar klavyeyi kullanabilir, imleci hareket ettirebilir, tıklayabilir, sürükleyebilir ve kaydırabilir.
 - **Linux / X11:** Ekran yakalamak için `import` (ImageMagick), klavye ve fare denetimi için `xdotool` gerekir.
 - **macOS:** Ekran yakalama için `screencapture` kullanılır. Mevcut sürüm süreci macOS paketi yayımlamıyor.
-- **Kimlik doğrulama:** `VeNCrypt` (TLS 1.3), tanımlanan kimlik bilgilerine göre `X509Plain`, `X509Vnc` veya `X509None` sunar. Parola belirlendiğinde varsayılan olarak `RA256` da etkinleşir. Şifrelenmemiş eski `VncAuth` yöntemi isteğe bağlıdır.
+- **Kimlik doğrulama:** `VeNCrypt` (TLS 1.3), tanımlanan kimlik bilgilerine göre `X509Plain`, `X509Vnc` veya `X509None` sunar. `--username` verildiğinde varsayılan olarak yalnızca hesap girişi (`X509Plain` ve kullanıcı adlı `RA256`) açılır; `X509Vnc` için `--allow-x509-vnc`, şifrelenmemiş eski `VncAuth` için `--allow-vnc-auth` açıkça verilmelidir (ikisi de kullanıcı adı olmadan `RA2`/`RA256` girişini açmaz). Yalnızca parolalı kurulumlarda `X509Vnc` ve `RA256` açık kalır; parola 8 bayttan uzunsa DES tabanlı `X509Vnc`/`VncAuth` yalnızca ilk 8 baytı kullandığı için açılışta uyarı verilir.
+- **Bağlantı ve Deneme Koruması:** Sunucu, kimlik doğrulama öncesi el sıkışma zaman aşımı (sürüm değişimi için 10 sn, doğrulama bitene kadar toplam 120 sn; yerel onay penceresi hariç), toplam ve IP / IPv6 `/64` başına bekleyen bağlantı sınırı ile art arda 5 hatalı girişten sonra katlanarak artan geçici engelleme uygular.
 - **Erişim Kontrolü ve Gizlilik Modu:** Rol Tabanlı Erişim Kontrolü (`Admin`, `Standard`, `ViewOnly`, `InputOnly`), etkileşimli `AllowConnection` bağlantı onay penceresi, 9 haneli **Code Connect** tek kullanımlık kod üretimi ve **özel JPEG perde görseli** destekli Windows Gizlilik Modu (`WDA_EXCLUDEFROMCAPTURE`).
-- **Bağımsız kullanım:** `rustvnc-server run` sunucuyu kullanıcı modunda başlatır. Windows hizmeti ve oturum aracısı için ayrı komutlar vardır. MSI kurulumu bunları otomatik olarak başlatmaz.
+- **Bağımsız kullanım:** `rustvnc-server run` sunucuyu kullanıcı modunda başlatır. Parola verilmezse ve `--allow-none` seçilmezse sunucu başlamaz. Windows hizmeti parolasını `--password-file` ile verilen dosyadan okur; kurulum komutlarını `rustvnc-server info` gösterir. Windows hizmeti ve oturum aracısı için ayrı komutlar vardır. MSI kurulumu bunları otomatik olarak başlatmaz.
 
 #### Wayland masaüstünü paylaşma
 
@@ -86,10 +87,11 @@ Sunucu, paylaşımı onaylayıp ilk görüntü karesi alındıktan sonra bağlan
   <img src="docs/assets/security-stack.svg" alt="RustVNC Çok Katmanlı Güvenlik Mimarisi" width="960" />
 </div>
 
-- **Sunucu kimliği:** İstemci, RSA/X.509 kimlikleri için SHA-256 parmak izini ve altı kelimelik bir özeti gösterir. Kayıtlı kimlik değişirse bağlantıyı reddedebilir veya yeni kimliğe güvenebilirsiniz.
-- **Kayıtlı parolalar:** Parolanızı kaydetmeyi seçerseniz masaüstü uygulaması işletim sisteminin kimlik bilgisi deposunu kullanır.
-- **Süreç koruması:** `rfb-hardening`, açılışta platforma özgü korumaları etkinleştirmeyi dener. Grafik arayüzü, GPU sürücülerinin dinamik kod çalıştırmasına izin verir.
-- **İndirilen dosyalar:** Paketin SHA-256 değerini aynı sürümdeki `SHA256SUMS.txt` ile karşılaştırabilirsiniz. Yayımlanan `update-manifest.json` imzasızdır. Ayrı bir komut olan `verify-update` ise Ed25519 imzalı bir bildirim dosyası gerektirir.
+- **Kimlik denetimi:** İstemci, RSA/X.509 kimlikleri için SHA-256 parmak izini ve altı kelimelik bir özeti gösterir. Kayıtlı kimlik değişirse veya bilinen bir sunucu X.509 ile RSA kimlik türü arasında geçiş yaparsa güçlü bir uyarı çıkar. Daha önce şifreli bağlanılan bir sunucu şifresiz bağlantıya düşerse kalıcı olarak hatırlanamayan ayrı bir düşürme uyarısı gösterilir. Kayıtlı kimlikleri ve şifresiz bağlantı onaylarını **Ayarlar -> Bilinen sunucular** bölümünden yönetebilir veya kaldırabilirsiniz.
+- **Sunucu kimliği:** Yerleşik ve bağımsız sunucu, sertifikasını ve RSA anahtarını bir kez üretir ve uygulamanın veri klasöründeki `server-identity.pem` dosyasında saklar (Windows hizmetinde parola dosyasının yanında). Bu dosyayı kimseyle paylaşmayın. Silerseniz yeni bir kimlik üretilir.
+- **Kayıtlı parolalar ve yönlendirmeler:** Kayıtlı parolalar varsayılan olarak işletim sisteminin anahtarlığında saklanır ve aynı sunucudaki farklı kullanıcıların birbirini ezmemesi için sunucu adresi, port ve kullanıcı adına göre ayrı tutulur. **Ayarlar -> Parolalar** bölümünden isteğe bağlı olarak yerel şifreli Ana Parola Kasası'na (`Argon2id` + `AES-256-GCM`; boşta otomatik kilitleme, ana parola değiştirme, kasa silme ve doğrulanmış depo aktarımı) geçebilirsiniz. Komut satırı komutları (`rustvnc connect`, `rustvnc listen`, `rustvnc-server run`), parolaların süreç listesinde görünmemesi için ortam değişkenlerinin yanında `--password-stdin` seçeneğini de destekler (`-p` uyumluluk için uyarı vererek çalışır); bellekteki parolalar en iyi çaba ilkesiyle temizlenir. Sunucu yönlendirmeleri (`ClientRedirect`) mevcut oturumun parolasını yeni sunucuya aktarmaz ve gerekirse parolayı yeniden sorar.
+- **Süreç koruması:** `rfb-hardening`, açılışta platforma özgü korumaları etkinleştirmeyi dener. Grafik arayüzü, GPU sürücülerinin dinamik kod çalıştırmasına izin verir. Linux'taki dosya erişimi kısıtlaması (Landlock) varsayılan olarak kapalıdır; ayrıntılar [kullanım kılavuzunda](docs/USER_GUIDE.md).
+- **İndirilen dosyalar:** Paketin SHA-256 değerini aynı sürümdeki `SHA256SUMS.txt` ile karşılaştırabilirsiniz. Uygulama içi güncelleme bunu otomatik yapar ve özeti eşleşmeyen paketi kurmaz. Yayımlanan `update-manifest.json` imzasızdır. Ayrı bir komut olan `verify-update` ise Ed25519 imzalı bir bildirim dosyası gerektirir.
 
 ---
 
@@ -99,7 +101,7 @@ Sunucu, paylaşımı onaylayıp ilk görüntü karesi alındıktan sonra bağlan
 | :--- | :---: | :--- | :--- |
 | **RealVNC Server** | `3.8` *(5.x/6.x'ten sorunsuz düşürme)* | `RA256`, `RA2`, `VeNCrypt` | `Tight`, `ZRLE`, `TRLE`, `Hextile`, `CopyRect`, `Raw` |
 | **WayVNC** *(wlroots / Raspberry Pi)* | `3.8` | `VeNCrypt` TLS, `RA256`, `VncAuth`, `None` | `Tight` + JPEG, `ZRLE`, `Hextile`, `Raw` |
-| **TigerVNC** *(`Xvnc` / `x0vncserver`)* | `3.8` | `VeNCrypt` (`TLS*`/`X509*`), `RA2`/`RA256`, `VncAuth` | `Tight`, `ZRLE`, `TRLE`, `Hextile`, `CopyRect`, `Raw` |
+| **TigerVNC** *(`Xvnc` / `x0vncserver`)* | `3.8` | `VeNCrypt` (`TLS*`/`X509*`), `RA2`/`RA256`, `VncAuth` | `Tight`, `ZRLE`, `Hextile`, `CopyRect`, `Raw` |
 | **TightVNC** | `3.8` | `VncAuth`, `None` | `Tight` + JPEG, `Hextile`, `CopyRect`, `RRE`, `Raw` |
 | **x11vnc** | `3.8` | `VeNCrypt`, `VncAuth`, `None` | `Tight`, `ZRLE`, `Zlib`, `Hextile`, `CopyRect`, `Raw` |
 | **QEMU VNC** | `3.8` | `VeNCrypt` TLS/X.509, `VncAuth`, `None` | `Tight`, `ZRLE`, `Hextile`, `Raw` + QEMU Ses/Tuş/LED |

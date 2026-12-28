@@ -391,7 +391,7 @@ fn pack(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NoopInputInjector, RfbServer, ServerConfig, StaticApprover};
+    use crate::{AuthConfig, NoopInputInjector, RfbServer, ServerConfig, StaticApprover};
     use tokio::io::AsyncReadExt;
 
     #[tokio::test]
@@ -422,6 +422,10 @@ mod tests {
         };
         let config = ServerConfig {
             bind_addr: "127.0.0.1:0".into(),
+            auth: AuthConfig {
+                allow_none: true,
+                ..AuthConfig::default()
+            },
             rsa_bits: 1024,
             ..ServerConfig::default()
         };

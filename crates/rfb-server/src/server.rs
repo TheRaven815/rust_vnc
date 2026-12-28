@@ -4,10 +4,11 @@
 //! - Dual-stack TCP listener (`0.0.0.0:5900` / `127.0.0.1:5900`) and relayed streams (`P6.8`),
 //! - Dedicated screen capture loop (`DXGI` / `GDI` / `Synthetic` — `P6.2`),
 //! - `max_viewers` cap and `ClientInit.shared` policy (`P6.1`),
-//! - `PrivacyController` automatic engage/disengage on viewer connect/disconnect (`P6.6`),
+//! - `PrivacyController` leases held for the lifetime of each viewer (`P6.6`),
 //! - `CodeConnectRegistry` for one-time 9-digit inbound support codes (`P6.8`).
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,6 +26,10 @@ use crate::connection::{
 };
 use crate::error::ServerError;
 use crate::input::{InputInjector, create_default_injector};
+use crate::limits::{
+    AuthRateLimiter, AuthRateLimiterConfig, ClientKey, HandshakeTimeouts, PendingHandshakeLimiter,
+    ViewerGuard,
+};
 use crate::privacy::{PrivacyConfig, PrivacyController};
 use crate::rbac::{ConnectionApprover, StaticApprover};
 
@@ -45,8 +50,35 @@ pub struct ServerConfig {
     pub auth: AuthConfig,
     /// Privacy Mode settings (physical monitor blanking + local input lock).
     pub privacy: PrivacyConfig,
-    /// RSA key size for `RA256`/`RA2` (default `2048`; tests may use `1024` for fast startup).
+    /// RSA key size for a new `RA256`/`RA2` key (default `2048`; tests may use `1024` for fast
+    /// startup).
     pub rsa_bits: usize,
+    /// File keeping the TLS certificate and RSA key between restarts, created on first use (see
+    /// [`crate::default_identity_path`]). With `None` every start presents a new identity.
+    pub identity_path: Option<PathBuf>,
+    /// Timeout for the initial RFB `ProtocolVersion` banner exchange so silent clients are
+    /// dropped quickly (default: 10 s).
+    pub banner_timeout: Duration,
+    /// Overall timeout for everything before authentication finishes, TLS included, excluding
+    /// time spent in the host's own approval dialog (default: 120 s).
+    pub handshake_timeout: Duration,
+    /// Maximum simultaneous connections that have not finished authentication across all peers
+    /// (default: 32). Excess connections are closed immediately without spawning tasks or events.
+    pub max_pending_handshakes: usize,
+    /// Maximum simultaneous unauthenticated connections from a single remote source bucket
+    /// (IPv4, IPv4-mapped IPv6, IPv6 `/64`, or relayed bucket; default: 4).
+    pub max_pending_per_ip: usize,
+    /// Consecutive real authentication failures from one source before temporary blocking starts
+    /// (default: 5).
+    pub auth_failure_threshold: u32,
+    /// Initial block duration after `auth_failure_threshold` consecutive failures, doubling on
+    /// each subsequent failure up to [`Self::auth_block_max`] (default: 10 s).
+    pub auth_block_base: Duration,
+    /// Maximum block duration cap for repeated authentication failures (default: 300 s).
+    pub auth_block_max: Duration,
+    /// Maximum number of source buckets tracked by the authentication rate-limiter to keep
+    /// memory bounded under distributed source addresses (default: 4096).
+    pub auth_tracker_max_entries: usize,
 }
 
 impl Default for ServerConfig {
@@ -60,6 +92,15 @@ impl Default for ServerConfig {
             auth: AuthConfig::default(),
             privacy: PrivacyConfig::default(),
             rsa_bits: 2048,
+            identity_path: None,
+            banner_timeout: Duration::from_secs(10),
+            handshake_timeout: Duration::from_secs(120),
+            max_pending_handshakes: 32,
+            max_pending_per_ip: 4,
+            auth_failure_threshold: 5,
+            auth_block_base: Duration::from_secs(10),
+            auth_block_max: Duration::from_secs(300),
+            auth_tracker_max_entries: 4096,
         }
     }
 }
@@ -102,6 +143,10 @@ impl std::fmt::Debug for ServerHandle {
 impl ServerHandle {
     /// Accepts an externally established stream (such as an Inbound Cloud / Code Connect relay
     /// stream from [`crate::InboundCloudAgent`]) directly into this running `RfbServer` (`P6.8`).
+    ///
+    /// Relayed streams carry no remote TCP peer address, so they share the dedicated
+    /// [`ClientKey::Relayed`] bucket for both [`ServerConfig::max_pending_per_ip`] and
+    /// authentication failure throttling rather than bypassing those limits.
     pub fn accept_relayed_stream(&self, stream: BoxedStream, peer_label: String) {
         self.runtime.spawn_connection(stream, None, peer_label);
     }
@@ -130,6 +175,8 @@ struct ServerRuntime {
     events_tx: mpsc::Sender<ServerEvent>,
     privacy: Arc<PrivacyController>,
     active_viewers: Arc<AtomicUsize>,
+    pending_limiter: Arc<PendingHandshakeLimiter>,
+    auth_limiter: Arc<AuthRateLimiter>,
     next_conn_id: AtomicU64,
     cancel: CancellationToken,
 }
@@ -141,9 +188,20 @@ impl ServerRuntime {
         peer_addr: Option<SocketAddr>,
         peer_label: String,
     ) {
-        // Enforce `max_viewers` concurrency limit before accepting handshake.
-        let current = self.active_viewers.load(Ordering::SeqCst);
-        if current >= self.config.max_viewers {
+        let client_key = ClientKey::from_peer(peer_addr);
+
+        // Enforce pre-authentication pending-handshake caps (global and per-IP/bucket)
+        // synchronously before spawning any task, log line, or event.
+        let Some(pending_guard) = self.pending_limiter.try_acquire(client_key) else {
+            drop(stream);
+            return;
+        };
+
+        // Fast-path check before starting a handshake when the server is already at viewer capacity.
+        // Parallel handshakes are also enforced atomically via `ViewerGuard::try_acquire` on admit.
+        if self.active_viewers.load(Ordering::SeqCst) >= self.config.max_viewers {
+            drop(pending_guard);
+            drop(stream);
             let _ = self.events_tx.try_send(ServerEvent::ViewerRejected {
                 peer: peer_label,
                 reason: format!("maximum viewer limit ({}) reached", self.config.max_viewers),
@@ -166,27 +224,32 @@ impl ServerRuntime {
                 sideband_tx: rt.sideband_tx.clone(),
                 disconnect_others_on_non_shared: rt.config.disconnect_others_on_non_shared,
                 server_cancel: rt.cancel.clone(),
+                handshake_timeouts: HandshakeTimeouts {
+                    banner: rt.config.banner_timeout,
+                    handshake: rt.config.handshake_timeout,
+                },
+                auth_limiter: Arc::clone(&rt.auth_limiter),
+                pending_guard: Some(pending_guard),
             };
 
-            let mut counted = false;
+            let mut viewer_guard: Option<ViewerGuard> = None;
+            let mut privacy_lease = None;
             let events_tx = rt.events_tx.clone();
             let active_viewers = Arc::clone(&rt.active_viewers);
+            let max_viewers = rt.config.max_viewers;
+            let injector = Arc::clone(&rt.injector);
             let privacy = Arc::clone(&rt.privacy);
-            let priv_cfg = rt.config.privacy.clone();
             let peer_for_cb = peer_label.clone();
 
             let connection = run_server_connection(stream, ctx, |principal, sec_detail| {
-                counted = true;
-                let prev = active_viewers.fetch_add(1, Ordering::SeqCst);
-                if prev == 0 && (priv_cfg.blank_screen || priv_cfg.lock_local_input) {
-                    let allow_blank =
-                        priv_cfg.blank_screen && principal.permissions.screen_blanking;
-                    let allow_lock =
-                        priv_cfg.lock_local_input && principal.permissions.local_input_lock;
-                    if allow_blank || allow_lock {
-                        let _ = privacy.set_privacy(allow_blank, allow_lock);
-                    }
-                }
+                let Some(guard) = ViewerGuard::try_acquire(&active_viewers, max_viewers, &injector)
+                else {
+                    return Err(ServerError::Rejected(format!(
+                        "maximum viewer limit ({max_viewers}) reached"
+                    )));
+                };
+                viewer_guard = Some(guard);
+                privacy_lease = Some(privacy.viewer_connected(principal.permissions));
                 let _ = events_tx.try_send(ServerEvent::ViewerConnected {
                     connection_id: conn_id,
                     peer: peer_for_cb,
@@ -194,6 +257,7 @@ impl ServerRuntime {
                     role: principal.role,
                     security_detail: sec_detail.to_owned(),
                 });
+                Ok(())
             });
             // Revocation must interrupt pending handshakes, approval and blocked writes too.
             let res = tokio::select! {
@@ -202,17 +266,12 @@ impl ServerRuntime {
                 result = connection => result,
             };
 
-            if counted {
-                let remaining = active_viewers
-                    .fetch_sub(1, Ordering::SeqCst)
-                    .saturating_sub(1);
-                if remaining == 0 {
-                    if let Ok(mut injector) = rt.injector.lock() {
-                        injector.release_all();
-                    }
-                    // Always release Privacy Mode automatically when the last viewer disconnects!
-                    privacy.release_all();
-                }
+            let was_admitted = viewer_guard.is_some();
+            // RAII drops release Privacy Mode, decrement `active_viewers`, and release held input
+            // keys even on cancellation or panic.
+            drop(privacy_lease);
+            drop(viewer_guard);
+            if was_admitted {
                 let reason = match res {
                     Ok(()) => "clean disconnect".to_owned(),
                     Err(err) => err.to_string(),
@@ -291,6 +350,8 @@ impl RfbServer {
         config: ServerConfig,
         approver: Arc<dyn ConnectionApprover>,
     ) -> Result<ServerHandle, ServerError> {
+        // Checked here too, so a bad policy fails before the desktop asks to share the screen.
+        config.auth.validate()?;
         #[cfg(target_os = "linux")]
         if crate::wayland::is_session() {
             let (capturer, injector) = crate::wayland::open(&config.auth).await?;
@@ -309,11 +370,22 @@ impl RfbServer {
         injector: Box<dyn InputInjector>,
         approver: Arc<dyn ConnectionApprover>,
     ) -> Result<ServerHandle, ServerError> {
+        config.auth.validate()?;
+        if config.auth.has_des_truncated_password() {
+            tracing::warn!(
+                target: "RfbServer",
+                "Configured VNC password is longer than 8 bytes; X509Vnc/VncAuth only use the first 8 bytes"
+            );
+        }
         let names = config.auth.tls_subject_alt_names.clone();
         let bits = config.rsa_bits;
-        let identity = tokio::task::spawn_blocking(move || ServerIdentity::generate(&names, bits))
-            .await
-            .map_err(|err| ServerError::Tls(err.to_string()))??;
+        let path = config.identity_path.clone();
+        let identity = tokio::task::spawn_blocking(move || match path {
+            Some(path) => ServerIdentity::load_or_create(&path, &names, bits),
+            None => ServerIdentity::generate(&names, bits),
+        })
+        .await
+        .map_err(|err| ServerError::Tls(err.to_string()))??;
         let identity = Arc::new(identity);
 
         // Capture initial frame so `ServerInit` always has valid geometry.
@@ -345,6 +417,17 @@ impl RfbServer {
             cancel.clone(),
         )?;
 
+        let pending_limiter = Arc::new(PendingHandshakeLimiter::new(
+            config.max_pending_handshakes,
+            config.max_pending_per_ip,
+        ));
+        let auth_limiter = Arc::new(AuthRateLimiter::new(AuthRateLimiterConfig {
+            failure_threshold: config.auth_failure_threshold,
+            block_base: config.auth_block_base,
+            block_max: config.auth_block_max,
+            max_entries: config.auth_tracker_max_entries,
+        }));
+
         let runtime = Arc::new(ServerRuntime {
             config,
             identity: Arc::clone(&identity),
@@ -355,34 +438,13 @@ impl RfbServer {
             events_tx,
             privacy: Arc::clone(&privacy),
             active_viewers: Arc::clone(&active_viewers),
+            pending_limiter,
+            auth_limiter,
             next_conn_id: AtomicU64::new(1),
             cancel: cancel.clone(),
         });
 
-        let accept_rt = Arc::clone(&runtime);
-        let accept_cancel = cancel.clone();
-        let task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    () = accept_cancel.cancelled() => break,
-                    res = listener.accept() => {
-                        match res {
-                            Ok((tcp, peer)) => {
-                                let _ = tcp.set_nodelay(true);
-                                accept_rt.spawn_connection(
-                                    BoxedStream::new(tcp, "tcp-inbound"),
-                                    Some(peer),
-                                    peer.to_string(),
-                                );
-                            }
-                            Err(err) => {
-                                tracing::warn!(target: "RfbServer", %err, "TCP accept error");
-                            }
-                        }
-                    }
-                }
-            }
-        });
+        let task = spawn_accept_loop(listener, Arc::clone(&runtime), cancel.clone());
 
         tracing::info!(
             target: "RfbServer",
@@ -403,4 +465,33 @@ impl RfbServer {
             task,
         })
     }
+}
+
+fn spawn_accept_loop(
+    listener: TcpListener,
+    runtime: Arc<ServerRuntime>,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                res = listener.accept() => {
+                    match res {
+                        Ok((tcp, peer)) => {
+                            let _ = tcp.set_nodelay(true);
+                            runtime.spawn_connection(
+                                BoxedStream::new(tcp, "tcp-inbound"),
+                                Some(peer),
+                                peer.to_string(),
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(target: "RfbServer", %err, "TCP accept error");
+                        }
+                    }
+                }
+            }
+        }
+    })
 }

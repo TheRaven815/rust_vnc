@@ -459,7 +459,8 @@ pub enum FileTransferOp {
     DownloadData = 4,
     /// Begin uploading a local file to remote path (`5`).
     UploadBegin = 5,
-    /// Upload chunk data (`6`).
+    /// Upload chunk data (`6`). After storing the chunk flagged as the last one, the server
+    /// confirms the whole upload with a successful `StatusReply` for the same transfer ID.
     UploadData = 6,
     /// Create remote directory (`7`).
     MkdirRequest = 7,

@@ -22,6 +22,7 @@ use crate::capture::CapturedFrame;
 use crate::encoder::ClientEncoderState;
 use crate::error::ServerError;
 use crate::input::InputInjector;
+use crate::limits::{AuthRateLimiter, ClientKey, HandshakeTimeouts, PendingHandshakeGuard};
 use crate::rbac::{
     ApprovalRequest, AuthenticatedPrincipal, ConnectionApprover, Role, apply_approval,
 };
@@ -109,6 +110,12 @@ pub struct ConnectionContext {
     pub disconnect_others_on_non_shared: bool,
     /// Server shutdown token.
     pub server_cancel: CancellationToken,
+    /// Timeouts for the pre-authentication handshake (banner and overall).
+    pub handshake_timeouts: HandshakeTimeouts,
+    /// Shared per-source authentication failure rate-limiter.
+    pub auth_limiter: Arc<AuthRateLimiter>,
+    /// Optional RAII guard holding a pending-handshake slot until the viewer is admitted.
+    pub pending_guard: Option<PendingHandshakeGuard>,
 }
 
 impl std::fmt::Debug for ConnectionContext {
@@ -143,10 +150,19 @@ async fn current_frame(
 pub async fn run_server_connection(
     raw_stream: BoxedStream,
     mut ctx: ConnectionContext,
-    on_authenticated: impl FnOnce(&AuthenticatedPrincipal, &str) + Send,
+    on_authenticated: impl FnOnce(&AuthenticatedPrincipal, &str) -> Result<(), ServerError> + Send,
 ) -> Result<(), ServerError> {
     let buffered = BufferedStream::new(raw_stream);
-    let auth_out = perform_server_handshake(buffered, &ctx.auth, &ctx.identity).await?;
+    let client_key = ClientKey::from_peer(ctx.peer_addr);
+    let auth_out = perform_server_handshake(
+        buffered,
+        &ctx.auth,
+        &ctx.identity,
+        ctx.handshake_timeouts,
+        &ctx.auth_limiter,
+        client_key,
+    )
+    .await?;
     let mut stream = auth_out.stream;
 
     // 1. Interactive / policy `AllowConnection` approval before `ServerInit` (`P6.5`).
@@ -166,8 +182,17 @@ pub async fn run_server_connection(
     };
 
     // 2. Read `ClientInit` (`shared_flag`).
-    let shared_byte = stream.read_u8().await?;
+    let shared_byte = tokio::time::timeout(ctx.handshake_timeouts.banner, stream.read_u8())
+        .await
+        .map_err(|_| ServerError::Rejected("timed out waiting for ClientInit".to_owned()))??;
     let client_init = ClientInit::decode(&mut &[shared_byte][..])?;
+
+    // 3. Atomically admit the viewer (enforcing `max_viewers` under parallel handshakes) before
+    //    sending `ExclusiveTakeover` or `ServerInit`.
+    on_authenticated(&principal, &auth_out.security_detail)?;
+    // `max_viewers` counts this connection from here on. Until now it kept its pending slot,
+    // because without a password anyone can get past authentication and then stay idle.
+    drop(ctx.pending_guard.take());
     if !client_init.shared && ctx.disconnect_others_on_non_shared {
         let _ = ctx.sideband_tx.send(SidebandEvent::ExclusiveTakeover {
             owner_id: ctx.connection_id,
@@ -176,7 +201,6 @@ pub async fn run_server_connection(
 
     // Authentication wakes suspended sources. Wait for current geometry and pixels
     // rather than disclosing the desktop as it appeared before the idle period.
-    on_authenticated(&principal, &auth_out.security_detail);
     let mut sideband_rx = ctx.sideband_tx.subscribe();
     let (_, initial_frame) = current_frame(&mut ctx.frame_rx).await?;
     let native_pf = initial_frame.order.native_rfb_format();
@@ -226,7 +250,6 @@ pub async fn run_server_connection(
                 // cannot reconstruct damage from an update this viewer never received.
                 let force_full = matches!(pending_fbur, Some((false, _)))
                     || last_sent != Some(sequence.wrapping_sub(1));
-                pending_fbur = None;
                 let dirty_storage;
                 let (moves, dirties): (&[_], &[_]) = if force_full {
                     dirty_storage = [Rect::new(0, 0, latest_frame.width, latest_frame.height)];
@@ -245,10 +268,12 @@ pub async fn run_server_connection(
                     dirties,
                     &mut out_buf,
                 )?;
+                // An empty update is not sent, so the viewer's request stays open for it.
                 if sent_rects > 0 {
                     stream.write_and_flush(&out_buf).await?;
-                    last_sent = Some(sequence);
+                    pending_fbur = None;
                 }
+                last_sent = Some(sequence);
             }
         }
 
@@ -396,6 +421,11 @@ async fn handle_client_msg(
         }
         ClientMessage::SetEncodings(list) => {
             encoder.apply_set_encodings(&list);
+            out_buf.clear();
+            encoder.announce_extensions(out_buf)?;
+            if !out_buf.is_empty() {
+                stream.write_and_flush(out_buf).await?;
+            }
         }
         ClientMessage::FramebufferUpdateRequest { incremental, rect } => {
             // Preserve a non-incremental request if already queued.
@@ -723,12 +753,18 @@ mod tests {
             sideband_tx: broadcast::channel(1).0,
             disconnect_others_on_non_shared: false,
             server_cancel: CancellationToken::new(),
+            handshake_timeouts: HandshakeTimeouts::default(),
+            auth_limiter: Arc::new(AuthRateLimiter::new(
+                crate::limits::AuthRateLimiterConfig::default(),
+            )),
+            pending_guard: None,
         };
         let task = tokio::spawn(run_server_connection(
             BoxedStream::new(server, "test"),
             ctx,
             move |_, _| {
                 let _ = ready.send(());
+                Ok(())
             },
         ));
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -744,6 +780,14 @@ mod tests {
             let mut init = [0; 28];
             peer.read_exact(&mut init).await?;
             assert_eq!(&init[..4], &[0, 128, 0, 1]);
+            // Fence (-312) and ContinuousUpdates (-313) support is announced once, as messages.
+            for _ in 0..2 {
+                peer.write_all(&[2, 0, 0, 2, 255, 255, 254, 200, 255, 255, 254, 199])
+                    .await?;
+            }
+            let mut announced = [0; 11];
+            peer.read_exact(&mut announced).await?;
+            assert_eq!(announced, [248, 0, 0, 0, 0x80, 0, 0, 0, 1, 0, 150]);
             // Raw and DesktopSize (-223).
             peer.write_all(&[2, 0, 0, 2, 0, 0, 0, 0, 255, 255, 255, 33])
                 .await?;

@@ -775,6 +775,9 @@ async fn negotiate_and_authenticate(
     .await?;
 
     complete_security_result(&mut stream, machine).await?;
+    if encrypted {
+        config.verifier.record_encrypted_session(&host_id);
+    }
     Ok(AuthOutcome {
         stream,
         security_type: chosen_sec,
@@ -1526,9 +1529,9 @@ async fn apply_quality_profile(
         rfb_decode::ColorLevel::Full => state.full_color_pf,
         other => other.pixel_format(state.output_order),
     };
-    if desired_pf != state.active_pf {
-        state.pending_pf = Some(desired_pf);
-        if state.caps.continuous_updates_active {
+    if desired_pf != state.active_pf || state.pending_pf.is_some() {
+        let already_waiting = state.pending_pf.replace(desired_pf).is_some();
+        if state.caps.continuous_updates_active && !already_waiting {
             // Pause continuous updates so `EndOfContinuousUpdates` serves as an exact barrier.
             ClientMessage::EnableContinuousUpdates {
                 enable: false,
@@ -1689,21 +1692,13 @@ async fn handle_framebuffer_update(
                     y: header.rect.y,
                 });
             }
+            // `RustVNC` servers up to 0.1.4 announce these two as pseudo-rectangles. The standard
+            // uses `ServerFence` and `EndOfContinuousUpdates` messages instead.
             EncodingId::Pseudo(PseudoEncoding::Fence) => {
                 state.caps.fence = true;
             }
             EncodingId::Pseudo(PseudoEncoding::ContinuousUpdates) => {
                 state.caps.continuous_updates = true;
-                if !state.caps.continuous_updates_active && state.pending_pf.is_none() {
-                    out_buf.clear();
-                    ClientMessage::EnableContinuousUpdates {
-                        enable: true,
-                        rect: Rect::new(0, 0, state.fb_width, state.fb_height),
-                    }
-                    .encode(out_buf)?;
-                    stream.write_and_flush(out_buf).await?;
-                    state.caps.continuous_updates_active = true;
-                }
             }
             EncodingId::Pseudo(PseudoEncoding::QemuExtendedKeyEvent) => {
                 state.caps.qemu_extended_key_event = true;
@@ -1792,14 +1787,26 @@ async fn handle_framebuffer_update(
             pipeline.send(DecodeJob::SetPixelFormat(new_pf))?;
             request_full_refresh = true;
         }
-        ClientMessage::FramebufferUpdateRequest {
-            incremental: !request_full_refresh,
-            rect: Rect::new(0, 0, state.fb_width, state.fb_height),
+        // No update can be in flight here, so this is the safe place to start streaming.
+        if state.caps.continuous_updates {
+            ClientMessage::EnableContinuousUpdates {
+                enable: true,
+                rect: Rect::new(0, 0, state.fb_width, state.fb_height),
+            }
+            .encode(out_buf)?;
+            state.caps.continuous_updates_active = true;
         }
-        .encode(out_buf)?;
+        if !state.caps.continuous_updates_active || request_full_refresh {
+            ClientMessage::FramebufferUpdateRequest {
+                incremental: !request_full_refresh,
+                rect: Rect::new(0, 0, state.fb_width, state.fb_height),
+            }
+            .encode(out_buf)?;
+        }
         stream.write_and_flush(out_buf).await?;
-    } else if resized_this_update {
-        // Re-announce continuous updates for the new virtual desktop bounds.
+    } else if resized_this_update && state.pending_pf.is_none() {
+        // Re-announce continuous updates for the new virtual desktop bounds. While a pixel
+        // format switch is pending, `EndOfContinuousUpdates` does this with the new size.
         ClientMessage::EnableContinuousUpdates {
             enable: true,
             rect: Rect::new(0, 0, state.fb_width, state.fb_height),
@@ -1902,7 +1909,12 @@ async fn handle_server_message(
                     .read_vec_bounded(len, MAX_CUT_TEXT_LEN, "ExtendedServerCutText")
                     .await?;
                 let (maybe_text, maybe_reply) = state.clipboard.on_server_extended(&payload)?;
-                if let Some(reply) = maybe_reply {
+                let resend = if state.view_only {
+                    None
+                } else {
+                    state.clipboard.resend_after_caps()?
+                };
+                for reply in maybe_reply.into_iter().chain(resend) {
                     out_buf.clear();
                     reply.encode(out_buf)?;
                     stream.write_and_flush(out_buf).await?;
@@ -1927,33 +1939,25 @@ async fn handle_server_message(
             Ok(())
         }
         ServerMessageType::EndOfContinuousUpdates => {
-            state.caps.continuous_updates_active = false;
+            // The first message only announces support. Streaming starts after the next update.
+            state.caps.continuous_updates = true;
+            if !state.caps.continuous_updates_active {
+                return Ok(());
+            }
+            // The server stopped streaming: everything it sent before used the old pixel format.
             out_buf.clear();
-            let mut full_refresh = false;
-            if let Some(new_pf) = state.pending_pf.take() {
+            let new_pf = state.pending_pf.take();
+            if let Some(new_pf) = new_pf {
                 ClientMessage::SetPixelFormat(new_pf).encode(out_buf)?;
                 state.active_pf = new_pf;
                 pipeline.send(DecodeJob::SetPixelFormat(new_pf))?;
-                full_refresh = true;
             }
-            if state.caps.continuous_updates {
-                ClientMessage::EnableContinuousUpdates {
-                    enable: true,
-                    rect: Rect::new(0, 0, state.fb_width, state.fb_height),
-                }
-                .encode(out_buf)?;
-                state.caps.continuous_updates_active = true;
-                if full_refresh {
-                    ClientMessage::FramebufferUpdateRequest {
-                        incremental: false,
-                        rect: Rect::new(0, 0, state.fb_width, state.fb_height),
-                    }
-                    .encode(out_buf)?;
-                }
-            } else {
+            let rect = Rect::new(0, 0, state.fb_width, state.fb_height);
+            ClientMessage::EnableContinuousUpdates { enable: true, rect }.encode(out_buf)?;
+            if new_pf.is_some() {
                 ClientMessage::FramebufferUpdateRequest {
-                    incremental: !full_refresh,
-                    rect: Rect::new(0, 0, state.fb_width, state.fb_height),
+                    incremental: false,
+                    rect,
                 }
                 .encode(out_buf)?;
             }
@@ -1974,6 +1978,8 @@ async fn handle_server_message(
             let payload = stream
                 .read_vec_bounded(len, MAX_FENCE_PAYLOAD_LEN, "ServerFence.payload")
                 .await?;
+            // Any `ServerFence` means the server supports the extension.
+            state.caps.fence = true;
 
             if (flags & fence_flags::REQUEST) != 0 {
                 // Echo fence back with REQUEST bit cleared to complete synchronization.

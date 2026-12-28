@@ -15,9 +15,11 @@ use rfb_crypto::{
     VeNCryptSubtype,
 };
 use rfb_transport::{BoxedStream, BufferedStream};
+use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::{Pkcs1v15Encrypt, PrivateKey, PublicKey};
 use rustls::ServerConfig as RustlsServerConfig;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -25,6 +27,7 @@ use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
 
 use crate::error::ServerError;
+use crate::limits::{AuthCheckOutcome, AuthRateLimiter, ClientKey, HandshakeTimeouts};
 use crate::rbac::{AuthenticatedPrincipal, Role, UserAccount};
 
 /// Server-side authentication and transport encryption policy.
@@ -37,9 +40,14 @@ pub struct AuthConfig {
     pub enable_ra256: bool,
     /// Advertise `RA2 (5)` (`RSA-2048` + `AES-128-EAX`). Default: `false`.
     pub enable_ra2: bool,
+    /// Allow `VeNCrypt` `X509Vnc` (TLS + DES challenge-response, only the first 8 password bytes
+    /// are used). Default: `true` for password-only servers; CLI `--username` setups disable it
+    /// unless `--allow-x509-vnc` is passed.
+    pub allow_x509_vnc: bool,
     /// Allow unencrypted `VncAuth (2)` (DES challenge-response). Default: `false` (TLS/RA256 first).
     pub allow_unencrypted_vnc_auth: bool,
-    /// Allow completely unauthenticated/unencrypted `None (1)`. Default: `false` (dev/local tests only).
+    /// Allow unauthenticated access: `None (1)` and `VeNCrypt` `X509None`. Default: `false`
+    /// (dev/local tests only).
     pub allow_none: bool,
     /// Optional VNC-only shared password (used by `X509Vnc`, `RA2Pass`, and `VncAuth`).
     pub vnc_password: Option<Zeroizing<String>>,
@@ -57,6 +65,7 @@ impl fmt::Debug for AuthConfig {
             .field("enable_vencrypt_tls", &self.enable_vencrypt_tls)
             .field("enable_ra256", &self.enable_ra256)
             .field("enable_ra2", &self.enable_ra2)
+            .field("allow_x509_vnc", &self.allow_x509_vnc)
             .field(
                 "allow_unencrypted_vnc_auth",
                 &self.allow_unencrypted_vnc_auth,
@@ -76,6 +85,7 @@ impl Default for AuthConfig {
             enable_vencrypt_tls: true,
             enable_ra256: true,
             enable_ra2: false,
+            allow_x509_vnc: true,
             allow_unencrypted_vnc_auth: false,
             allow_none: false,
             vnc_password: None,
@@ -87,11 +97,37 @@ impl Default for AuthConfig {
 }
 
 impl AuthConfig {
+    /// Rejects a policy that would let viewers in without credentials by accident, or that
+    /// offers no usable security type at all. Unauthenticated access needs [`Self::allow_none`].
+    pub fn validate(&self) -> Result<(), ServerError> {
+        if self.vnc_password.as_ref().is_some_and(|pw| pw.is_empty()) {
+            return Err(ServerError::Config("the VNC password is empty".to_owned()));
+        }
+        if let Some(user) = self.users.iter().find(|user| user.password.is_empty()) {
+            return Err(ServerError::Config(format!(
+                "user '{}' has an empty password",
+                user.username
+            )));
+        }
+        if self.users.is_empty() && self.vnc_password.is_none() && !self.allow_none {
+            return Err(ServerError::Config(
+                "no password or user account is set and unauthenticated access is not allowed"
+                    .to_owned(),
+            ));
+        }
+        if self.offered_security_types().is_empty() {
+            return Err(ServerError::Config(
+                "no enabled security type can use the configured credentials".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Returns the ordered list of top-level RFB [`SecurityTypeId`]s offered to connecting clients.
     #[must_use]
     pub fn offered_security_types(&self) -> Vec<SecurityTypeId> {
         let mut out = Vec::new();
-        if self.enable_vencrypt_tls {
+        if self.enable_vencrypt_tls && !self.offered_vencrypt_subtypes().is_empty() {
             out.push(SecurityTypeId::VeNCrypt);
         }
         if self.enable_ra256 && (!self.users.is_empty() || self.vnc_password.is_some()) {
@@ -109,6 +145,15 @@ impl AuthConfig {
         out
     }
 
+    /// Returns `true` when a DES-based method (`X509Vnc` or `VncAuth`) is enabled with a
+    /// password longer than the 8-byte DES limit.
+    #[must_use]
+    pub fn has_des_truncated_password(&self) -> bool {
+        let des_enabled =
+            (self.enable_vencrypt_tls && self.allow_x509_vnc) || self.allow_unencrypted_vnc_auth;
+        des_enabled && self.vnc_password.as_ref().is_some_and(|pw| pw.len() > 8)
+    }
+
     /// Returns the ordered list of `VeNCrypt 0.2` subtypes offered when `VeNCrypt` is selected.
     #[must_use]
     pub fn offered_vencrypt_subtypes(&self) -> Vec<VeNCryptSubtype> {
@@ -116,10 +161,10 @@ impl AuthConfig {
         if !self.users.is_empty() {
             out.push(VeNCryptSubtype::X509Plain);
         }
-        if self.vnc_password.is_some() {
+        if self.allow_x509_vnc && self.vnc_password.is_some() {
             out.push(VeNCryptSubtype::X509Vnc);
         }
-        if self.allow_none || (self.users.is_empty() && self.vnc_password.is_none()) {
+        if self.allow_none {
             out.push(VeNCryptSubtype::X509None);
         }
         out
@@ -145,8 +190,14 @@ impl AuthConfig {
     }
 
     /// Verifies a password-only login (`RA2Pass`) against `self.vnc_password`.
+    ///
+    /// Disabled whenever username accounts (`self.users`) are configured so password-only
+    /// RA2/RA256 logins can never bypass account authentication.
     #[must_use]
     pub fn verify_vnc_password_plain(&self, candidate: &str) -> Option<AuthenticatedPrincipal> {
+        if !self.users.is_empty() {
+            return None;
+        }
         let expected = self.vnc_password.as_ref()?.as_bytes();
         let given = candidate.as_bytes();
         if expected.len() == given.len() && bool::from(expected.ct_eq(given)) {
@@ -180,7 +231,7 @@ impl AuthConfig {
     }
 }
 
-/// Pre-generated server cryptographic identity (X.509 TLS certificate + RSA-2048 keypair for `RA256`/`RA2`).
+/// Server cryptographic identity (X.509 TLS certificate + RSA-2048 keypair for `RA256`/`RA2`).
 pub struct ServerIdentity {
     /// `tokio-rustls` TLS acceptor ready for `VeNCrypt` `X509*` connections.
     pub tls_acceptor: TlsAcceptor,
@@ -202,21 +253,22 @@ impl fmt::Debug for ServerIdentity {
 }
 
 impl ServerIdentity {
-    /// Generates a fresh self-signed X.509 TLS certificate (`rcgen`) and RSA keypair (`rsa_bits`, default 2048).
-    pub fn generate(san_names: &[String], rsa_bits: usize) -> Result<Self, ServerError> {
-        let names = if san_names.is_empty() {
-            vec!["localhost".to_owned(), "127.0.0.1".to_owned()]
-        } else {
-            san_names.to_vec()
+    /// Builds the identity from a PEM file holding the certificate, its PKCS#8 key and the
+    /// PKCS#1 RSA key.
+    pub(crate) fn from_pem(pem: &[u8]) -> Result<Self, ServerError> {
+        let invalid = |part: &str, err: &dyn fmt::Display| {
+            ServerError::Tls(format!("invalid {part} in the server identity: {err}"))
         };
-        let cert = rcgen::generate_simple_self_signed(names).map_err(|e| {
-            ServerError::Tls(format!("failed to generate self-signed X.509 cert: {e}"))
-        })?;
-        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
-        let key_der =
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
+        let cert =
+            CertificateDer::from_pem_slice(pem).map_err(|e| invalid("TLS certificate", &e))?;
+        let tls_key =
+            PrivatePkcs8KeyDer::from_pem_slice(pem).map_err(|e| invalid("TLS key", &e))?;
+        let rsa_der =
+            PrivatePkcs1KeyDer::from_pem_slice(pem).map_err(|e| invalid("RSA key", &e))?;
+        let rsa_private_key = PrivateKey::from_pkcs1_der(rsa_der.secret_pkcs1_der())
+            .map_err(|e| invalid("RSA key", &e))?;
 
-        let tls_cert_sha256 = hex::encode(Sha256::digest(cert_der.as_ref()));
+        let tls_cert_sha256 = hex::encode(Sha256::digest(cert.as_ref()));
 
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -224,19 +276,13 @@ impl ServerIdentity {
             .with_safe_default_protocol_versions()
             .map_err(|e| ServerError::Tls(format!("rustls version error: {e}")))?
             .with_no_client_auth()
-            .with_single_cert(vec![cert_der], key_der)
+            .with_single_cert(vec![cert], PrivateKeyDer::Pkcs8(tls_key))
             .map_err(|e| ServerError::Tls(format!("rustls single_cert error: {e}")))?;
 
-        let tls_acceptor = TlsAcceptor::from(Arc::new(rustls_cfg));
-
-        let bits = rsa_bits.clamp(1024, 4096);
-        let mut rng = rand::rng();
-        let rsa_private_key = PrivateKey::new(&mut rng, bits)
-            .map_err(|e| ServerError::Tls(format!("RSA keygen failed: {e}")))?;
         let rsa_public_wire = encode_rsa_public_key_wire(&PublicKey::from(&rsa_private_key))?;
 
         Ok(Self {
-            tls_acceptor,
+            tls_acceptor: TlsAcceptor::from(Arc::new(rustls_cfg)),
             tls_cert_sha256,
             rsa_private_key,
             rsa_public_wire,
@@ -261,19 +307,47 @@ pub struct ServerAuthOutcome {
     pub principal: AuthenticatedPrincipal,
 }
 
-/// Executes the RFB server `ProtocolVersion` + `SecurityType` + Auth + `SecurityResult` handshake.
-#[allow(clippy::too_many_lines)]
+/// Executes the RFB server `ProtocolVersion` + `SecurityType` + Auth + `SecurityResult` handshake
+/// with banner/overall timeouts and per-source authentication rate-limiting.
 pub async fn perform_server_handshake(
+    stream: BufferedStream,
+    auth: &AuthConfig,
+    identity: &ServerIdentity,
+    timeouts: HandshakeTimeouts,
+    auth_limiter: &AuthRateLimiter,
+    client_key: ClientKey,
+) -> Result<ServerAuthOutcome, ServerError> {
+    tokio::time::timeout(
+        timeouts.handshake,
+        perform_server_handshake_inner(stream, auth, identity, timeouts, auth_limiter, client_key),
+    )
+    .await
+    .map_err(|_| ServerError::Rfb(RfbError::Timeout))?
+}
+
+#[allow(clippy::too_many_lines)]
+async fn perform_server_handshake_inner(
     mut stream: BufferedStream,
     auth: &AuthConfig,
     identity: &ServerIdentity,
+    timeouts: HandshakeTimeouts,
+    auth_limiter: &AuthRateLimiter,
+    client_key: ClientKey,
 ) -> Result<ServerAuthOutcome, ServerError> {
-    // 1. ProtocolVersion: send RFB 003.008\n and parse client's version banner.
-    stream
-        .write_and_flush(&RfbVersion::V3_8.to_banner())
-        .await?;
-    let mut client_banner = [0u8; RfbVersion::WIRE_LEN];
-    stream.read_exact(&mut client_banner).await?;
+    // 1. ProtocolVersion: send RFB 003.008\n and parse client's version banner under the short
+    //    banner timeout so silent clients and port scanners are dropped quickly.
+    let banner_limit = timeouts.banner.min(timeouts.handshake);
+    let client_banner = tokio::time::timeout(banner_limit, async {
+        stream
+            .write_and_flush(&RfbVersion::V3_8.to_banner())
+            .await?;
+        let mut banner = [0u8; RfbVersion::WIRE_LEN];
+        stream.read_exact(&mut banner).await?;
+        Ok::<[u8; RfbVersion::WIRE_LEN], RfbError>(banner)
+    })
+    .await
+    .map_err(|_| ServerError::Rfb(RfbError::Timeout))??;
+
     let client_ver = RfbVersion::parse_banner(&client_banner)?;
     let negotiated_ver = if client_ver < RfbVersion::V3_7 {
         RfbVersion::V3_3
@@ -282,6 +356,19 @@ pub async fn perform_server_handshake(
     } else {
         RfbVersion::V3_8
     };
+
+    // Reject already-blocked sources before TLS or RSA key exchange to avoid wasting server CPU.
+    if auth_limiter.is_blocked(client_key) {
+        send_security_failure(
+            &mut stream,
+            negotiated_ver,
+            "Too many authentication failures",
+        )
+        .await;
+        return Err(ServerError::Rejected(
+            "too many authentication failures".to_owned(),
+        ));
+    }
 
     let offered = auth.offered_security_types();
     if offered.is_empty() {
@@ -313,9 +400,10 @@ pub async fn perform_server_handshake(
         let raw_choice = stream.read_u8().await?;
         let sec = SecurityTypeId::from(raw_choice);
         if !offered.contains(&sec) {
-            send_security_result_failed(
+            send_security_result_status(
                 &mut stream,
                 negotiated_ver,
+                1,
                 "Client selected an unoffered security type",
             )
             .await;
@@ -338,16 +426,39 @@ pub async fn perform_server_handshake(
                 permissions: auth.default_role.default_permissions(),
             },
         )),
-        SecurityTypeId::VncAuth => negotiate_server_vnc_auth(stream, auth).await,
-        SecurityTypeId::VeNCrypt => negotiate_server_vencrypt(stream, auth, identity).await,
-        SecurityTypeId::Ra2 => negotiate_server_ra2(stream, Ra2Variant::Ra2, auth, identity).await,
+        SecurityTypeId::VncAuth => {
+            negotiate_server_vnc_auth(stream, auth, auth_limiter, client_key).await
+        }
+        SecurityTypeId::VeNCrypt => {
+            negotiate_server_vencrypt(stream, auth, identity, auth_limiter, client_key).await
+        }
+        SecurityTypeId::Ra2 => {
+            negotiate_server_ra2(
+                stream,
+                Ra2Variant::Ra2,
+                auth,
+                identity,
+                auth_limiter,
+                client_key,
+            )
+            .await
+        }
         SecurityTypeId::Ra256 => {
-            negotiate_server_ra2(stream, Ra2Variant::Ra256, auth, identity).await
+            negotiate_server_ra2(
+                stream,
+                Ra2Variant::Ra256,
+                auth,
+                identity,
+                auth_limiter,
+                client_key,
+            )
+            .await
         }
         other => {
-            send_security_result_failed(
+            send_security_result_status(
                 &mut stream,
                 negotiated_ver,
+                1,
                 "Unsupported security type on server",
             )
             .await;
@@ -359,11 +470,19 @@ pub async fn perform_server_handshake(
 
     let (mut stream, security_detail, encrypted, principal) = match auth_res {
         Ok(tuple) => tuple,
-        Err(boxed) => {
-            let (mut fail_stream, reason) = *boxed;
-            send_security_result_failed(&mut fail_stream, negotiated_ver, &reason).await;
-            return Err(ServerError::Rejected(reason));
-        }
+        Err(boxed) => match *boxed {
+            HandshakeStepError::Failed {
+                mut stream,
+                status,
+                reason,
+            } => {
+                send_security_result_status(&mut stream, negotiated_ver, status, &reason).await;
+                return Err(ServerError::Rejected(reason));
+            }
+            HandshakeStepError::Transport(reason) => {
+                return Err(ServerError::Rejected(reason));
+            }
+        },
     };
 
     // 4. Send SecurityResult = 0 (OK).
@@ -399,9 +518,14 @@ async fn send_security_failure(stream: &mut BufferedStream, ver: RfbVersion, rea
     let _ = stream.write_and_flush(&buf).await;
 }
 
-async fn send_security_result_failed(stream: &mut BufferedStream, ver: RfbVersion, reason: &str) {
+async fn send_security_result_status(
+    stream: &mut BufferedStream,
+    ver: RfbVersion,
+    status: u32,
+    reason: &str,
+) {
     let mut buf = Vec::with_capacity(8 + reason.len());
-    buf.extend_from_slice(&1u32.to_be_bytes());
+    buf.extend_from_slice(&status.to_be_bytes());
     if ver == RfbVersion::V3_8 {
         let bytes = reason.as_bytes();
         let len = bytes.len().min(MAX_SECURITY_REASON_LEN);
@@ -412,26 +536,73 @@ async fn send_security_result_failed(stream: &mut BufferedStream, ver: RfbVersio
     let _ = stream.write_and_flush(&buf).await;
 }
 
+enum HandshakeStepError {
+    Failed {
+        stream: BufferedStream,
+        status: u32,
+        reason: String,
+    },
+    Transport(String),
+}
+
 type HandshakeStepResult =
-    Result<(BufferedStream, String, bool, AuthenticatedPrincipal), Box<(BufferedStream, String)>>;
+    Result<(BufferedStream, String, bool, AuthenticatedPrincipal), Box<HandshakeStepError>>;
+
+fn step_failed(stream: BufferedStream, status: u32, reason: String) -> Box<HandshakeStepError> {
+    Box::new(HandshakeStepError::Failed {
+        stream,
+        status,
+        reason,
+    })
+}
+
+fn step_transport(reason: String) -> Box<HandshakeStepError> {
+    Box::new(HandshakeStepError::Transport(reason))
+}
+
+fn finish_credential_check(
+    stream: BufferedStream,
+    detail: String,
+    encrypted: bool,
+    invalid_reason: &str,
+    outcome: AuthCheckOutcome<AuthenticatedPrincipal>,
+) -> HandshakeStepResult {
+    match outcome {
+        AuthCheckOutcome::Allowed(principal) => Ok((stream, detail, encrypted, principal)),
+        AuthCheckOutcome::Failed { .. } => Err(step_failed(stream, 1, invalid_reason.to_owned())),
+        AuthCheckOutcome::Blocked => Err(step_failed(
+            stream,
+            2,
+            "Too many authentication failures".to_owned(),
+        )),
+    }
+}
 
 async fn negotiate_server_vnc_auth(
     mut stream: BufferedStream,
     auth: &AuthConfig,
+    auth_limiter: &AuthRateLimiter,
+    client_key: ClientKey,
 ) -> HandshakeStepResult {
     let mut challenge = [0u8; 16];
     rand::rng().fill_bytes(&mut challenge);
     if let Err(e) = stream.write_and_flush(&challenge).await {
-        return Err(Box::new((stream, format!("VncAuth write failed: {e}"))));
+        return Err(step_transport(format!("VncAuth write failed: {e}")));
     }
     let mut response = [0u8; 16];
     if let Err(e) = stream.read_exact(&mut response).await {
-        return Err(Box::new((stream, format!("VncAuth read failed: {e}"))));
+        return Err(step_transport(format!("VncAuth read failed: {e}")));
     }
-    match auth.verify_vnc_des_response(&challenge, &response) {
-        Some(principal) => Ok((stream, "VncAuth (Unencrypted)".to_owned(), false, principal)),
-        None => Err(Box::new((stream, "Invalid VNC password".to_owned()))),
-    }
+    let outcome = auth_limiter.check_and_record(client_key, || {
+        auth.verify_vnc_des_response(&challenge, &response)
+    });
+    finish_credential_check(
+        stream,
+        "VncAuth (Unencrypted)".to_owned(),
+        false,
+        "Invalid VNC password",
+        outcome,
+    )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -439,33 +610,29 @@ async fn negotiate_server_vencrypt(
     mut stream: BufferedStream,
     auth: &AuthConfig,
     identity: &ServerIdentity,
+    auth_limiter: &AuthRateLimiter,
+    client_key: ClientKey,
 ) -> HandshakeStepResult {
     // 1. VeNCrypt version 0.2
     if let Err(e) = stream.write_and_flush(&[0u8, 2u8]).await {
-        return Err(Box::new((
-            stream,
-            format!("VeNCrypt version write failed: {e}"),
+        return Err(step_transport(format!(
+            "VeNCrypt version write failed: {e}"
         )));
     }
     let mut cli_ver = [0u8; 2];
     if let Err(e) = stream.read_exact(&mut cli_ver).await {
-        return Err(Box::new((
-            stream,
-            format!("VeNCrypt client version read failed: {e}"),
+        return Err(step_transport(format!(
+            "VeNCrypt client version read failed: {e}"
         )));
     }
     if cli_ver[0] != 0 || cli_ver[1] < 2 {
         let _ = stream.write_and_flush(&[1u8]).await;
-        return Err(Box::new((
-            stream,
+        return Err(step_transport(
             "Unsupported VeNCrypt client version".to_owned(),
-        )));
+        ));
     }
     if let Err(e) = stream.write_and_flush(&[0u8]).await {
-        return Err(Box::new((
-            stream,
-            format!("VeNCrypt version ack failed: {e}"),
-        )));
+        return Err(step_transport(format!("VeNCrypt version ack failed: {e}")));
     }
 
     // 2. Offer supported VeNCrypt subtypes
@@ -477,50 +644,41 @@ async fn negotiate_server_vencrypt(
         list_buf.extend_from_slice(&st.to_u32().to_be_bytes());
     }
     if let Err(e) = stream.write_and_flush(&list_buf).await {
-        return Err(Box::new((
-            stream,
-            format!("VeNCrypt subtype write failed: {e}"),
+        return Err(step_transport(format!(
+            "VeNCrypt subtype write failed: {e}"
         )));
     }
 
     let raw_sub = match stream.read_u32_be().await {
         Ok(v) => v,
         Err(e) => {
-            return Err(Box::new((
-                stream,
-                format!("VeNCrypt subtype read failed: {e}"),
-            )));
+            return Err(step_transport(format!("VeNCrypt subtype read failed: {e}")));
         }
     };
     let chosen = VeNCryptSubtype::from_u32(raw_sub);
     if !subtypes.contains(&chosen) {
         let _ = stream.write_and_flush(&[0u8]).await;
-        return Err(Box::new((
-            stream,
-            format!("Client selected unsupported VeNCrypt subtype {chosen:?}"),
+        return Err(step_transport(format!(
+            "Client selected unsupported VeNCrypt subtype {chosen:?}"
         )));
     }
 
     // 3. Upgrade stream to TLS 1.3 (ack = 1)
     if let Err(e) = stream.write_and_flush(&[1u8]).await {
-        return Err(Box::new((stream, format!("VeNCrypt TLS ack failed: {e}"))));
+        return Err(step_transport(format!("VeNCrypt TLS ack failed: {e}")));
     }
     let raw_io = match stream.into_inner_flushed().await {
         Ok(io) => io,
         Err(e) => {
-            return Err(Box::new((
-                BufferedStream::new(BoxedStream::new(tokio::io::empty(), "closed")),
-                format!("VeNCrypt stream unwrap failed: {e}"),
+            return Err(step_transport(format!(
+                "VeNCrypt stream unwrap failed: {e}"
             )));
         }
     };
     let tls_stream = match identity.tls_acceptor.accept(raw_io).await {
         Ok(s) => s,
         Err(e) => {
-            return Err(Box::new((
-                BufferedStream::new(BoxedStream::new(tokio::io::empty(), "closed")),
-                format!("VeNCrypt TLS accept failed: {e}"),
-            )));
+            return Err(step_transport(format!("VeNCrypt TLS accept failed: {e}")));
         }
     };
     let mut stream = BufferedStream::new(BoxedStream::new(tls_stream, "vencrypt-server-tls"));
@@ -541,78 +699,69 @@ async fn negotiate_server_vencrypt(
             let mut challenge = [0u8; 16];
             rand::rng().fill_bytes(&mut challenge);
             if let Err(e) = stream.write_and_flush(&challenge).await {
-                return Err(Box::new((stream, format!("X509Vnc write failed: {e}"))));
+                return Err(step_transport(format!("X509Vnc write failed: {e}")));
             }
             let mut response = [0u8; 16];
             if let Err(e) = stream.read_exact(&mut response).await {
-                return Err(Box::new((stream, format!("X509Vnc read failed: {e}"))));
+                return Err(step_transport(format!("X509Vnc read failed: {e}")));
             }
-            match auth.verify_vnc_des_response(&challenge, &response) {
-                Some(principal) => Ok((
-                    stream,
-                    "VeNCrypt / X509Vnc (TLS 1.3)".to_owned(),
-                    true,
-                    principal,
-                )),
-                None => Err(Box::new((stream, "Invalid VNC password".to_owned()))),
-            }
+            let outcome = auth_limiter.check_and_record(client_key, || {
+                auth.verify_vnc_des_response(&challenge, &response)
+            });
+            finish_credential_check(
+                stream,
+                "VeNCrypt / X509Vnc (TLS 1.3)".to_owned(),
+                true,
+                "Invalid VNC password",
+                outcome,
+            )
         }
         VeNCryptSubtype::X509Plain => {
             let ulen = match stream.read_u32_be().await {
                 Ok(n) => usize::try_from(n).unwrap_or(usize::MAX),
                 Err(e) => {
-                    return Err(Box::new((
-                        stream,
-                        format!("X509Plain user len read failed: {e}"),
+                    return Err(step_transport(format!(
+                        "X509Plain user len read failed: {e}"
                     )));
                 }
             };
             let plen = match stream.read_u32_be().await {
                 Ok(n) => usize::try_from(n).unwrap_or(usize::MAX),
                 Err(e) => {
-                    return Err(Box::new((
-                        stream,
-                        format!("X509Plain pass len read failed: {e}"),
+                    return Err(step_transport(format!(
+                        "X509Plain pass len read failed: {e}"
                     )));
                 }
             };
             let ubytes = match stream.read_vec_bounded(ulen, 1024, "X509Plain.user").await {
                 Ok(b) => b,
                 Err(e) => {
-                    return Err(Box::new((
-                        stream,
-                        format!("X509Plain user read failed: {e}"),
-                    )));
+                    return Err(step_transport(format!("X509Plain user read failed: {e}")));
                 }
             };
             let pbytes = match stream.read_vec_bounded(plen, 1024, "X509Plain.pass").await {
                 Ok(b) => Zeroizing::new(b),
                 Err(e) => {
-                    return Err(Box::new((
-                        stream,
-                        format!("X509Plain pass read failed: {e}"),
-                    )));
+                    return Err(step_transport(format!("X509Plain pass read failed: {e}")));
                 }
             };
             let user = String::from_utf8_lossy(&ubytes);
             let pass = Zeroizing::new(String::from_utf8_lossy(&pbytes).into_owned());
-            match auth.verify_user_pass(&user, &pass) {
-                Some(principal) => Ok((
-                    stream,
-                    "VeNCrypt / X509Plain (TLS 1.3)".to_owned(),
-                    true,
-                    principal,
-                )),
-                None => Err(Box::new((
-                    stream,
-                    "Invalid username or password".to_owned(),
-                ))),
-            }
+            let outcome =
+                auth_limiter.check_and_record(client_key, || auth.verify_user_pass(&user, &pass));
+            finish_credential_check(
+                stream,
+                "VeNCrypt / X509Plain (TLS 1.3)".to_owned(),
+                true,
+                "Invalid username or password",
+                outcome,
+            )
         }
-        other => Err(Box::new((
+        other => Err(step_failed(
             stream,
+            1,
             format!("Unsupported VeNCrypt subtype {other:?}"),
-        ))),
+        )),
     }
 }
 
@@ -622,12 +771,13 @@ async fn negotiate_server_ra2(
     variant: Ra2Variant,
     auth: &AuthConfig,
     identity: &ServerIdentity,
+    auth_limiter: &AuthRateLimiter,
+    client_key: ClientKey,
 ) -> HandshakeStepResult {
     // 1. Send server RSA public key
     if let Err(e) = stream.write_and_flush(&identity.rsa_public_wire).await {
-        return Err(Box::new((
-            stream,
-            format!("RA2 server pubkey write failed: {e}"),
+        return Err(step_transport(format!(
+            "RA2 server pubkey write failed: {e}"
         )));
     }
 
@@ -635,9 +785,8 @@ async fn negotiate_server_ra2(
     let (cli_pub, cli_pub_wire) = match read_rsa_public_key_wire(&mut stream).await {
         Ok(v) => v,
         Err(e) => {
-            return Err(Box::new((
-                stream,
-                format!("RA2 client pubkey read failed: {e}"),
+            return Err(step_transport(format!(
+                "RA2 client pubkey read failed: {e}"
             )));
         }
     };
@@ -650,9 +799,8 @@ async fn negotiate_server_ra2(
         match cli_pub.encrypt(&mut rng, Pkcs1v15Encrypt, &server_random) {
             Ok(ct) => ct,
             Err(e) => {
-                return Err(Box::new((
-                    stream,
-                    format!("RA2 ServerRandom RSA encrypt failed: {e}"),
+                return Err(step_transport(format!(
+                    "RA2 ServerRandom RSA encrypt failed: {e}"
                 )));
             }
         }
@@ -662,9 +810,8 @@ async fn negotiate_server_ra2(
     rnd_msg.extend_from_slice(&enc_len.to_be_bytes());
     rnd_msg.extend_from_slice(&enc_srv);
     if let Err(e) = stream.write_and_flush(&rnd_msg).await {
-        return Err(Box::new((
-            stream,
-            format!("RA2 ServerRandom write failed: {e}"),
+        return Err(step_transport(format!(
+            "RA2 ServerRandom write failed: {e}"
         )));
     }
 
@@ -672,9 +819,8 @@ async fn negotiate_server_ra2(
     let cli_rnd_len = match stream.read_u16_be().await {
         Ok(n) => usize::from(n),
         Err(e) => {
-            return Err(Box::new((
-                stream,
-                format!("RA2 ClientRandom len read failed: {e}"),
+            return Err(step_transport(format!(
+                "RA2 ClientRandom len read failed: {e}"
             )));
         }
     };
@@ -684,76 +830,58 @@ async fn negotiate_server_ra2(
     {
         Ok(b) => b,
         Err(e) => {
-            return Err(Box::new((
-                stream,
-                format!("RA2 ClientRandom read failed: {e}"),
-            )));
+            return Err(step_transport(format!("RA2 ClientRandom read failed: {e}")));
         }
     };
     let client_random = match identity.rsa_private_key.decrypt(Pkcs1v15Encrypt, &enc_cli) {
         Ok(pt) if pt.len() == variant.key_len() => Zeroizing::new(pt),
         Ok(_) => {
-            return Err(Box::new((
-                stream,
+            return Err(step_transport(
                 "RA2 ClientRandom length mismatch".to_owned(),
-            )));
+            ));
         }
         Err(e) => {
-            return Err(Box::new((
-                stream,
-                format!("RA2 ClientRandom decrypt failed: {e}"),
+            return Err(step_transport(format!(
+                "RA2 ClientRandom decrypt failed: {e}"
             )));
         }
     };
 
     // 5. Upgrade to directional AES-EAX stream (server reads with client_key, writes with server_key!)
-    let (client_key, server_key) = variant.derive_session_keys(&server_random, &client_random);
+    let (client_key_bytes, server_key_bytes) =
+        variant.derive_session_keys(&server_random, &client_random);
     let raw_io = match stream.into_inner_flushed().await {
         Ok(io) => io,
         Err(e) => {
-            return Err(Box::new((
-                BufferedStream::new(BoxedStream::new(tokio::io::empty(), "closed")),
-                format!("RA2 stream unwrap failed: {e}"),
-            )));
+            return Err(step_transport(format!("RA2 stream unwrap failed: {e}")));
         }
     };
-    let mut eax = match AesEaxStream::new(raw_io, &client_key, &server_key) {
+    let mut eax = match AesEaxStream::new(raw_io, &client_key_bytes, &server_key_bytes) {
         Ok(s) => s,
         Err(e) => {
-            return Err(Box::new((
-                BufferedStream::new(BoxedStream::new(tokio::io::empty(), "closed")),
-                format!("RA2 AES-EAX init failed: {e}"),
-            )));
+            return Err(step_transport(format!("RA2 AES-EAX init failed: {e}")));
         }
     };
 
     // 5a. Send ServerHash = Hash(ServerPubWire || ClientPubWire) & verify ClientHash
     let srv_hash = variant.hash_parts(&[&identity.rsa_public_wire, &cli_pub_wire]);
     if let Err(e) = eax.write_all(&srv_hash).await {
-        return Err(Box::new((
-            BufferedStream::new(BoxedStream::new(eax, "ra2-server")),
-            format!("RA2 ServerHash write failed: {e}"),
-        )));
+        return Err(step_transport(format!("RA2 ServerHash write failed: {e}")));
     }
     if let Err(e) = eax.flush().await {
-        return Err(Box::new((
-            BufferedStream::new(BoxedStream::new(eax, "ra2-server")),
-            format!("RA2 ServerHash flush failed: {e}"),
-        )));
+        return Err(step_transport(format!("RA2 ServerHash flush failed: {e}")));
     }
     let expected_cli_hash = variant.hash_parts(&[&cli_pub_wire, &identity.rsa_public_wire]);
     let mut got_cli_hash = vec![0u8; variant.hash_len()];
     if let Err(e) = eax.read_exact(&mut got_cli_hash).await {
-        return Err(Box::new((
-            BufferedStream::new(BoxedStream::new(eax, "ra2-server")),
-            format!("RA2 ClientHash read failed: {e}"),
-        )));
+        return Err(step_transport(format!("RA2 ClientHash read failed: {e}")));
     }
     if !bool::from(got_cli_hash.ct_eq(&expected_cli_hash)) {
-        return Err(Box::new((
+        return Err(step_failed(
             BufferedStream::new(BoxedStream::new(eax, "ra2-server")),
+            1,
             "RA2 ClientHash verification failed".to_owned(),
-        )));
+        ));
     }
 
     // 5b. Request credentials (subtype 1 = User+Pass if users exist, else subtype 2 = PassOnly)
@@ -763,73 +891,154 @@ async fn negotiate_server_ra2(
         RA2_SUBTYPE_USER_PASS
     };
     if let Err(e) = eax.write_all(&[subtype]).await {
-        return Err(Box::new((
-            BufferedStream::new(BoxedStream::new(eax, "ra2-server")),
-            format!("RA2 subtype write failed: {e}"),
-        )));
+        return Err(step_transport(format!("RA2 subtype write failed: {e}")));
     }
     if let Err(e) = eax.flush().await {
-        return Err(Box::new((
-            BufferedStream::new(BoxedStream::new(eax, "ra2-server")),
-            format!("RA2 subtype flush failed: {e}"),
-        )));
+        return Err(step_transport(format!("RA2 subtype flush failed: {e}")));
     }
 
     let ulen = match eax.read_u8().await {
         Ok(n) => usize::from(n),
         Err(e) => {
-            return Err(Box::new((
-                BufferedStream::new(BoxedStream::new(eax, "ra2-server")),
-                format!("RA2 user len read failed: {e}"),
-            )));
+            return Err(step_transport(format!("RA2 user len read failed: {e}")));
         }
     };
     let mut ubytes = vec![0u8; ulen];
     if let Err(e) = eax.read_exact(&mut ubytes).await {
-        return Err(Box::new((
-            BufferedStream::new(BoxedStream::new(eax, "ra2-server")),
-            format!("RA2 user read failed: {e}"),
-        )));
+        return Err(step_transport(format!("RA2 user read failed: {e}")));
     }
     let plen = match eax.read_u8().await {
         Ok(n) => usize::from(n),
         Err(e) => {
-            return Err(Box::new((
-                BufferedStream::new(BoxedStream::new(eax, "ra2-server")),
-                format!("RA2 pass len read failed: {e}"),
-            )));
+            return Err(step_transport(format!("RA2 pass len read failed: {e}")));
         }
     };
     let mut pbytes = Zeroizing::new(vec![0u8; plen]);
     if let Err(e) = eax.read_exact(&mut pbytes).await {
-        return Err(Box::new((
-            BufferedStream::new(BoxedStream::new(eax, "ra2-server")),
-            format!("RA2 pass read failed: {e}"),
-        )));
+        return Err(step_transport(format!("RA2 pass read failed: {e}")));
     }
 
     let user = String::from_utf8_lossy(&ubytes);
     let pass = Zeroizing::new(String::from_utf8_lossy(&pbytes).into_owned());
     let wrapped = BufferedStream::new(BoxedStream::new(eax, "ra2-server-aes-eax"));
 
-    let principal = if subtype == RA2_SUBTYPE_USER_PASS {
-        auth.verify_user_pass(&user, &pass)
-    } else {
-        auth.verify_vnc_password_plain(&pass)
-    };
+    let outcome = auth_limiter.check_and_record(client_key, || {
+        if subtype == RA2_SUBTYPE_USER_PASS {
+            auth.verify_user_pass(&user, &pass)
+        } else {
+            auth.verify_vnc_password_plain(&pass)
+        }
+    });
     let detail = match variant {
         Ra2Variant::Ra256 => "RA256 (AES-256-EAX)".to_owned(),
         Ra2Variant::Ra2 => "RA2 (AES-128-EAX)".to_owned(),
         _ => "RA2".to_owned(),
     };
 
-    match principal {
-        Some(p) => Ok((wrapped, detail, true, p)),
-        None => Err(Box::new((wrapped, "Invalid RA2 credentials".to_owned()))),
-    }
+    finish_credential_check(wrapped, detail, true, "Invalid RA2 credentials", outcome)
 }
 
 /// Ensures `RfbError` is used in auth helper conversions.
 pub(crate) fn _check_rfb_err(err: RfbError) -> ServerError {
     ServerError::Rfb(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_credentials_never_enable_unauthenticated_access() {
+        let mut auth = AuthConfig::default();
+        assert!(auth.validate().is_err());
+        assert_eq!(auth.offered_security_types().len(), 0);
+        assert_eq!(auth.offered_vencrypt_subtypes().len(), 0);
+
+        auth.allow_none = true;
+        assert!(auth.validate().is_ok());
+        assert_eq!(
+            auth.offered_vencrypt_subtypes(),
+            [VeNCryptSubtype::X509None]
+        );
+    }
+
+    #[test]
+    fn credentials_must_be_usable() {
+        let mut auth = AuthConfig {
+            vnc_password: Some(Zeroizing::new(String::new())),
+            ..AuthConfig::default()
+        };
+        assert!(auth.validate().is_err(), "empty shared password");
+
+        auth.vnc_password = Some(Zeroizing::new("pw".to_owned()));
+        assert!(auth.validate().is_ok());
+        assert_eq!(auth.offered_vencrypt_subtypes(), [VeNCryptSubtype::X509Vnc]);
+
+        auth.users.push(UserAccount::new("bob", "", Role::Standard));
+        assert!(auth.validate().is_err(), "empty user password");
+
+        auth.users.clear();
+        auth.enable_vencrypt_tls = false;
+        auth.enable_ra256 = false;
+        assert!(auth.validate().is_err(), "no usable security type");
+    }
+
+    #[test]
+    fn username_auth_excludes_x509_vnc_and_password_only_ra2_unless_explicitly_allowed() {
+        let mut auth = AuthConfig {
+            allow_x509_vnc: false,
+            allow_unencrypted_vnc_auth: false,
+            ..AuthConfig::default()
+        };
+        auth.users.push(UserAccount::new(
+            "alice",
+            "long-secret-password",
+            Role::Admin,
+        ));
+        assert!(auth.validate().is_ok());
+        assert_eq!(
+            auth.offered_vencrypt_subtypes(),
+            [VeNCryptSubtype::X509Plain]
+        );
+        assert_eq!(
+            auth.offered_security_types(),
+            [SecurityTypeId::VeNCrypt, SecurityTypeId::Ra256]
+        );
+        assert!(!auth.has_des_truncated_password());
+
+        // Enabling VncAuth alone with vnc_password must NOT offer X509Vnc or password-only RA2.
+        auth.allow_unencrypted_vnc_auth = true;
+        auth.vnc_password = Some(Zeroizing::new("long-secret-password".to_owned()));
+        assert_eq!(
+            auth.offered_vencrypt_subtypes(),
+            [VeNCryptSubtype::X509Plain]
+        );
+        assert!(
+            auth.offered_security_types()
+                .contains(&SecurityTypeId::VncAuth)
+        );
+        assert!(
+            auth.verify_vnc_password_plain("long-secret-password")
+                .is_none()
+        );
+        assert!(auth.has_des_truncated_password());
+
+        // Opting in to X509Vnc adds X509Vnc without enabling password-only RA2.
+        auth.allow_x509_vnc = true;
+        auth.allow_unencrypted_vnc_auth = false;
+        assert_eq!(
+            auth.offered_vencrypt_subtypes(),
+            [VeNCryptSubtype::X509Plain, VeNCryptSubtype::X509Vnc]
+        );
+        assert!(
+            !auth
+                .offered_security_types()
+                .contains(&SecurityTypeId::VncAuth)
+        );
+        assert!(
+            auth.verify_vnc_password_plain("long-secret-password")
+                .is_none()
+        );
+        assert!(auth.has_des_truncated_password());
+    }
 }

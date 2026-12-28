@@ -82,12 +82,24 @@ pub fn query_host_session_info() -> HostSessionInfo {
     }
 }
 
-/// Generates ready-to-run Windows `sc.exe` command lines for installing, starting, stopping,
-/// and uninstalling `RustVncServer` as a Session 0 `LocalSystem` Windows Service.
+/// Generates command lines for an elevated Command Prompt (`cmd.exe`) that create an
+/// administrator-only password file, then install, start, stop, and uninstall `RustVncServer`
+/// as a Session 0 `LocalSystem` Windows Service.
 #[must_use]
 pub fn windows_service_sc_commands(exe_path: &Path) -> Vec<String> {
-    let bin = format!("\"{}\" service", exe_path.display());
+    let dir = r"%ProgramData%\RustVNC Server";
+    let password_file = format!(r"{dir}\password.txt");
+    let bin = format!(
+        r#"\"{}\" service --password-file \"{password_file}\""#,
+        exe_path.display()
+    );
     vec![
+        format!("mkdir \"{dir}\""),
+        // SYSTEM and Administrators only, by SID so it works on every Windows language.
+        format!(
+            "icacls.exe \"{dir}\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F"
+        ),
+        format!("notepad.exe \"{password_file}\""),
         format!(
             "sc.exe create {WINDOWS_SERVICE_NAME} binPath= \"{bin}\" start= auto DisplayName= \"{WINDOWS_SERVICE_DISPLAY_NAME}\""
         ),
@@ -313,9 +325,8 @@ mod tests {
 
         let cmds =
             windows_service_sc_commands(Path::new(r"C:\Program Files\RustVNC\rustvnc-server.exe"));
-        assert!(
-            cmds.iter()
-                .any(|c| c.contains("sc.exe create RustVncServer"))
-        );
+        assert!(cmds.iter().any(|c| c.contains(
+            r#"sc.exe create RustVncServer binPath= "\"C:\Program Files\RustVNC\rustvnc-server.exe\" service --password-file \"%ProgramData%\RustVNC Server\password.txt\"" start= auto"#
+        )));
     }
 }

@@ -3,10 +3,8 @@
 //! OS emergency `Ctrl+Alt+Del` escape (`P6.6`).
 
 use std::path::{Path, PathBuf};
-#[cfg(windows)]
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rfb_core::Rect;
 use rfb_framebuffer::OutputPixelOrder;
@@ -16,6 +14,7 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::capture::CapturedFrame;
+use crate::rbac::ClientPermissions;
 
 /// Maximum accepted custom JPEG privacy curtain file size (16 MiB).
 const MAX_PRIVACY_JPEG_BYTES: usize = 16 * 1024 * 1024;
@@ -213,11 +212,24 @@ pub fn decode_privacy_jpeg_rgba(jpeg_bytes: &[u8]) -> Result<(u16, u16, Vec<u8>)
     Ok((width, height, rgba))
 }
 
+/// Connected viewers whose role allows each part of Privacy Mode.
+#[derive(Debug, Default)]
+struct PrivacyViewers {
+    may_blank: usize,
+    may_lock: usize,
+}
+
 /// Manages host Privacy Mode (screen blanking + local input lock) with guaranteed `Drop` release
 /// so the host machine can never remain locked after the last remote viewer disconnects.
+///
+/// Each part is engaged only while it is enabled in the [`PrivacyConfig`] and at least one
+/// connected viewer has the matching permission.
 #[derive(Debug)]
 pub struct PrivacyController {
     config: Mutex<PrivacyConfig>,
+    /// Held while a change is applied, so concurrent changes cannot leave the OS hooks in a
+    /// different state than the flags.
+    viewers: Mutex<PrivacyViewers>,
     screen_blanked: AtomicBool,
     local_input_locked: AtomicBool,
     os_input_lock_active: AtomicBool,
@@ -231,6 +243,7 @@ impl PrivacyController {
     pub fn new(config: PrivacyConfig) -> Self {
         Self {
             config: Mutex::new(config),
+            viewers: Mutex::default(),
             screen_blanked: AtomicBool::new(false),
             local_input_locked: AtomicBool::new(false),
             os_input_lock_active: AtomicBool::new(false),
@@ -245,11 +258,43 @@ impl PrivacyController {
         self.config.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
-    /// Updates the live [`PrivacyConfig`] (e.g. changing custom curtain JPEG path or RGB).
-    pub fn update_config(&self, new_cfg: PrivacyConfig) {
-        if let Ok(mut guard) = self.config.lock() {
-            *guard = new_cfg;
-        }
+    /// Replaces the live [`PrivacyConfig`] and applies it to the viewers connected now. Without
+    /// a viewer it only takes effect when the next one connects.
+    pub fn update_config(&self, new_cfg: PrivacyConfig) -> PrivacyStatus {
+        let viewers = self.lock_viewers();
+        *self.config.lock().unwrap_or_else(PoisonError::into_inner) = new_cfg;
+        self.refresh(&viewers);
+        self.status()
+    }
+
+    /// Registers a connected viewer and engages the parts of Privacy Mode its permissions allow.
+    /// They are released when the last such viewer drops its lease.
+    #[must_use]
+    pub fn viewer_connected(self: &Arc<Self>, permissions: ClientPermissions) -> PrivacyLease {
+        let lease = PrivacyLease {
+            controller: Arc::clone(self),
+            may_blank: permissions.screen_blanking,
+            may_lock: permissions.local_input_lock,
+        };
+        let mut viewers = self.lock_viewers();
+        viewers.may_blank += usize::from(lease.may_blank);
+        viewers.may_lock += usize::from(lease.may_lock);
+        self.refresh(&viewers);
+        lease
+    }
+
+    /// A poisoned lock must not stop a release, or the host would stay locked.
+    fn lock_viewers(&self) -> MutexGuard<'_, PrivacyViewers> {
+        self.viewers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn refresh(&self, viewers: &PrivacyViewers) {
+        let cfg = self.config();
+        self.apply(
+            cfg.blank_screen && viewers.may_blank > 0,
+            cfg.lock_local_input && viewers.may_lock > 0,
+            &cfg,
+        );
     }
 
     /// Returns the current [`PrivacyStatus`].
@@ -262,14 +307,21 @@ impl PrivacyController {
         }
     }
 
-    /// Engages or disengages physical screen blanking and/or local input lock.
+    /// Engages or disengages physical screen blanking and/or local input lock right away,
+    /// regardless of connected viewers. The next viewer or configuration change overrides it.
     pub fn set_privacy(&self, blank_screen: bool, lock_local_input: bool) -> PrivacyStatus {
-        let cfg = self.config();
+        let _viewers = self.lock_viewers();
+        self.apply(blank_screen, lock_local_input, &self.config());
+        self.status()
+    }
+
+    /// The caller must hold the `viewers` lock.
+    fn apply(&self, blank_screen: bool, lock_local_input: bool, cfg: &PrivacyConfig) {
         let apply_os = cfg.apply_os_hooks;
 
         let prev_blank = self.screen_blanked.swap(blank_screen, Ordering::SeqCst);
         if apply_os && prev_blank != blank_screen {
-            self.apply_screen_blanking_os(blank_screen, &cfg);
+            self.apply_screen_blanking_os(blank_screen, cfg);
         }
 
         let prev_lock = self
@@ -282,8 +334,6 @@ impl PrivacyController {
         } else if !lock_local_input {
             self.os_input_lock_active.store(false, Ordering::SeqCst);
         }
-
-        self.status()
     }
 
     /// Immediately releases both screen blanking and local input lock (safe emergency release).
@@ -334,6 +384,23 @@ impl PrivacyController {
     fn apply_screen_blanking_os(&self, _enable: bool, _cfg: &PrivacyConfig) {}
 }
 
+/// Keeps Privacy Mode available to one connected viewer until dropped.
+#[derive(Debug)]
+pub struct PrivacyLease {
+    controller: Arc<PrivacyController>,
+    may_blank: bool,
+    may_lock: bool,
+}
+
+impl Drop for PrivacyLease {
+    fn drop(&mut self) {
+        let mut viewers = self.controller.lock_viewers();
+        viewers.may_blank -= usize::from(self.may_blank);
+        viewers.may_lock -= usize::from(self.may_lock);
+        self.controller.refresh(&viewers);
+    }
+}
+
 impl Drop for PrivacyController {
     fn drop(&mut self) {
         self.release_all();
@@ -345,8 +412,12 @@ impl Drop for PrivacyController {
 fn apply_local_input_lock_os(lock: bool) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::BlockInput;
     // Windows guarantees `Ctrl+Alt+Del` ALWAYS bypasses `BlockInput(TRUE)` as an emergency escape.
-    // SAFETY: `BlockInput` takes a plain `BOOL`.
-    unsafe { BlockInput(lock).is_ok() }
+    // Only the thread that took the lock can release it, so both calls run on the same thread.
+    crate::input::os_thread::run(move || {
+        // SAFETY: `BlockInput` takes a plain `BOOL`.
+        unsafe { BlockInput(lock).is_ok() }
+    })
+    .unwrap_or(false)
 }
 
 #[cfg(not(windows))]
@@ -513,6 +584,7 @@ fn run_windows_privacy_curtain(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rbac::Role;
 
     fn minimal_1x1_jpeg() -> Vec<u8> {
         vec![
@@ -539,6 +611,37 @@ mod tests {
         assert!(st.screen_blanked && st.local_input_locked);
         ctrl.release_all();
         assert!(!ctrl.status().screen_blanked && !ctrl.status().local_input_locked);
+    }
+
+    #[test]
+    fn privacy_follows_live_settings_only_while_a_permitted_viewer_is_connected() {
+        let cfg = |blank_screen, lock_local_input| PrivacyConfig {
+            blank_screen,
+            lock_local_input,
+            apply_os_hooks: false,
+            ..PrivacyConfig::default()
+        };
+        let engaged = |status: PrivacyStatus| (status.screen_blanked, status.local_input_locked);
+        let ctrl = Arc::new(PrivacyController::new(cfg(false, false)));
+
+        // Turning it on with nobody connected must not touch the host.
+        assert_eq!(engaged(ctrl.update_config(cfg(true, true))), (false, false));
+        let observer = ctrl.viewer_connected(Role::ViewOnly.default_permissions());
+        assert_eq!(engaged(ctrl.status()), (false, false));
+
+        // The setting changed after startup applies, also for a viewer that is not the first.
+        let admin = ctrl.viewer_connected(Role::Admin.default_permissions());
+        assert_eq!(engaged(ctrl.status()), (true, true));
+        assert_eq!(engaged(ctrl.update_config(cfg(true, false))), (true, false));
+        assert_eq!(engaged(ctrl.update_config(cfg(true, true))), (true, true));
+
+        let second = ctrl.viewer_connected(Role::Admin.default_permissions());
+        drop(admin);
+        assert_eq!(engaged(ctrl.status()), (true, true));
+        drop(second);
+        assert_eq!(engaged(ctrl.status()), (false, false));
+        drop(observer);
+        assert_eq!(engaged(ctrl.status()), (false, false));
     }
 
     #[test]
