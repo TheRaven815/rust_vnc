@@ -1,8 +1,8 @@
 //! End-to-end integration tests wiring real `rfb-client` <-> real `rfb-server` (`P6.1`–`P6.8`).
 #![allow(clippy::expect_used, clippy::too_many_lines)]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rfb_client::{SessionConfig, SessionEvent, SessionInput, connect, connect_with_stream};
@@ -15,10 +15,10 @@ use rfb_decode::QualityMode;
 use rfb_framebuffer::OutputPixelOrder;
 use rfb_server::capture::{CaptureBackendKind, CapturedFrame, MonitorInfo, ScreenCapturer};
 use rfb_server::{
-    ApprovalDecision, AuthConfig, ChannelApprover, CloudInboundConfig, InboundCloudAgent,
-    PrivacyConfig, RecordedInput, RecordingInputInjector, RelayControlMessage, RfbServer, Role,
-    ServerConfig, ServerError, ServerEvent, StaticApprover, SyntheticCapturer, UserAccount,
-    read_relay_control, write_relay_control,
+    ApprovalDecision, AuthConfig, ChannelApprover, CloudInboundConfig, HostClipboard,
+    InboundCloudAgent, PrivacyConfig, RecordedInput, RecordingInputInjector, RelayControlMessage,
+    RfbServer, Role, ServerConfig, ServerError, ServerEvent, StaticApprover, SyntheticCapturer,
+    UserAccount, read_relay_control, write_relay_control,
 };
 use rfb_transport::BoxedStream;
 use tokio_util::sync::CancellationToken;
@@ -242,6 +242,105 @@ async fn ra256_and_viewonly_rbac_blocks_input_injection() {
 
     let _ = handle.input_tx.send(SessionInput::Disconnect).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), handle.task).await;
+    srv.shutdown().await;
+}
+
+/// Stands in for the clipboard of the computer being shared.
+#[derive(Debug, Default, Clone)]
+struct FakeClipboard(Arc<Mutex<String>>);
+
+impl HostClipboard for FakeClipboard {
+    fn read(&mut self) -> Option<String> {
+        self.0.lock().ok().map(|text| text.clone())
+    }
+    fn write(&mut self, text: &str) {
+        if let Ok(mut stored) = self.0.lock() {
+            text.clone_into(&mut stored);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_clipboard_is_shared_and_lost_viewer_releases_its_keys() {
+    let injector = RecordingInputInjector::new();
+    let mut clipboard = FakeClipboard::default();
+    clipboard.write("copied before anyone connected");
+    let mut auth = AuthConfig::default();
+    auth.users
+        .push(UserAccount::new("admin", "s3cr3t!", Role::Admin));
+    let cfg = ServerConfig {
+        bind_addr: "127.0.0.1:0".to_owned(),
+        auth,
+        rsa_bits: 1024,
+        ..ServerConfig::default()
+    };
+    let srv = RfbServer::start_with_clipboard(
+        cfg,
+        Box::new(SyntheticCapturer::new(64, 64)),
+        Box::new(injector.clone()),
+        Some(Box::new(clipboard.clone())),
+        Arc::new(StaticApprover::allow()),
+    )
+    .await
+    .expect("start server");
+
+    let mut cli_cfg = SessionConfig::new(srv.local_addr.to_string());
+    cli_cfg.username = Some("admin".to_owned());
+    cli_cfg.password = Some(Zeroizing::new("s3cr3t!".to_owned()));
+    cli_cfg.verifier = test_verifier();
+    let mut handle = connect(cli_cfg).await.expect("connect");
+
+    // Viewer to host. Letters outside Latin-1 only survive in the extended format.
+    let text = "ğüşıöçİ";
+    let send = SessionInput::SetClipboardText(text.to_owned());
+    handle.input_tx.send(send).await.expect("send clipboard");
+    let arrived = async {
+        while clipboard.clone().read().as_deref() != Some(text) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), arrived)
+        .await
+        .expect("host clipboard receives the viewer's text");
+
+    // Host to viewer. Nothing else may arrive: no echo, nothing copied before the connection.
+    clipboard.write("Şifre değil");
+    let received = async {
+        loop {
+            match handle.event_rx.recv().await {
+                Some(SessionEvent::ClipboardText(text)) => break text,
+                Some(_) => {}
+                None => panic!("session ended"),
+            }
+        }
+    };
+    let received = tokio::time::timeout(Duration::from_secs(5), received).await;
+    assert_eq!(received.as_deref(), Ok("Şifre değil"));
+
+    // The connection breaks while Ctrl is held.
+    let ctrl = |down| RecordedInput::Key {
+        down,
+        keysym: 0xFFE3,
+        xt_scancode: None,
+    };
+    let send = SessionInput::KeyEvent {
+        down: true,
+        keysym: 0xFFE3,
+    };
+    handle.input_tx.send(send).await.expect("send key");
+    let recorded = async |event: RecordedInput| {
+        while !injector.snapshot().contains(&event) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), recorded(ctrl(true)))
+        .await
+        .expect("key press");
+    handle.task.abort();
+    drop(handle);
+    tokio::time::timeout(Duration::from_secs(5), recorded(ctrl(false)))
+        .await
+        .expect("held key is released");
     srv.shutdown().await;
 }
 

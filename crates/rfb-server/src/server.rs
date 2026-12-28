@@ -10,10 +10,10 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, mpsc as std_mpsc};
+use std::time::{Duration, Instant};
 
-use rfb_transport::BoxedStream;
+use rfb_transport::{BoxedStream, TcpConfig, configure_socket};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -25,6 +25,8 @@ use crate::connection::{
     ConnectionContext, FrameUpdate, ServerEvent, SidebandEvent, run_server_connection,
 };
 use crate::error::ServerError;
+use crate::host_clipboard::{self, HostClipboard, OsClipboard};
+use crate::input::hub::InputHub;
 use crate::input::{InputInjector, create_default_injector};
 use crate::limits::{
     AuthRateLimiter, AuthRateLimiterConfig, ClientKey, HandshakeTimeouts, PendingHandshakeLimiter,
@@ -169,7 +171,8 @@ struct ServerRuntime {
     config: ServerConfig,
     identity: Arc<ServerIdentity>,
     approver: Arc<dyn ConnectionApprover>,
-    injector: Arc<Mutex<Box<dyn InputInjector>>>,
+    input: Arc<InputHub>,
+    host_clipboard: Option<std_mpsc::Sender<String>>,
     frame_rx: watch::Receiver<Option<FrameUpdate>>,
     sideband_tx: broadcast::Sender<SidebandEvent>,
     events_tx: mpsc::Sender<ServerEvent>,
@@ -219,7 +222,8 @@ impl ServerRuntime {
                 auth: Arc::new(rt.config.auth.clone()),
                 identity: Arc::clone(&rt.identity),
                 approver: Arc::clone(&rt.approver),
-                injector: Arc::clone(&rt.injector),
+                input: Arc::clone(&rt.input),
+                host_clipboard: rt.host_clipboard.clone(),
                 frame_rx: rt.frame_rx.clone(),
                 sideband_tx: rt.sideband_tx.clone(),
                 disconnect_others_on_non_shared: rt.config.disconnect_others_on_non_shared,
@@ -237,13 +241,11 @@ impl ServerRuntime {
             let events_tx = rt.events_tx.clone();
             let active_viewers = Arc::clone(&rt.active_viewers);
             let max_viewers = rt.config.max_viewers;
-            let injector = Arc::clone(&rt.injector);
             let privacy = Arc::clone(&rt.privacy);
             let peer_for_cb = peer_label.clone();
 
             let connection = run_server_connection(stream, ctx, |principal, sec_detail| {
-                let Some(guard) = ViewerGuard::try_acquire(&active_viewers, max_viewers, &injector)
-                else {
+                let Some(guard) = ViewerGuard::try_acquire(&active_viewers, max_viewers) else {
                     return Err(ServerError::Rejected(format!(
                         "maximum viewer limit ({max_viewers}) reached"
                     )));
@@ -257,6 +259,9 @@ impl ServerRuntime {
                     role: principal.role,
                     security_detail: sec_detail.to_owned(),
                 });
+                if let Some(reason) = privacy.shortfall() {
+                    let _ = events_tx.try_send(ServerEvent::PrivacyIncomplete { reason });
+                }
                 Ok(())
             });
             // Revocation must interrupt pending handshakes, approval and blocked writes too.
@@ -267,8 +272,8 @@ impl ServerRuntime {
             };
 
             let was_admitted = viewer_guard.is_some();
-            // RAII drops release Privacy Mode, decrement `active_viewers`, and release held input
-            // keys even on cancellation or panic.
+            // RAII drops release Privacy Mode and decrement `active_viewers` even on cancellation
+            // or panic.
             drop(privacy_lease);
             drop(viewer_guard);
             if was_admitted {
@@ -290,6 +295,36 @@ impl ServerRuntime {
     }
 }
 
+/// Logs a lasting capture failure once in a while instead of on every attempt.
+#[derive(Debug, Default)]
+struct CaptureErrors {
+    last_report: Option<Instant>,
+}
+
+impl CaptureErrors {
+    /// Extra pause after a failed attempt.
+    const PAUSE: Duration = Duration::from_millis(250);
+    const REPORT_INTERVAL: Duration = Duration::from_secs(60);
+
+    /// Returns whether the error was logged.
+    fn report(&mut self, err: &ServerError, now: Instant) -> bool {
+        let due = self
+            .last_report
+            .is_none_or(|at| now.saturating_duration_since(at) >= Self::REPORT_INTERVAL);
+        if due {
+            self.last_report = Some(now);
+            tracing::warn!(target: "RfbServerCapture", %err, "Screen capture fails; still trying");
+        }
+        due
+    }
+
+    fn recovered(&mut self) {
+        if self.last_report.take().is_some() {
+            tracing::info!(target: "RfbServerCapture", "Screen capture works again");
+        }
+    }
+}
+
 fn spawn_capture_pump(
     mut capturer: Box<dyn ScreenCapturer>,
     frame_tx: watch::Sender<Option<FrameUpdate>>,
@@ -304,6 +339,7 @@ fn spawn_capture_pump(
             let suspend = capturer.backend_kind() == CaptureBackendKind::LinuxPipeWire;
             let mut active = true;
             let mut sequence = 0u64;
+            let mut errors = CaptureErrors::default();
             while !cancel.is_cancelled() {
                 let needed = viewers.load(Ordering::Relaxed) > 0;
                 if active != needed {
@@ -317,14 +353,16 @@ fn spawn_capture_pump(
                 if active {
                     match capturer.capture_frame(false) {
                         Ok(Some(frame)) => {
+                            errors.recovered();
                             sequence = sequence.wrapping_add(1);
                             if frame_tx.send(Some((sequence, Arc::new(frame)))).is_err() {
                                 break;
                             }
                         }
-                        Ok(None) => {}
+                        Ok(None) => errors.recovered(),
                         Err(err) => {
-                            tracing::warn!(target: "RfbServerCapture", %err, "Screen capture tick error");
+                            errors.report(&err, Instant::now());
+                            std::thread::sleep(CaptureErrors::PAUSE);
                         }
                     }
                 }
@@ -355,19 +393,46 @@ impl RfbServer {
         #[cfg(target_os = "linux")]
         if crate::wayland::is_session() {
             let (capturer, injector) = crate::wayland::open(&config.auth).await?;
-            return Self::start_with_backends(config, capturer, injector, approver).await;
+            return Self::start_with_clipboard(
+                config,
+                capturer,
+                injector,
+                Some(Box::new(OsClipboard::default())),
+                approver,
+            )
+            .await;
         }
         let capturer = create_default_capturer()?;
         let injector = create_default_injector();
-        Self::start_with_backends(config, capturer, injector, approver).await
+        Self::start_with_clipboard(
+            config,
+            capturer,
+            injector,
+            Some(Box::new(OsClipboard::default())),
+            approver,
+        )
+        .await
     }
 
     /// Starts an inbound RFB server with explicit `capturer`, `injector`, and `approver` backends
     /// (ideal for custom Tray UIs, Session Broker integration, and deterministic CI tests).
+    /// Viewers can share a clipboard with each other, but not with this computer.
     pub async fn start_with_backends(
+        config: ServerConfig,
+        capturer: Box<dyn ScreenCapturer>,
+        injector: Box<dyn InputInjector>,
+        approver: Arc<dyn ConnectionApprover>,
+    ) -> Result<ServerHandle, ServerError> {
+        Self::start_with_clipboard(config, capturer, injector, None, approver).await
+    }
+
+    /// Like [`Self::start_with_backends`], and shares `clipboard` with viewers whose role allows
+    /// it.
+    pub async fn start_with_clipboard(
         config: ServerConfig,
         mut capturer: Box<dyn ScreenCapturer>,
         injector: Box<dyn InputInjector>,
+        clipboard: Option<Box<dyn HostClipboard>>,
         approver: Arc<dyn ConnectionApprover>,
     ) -> Result<ServerHandle, ServerError> {
         config.auth.validate()?;
@@ -417,6 +482,12 @@ impl RfbServer {
             cancel.clone(),
         )?;
 
+        let host_clipboard = clipboard
+            .map(|clipboard| {
+                host_clipboard::spawn(clipboard, sideband_tx.clone(), Arc::clone(&active_viewers))
+            })
+            .transpose()?;
+
         let pending_limiter = Arc::new(PendingHandshakeLimiter::new(
             config.max_pending_handshakes,
             config.max_pending_per_ip,
@@ -432,7 +503,8 @@ impl RfbServer {
             config,
             identity: Arc::clone(&identity),
             approver,
-            injector: Arc::new(Mutex::new(injector)),
+            input: Arc::new(InputHub::new(injector)),
+            host_clipboard,
             frame_rx,
             sideband_tx,
             events_tx,
@@ -479,7 +551,9 @@ fn spawn_accept_loop(
                 res = listener.accept() => {
                     match res {
                         Ok((tcp, peer)) => {
-                            let _ = tcp.set_nodelay(true);
+                            if let Err(err) = configure_socket(&tcp, &TcpConfig::default()) {
+                                tracing::debug!(target: "RfbServer", %err, "Socket options not applied");
+                            }
                             runtime.spawn_connection(
                                 BoxedStream::new(tcp, "tcp-inbound"),
                                 Some(peer),
@@ -494,4 +568,21 @@ fn spawn_accept_loop(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lasting_capture_errors_are_not_logged_on_every_tick() {
+        let mut errors = CaptureErrors::default();
+        let err = ServerError::Capture("access denied".to_owned());
+        let start = Instant::now();
+        assert!(errors.report(&err, start));
+        assert!(!errors.report(&err, start + Duration::from_secs(1)));
+        assert!(errors.report(&err, start + CaptureErrors::REPORT_INTERVAL));
+        errors.recovered();
+        assert!(errors.report(&err, start + CaptureErrors::REPORT_INTERVAL));
+    }
 }

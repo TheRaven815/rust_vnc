@@ -5,6 +5,7 @@
 //! - **macOS:** `CGEventPost` descriptor
 //! - **Recording:** In-memory deterministic injector for CI & unit tests
 
+pub mod hub;
 #[cfg(windows)]
 pub(crate) mod os_thread;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -16,20 +17,35 @@ use std::sync::{Arc, Mutex};
 
 use crate::error::ServerError;
 
+/// Part of the desktop shown to viewers, in desktop pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenArea {
+    /// Left edge on the virtual desktop, negative for a monitor left of the primary one.
+    pub x: i32,
+    /// Top edge on the virtual desktop.
+    pub y: i32,
+    /// Width of the framebuffer.
+    pub width: u16,
+    /// Height of the framebuffer.
+    pub height: u16,
+}
+
 /// Platform-independent OS input injector trait consumed by [`crate::RfbServer`].
+///
+/// [`hub::InputHub`] releases what each viewer holds when it leaves.
 pub trait InputInjector: Send {
-    /// Release held keys and buttons when the last viewer leaves.
+    /// Called after the last viewer left, for backends that keep state of their own.
     fn release_all(&mut self) {}
 
-    /// Injects a pointer move, button transition, or scroll wheel event in framebuffer coordinates.
+    /// Injects a pointer move, button transition, or scroll wheel event. `x` and `y` are
+    /// framebuffer coordinates inside `area`.
     fn inject_pointer(
         &mut self,
         button_mask: u8,
         ext_buttons: u8,
         x: u16,
         y: u16,
-        fb_width: u16,
-        fb_height: u16,
+        area: ScreenArea,
     ) -> Result<(), ServerError>;
 
     /// Injects a keyboard press/release from an X11 `KeySym` and optional XT Set 1 scancode.
@@ -72,8 +88,7 @@ impl InputInjector for NoopInputInjector {
         _ext_buttons: u8,
         _x: u16,
         _y: u16,
-        _fb_width: u16,
-        _fb_height: u16,
+        _area: ScreenArea,
     ) -> Result<(), ServerError> {
         Ok(())
     }
@@ -147,8 +162,7 @@ impl InputInjector for RecordingInputInjector {
         ext_buttons: u8,
         x: u16,
         y: u16,
-        _fb_width: u16,
-        _fb_height: u16,
+        _area: ScreenArea,
     ) -> Result<(), ServerError> {
         if let Ok(mut g) = self.events.lock() {
             g.push(RecordedInput::Pointer {
@@ -198,8 +212,8 @@ pub fn keysym_to_unicode(keysym: u32) -> Option<char> {
     }
     // Legacy X11 Turkish keysyms (ISO-8859-9)
     match keysym {
-        0x02AB => Some('ğ'),
-        0x02BB => Some('Ğ'),
+        0x02AB => Some('Ğ'),
+        0x02BB => Some('ğ'),
         0x02B9 => Some('ı'),
         0x02A9 => Some('İ'),
         0x01BA => Some('ş'),
@@ -218,7 +232,8 @@ mod tests {
         assert_eq!(keysym_to_unicode(0x0100_011F), Some('ğ'));
         assert_eq!(keysym_to_unicode(0x0100_015F), Some('ş'));
         assert_eq!(keysym_to_unicode(0x0100_0130), Some('İ'));
-        assert_eq!(keysym_to_unicode(0x02AB), Some('ğ'));
+        assert_eq!(keysym_to_unicode(0x02AB), Some('Ğ'));
+        assert_eq!(keysym_to_unicode(0x02BB), Some('ğ'));
         assert_eq!(keysym_to_unicode(0xFF0D), None); // Return is a named key, not Unicode
     }
 }

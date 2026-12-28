@@ -51,7 +51,8 @@ impl Default for PrivacyConfig {
     }
 }
 
-/// Live Privacy Mode status snapshot reported to Tray UI and Broker IPC.
+/// Live Privacy Mode status snapshot reported to Tray UI and Broker IPC. Describes what the
+/// computer really does, not what was asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct PrivacyStatus {
     /// Physical screen blanking is currently engaged.
@@ -137,6 +138,7 @@ impl BlankablePixelBuffer {
             return CapturedFrame {
                 width,
                 height,
+                origin: (0, 0),
                 order,
                 pixels,
                 move_rects: Vec::new(),
@@ -151,6 +153,7 @@ impl BlankablePixelBuffer {
         CapturedFrame {
             width,
             height,
+            origin: (0, 0),
             order,
             pixels,
             move_rects: Vec::new(),
@@ -217,6 +220,9 @@ pub fn decode_privacy_jpeg_rgba(jpeg_bytes: &[u8]) -> Result<(u16, u16, Vec<u8>)
 struct PrivacyViewers {
     may_blank: usize,
     may_lock: usize,
+    /// What should be engaged now, whether or not the OS allowed it.
+    want_blank: bool,
+    want_lock: bool,
 }
 
 /// Manages host Privacy Mode (screen blanking + local input lock) with guaranteed `Drop` release
@@ -261,9 +267,9 @@ impl PrivacyController {
     /// Replaces the live [`PrivacyConfig`] and applies it to the viewers connected now. Without
     /// a viewer it only takes effect when the next one connects.
     pub fn update_config(&self, new_cfg: PrivacyConfig) -> PrivacyStatus {
-        let viewers = self.lock_viewers();
+        let mut viewers = self.lock_viewers();
         *self.config.lock().unwrap_or_else(PoisonError::into_inner) = new_cfg;
-        self.refresh(&viewers);
+        self.refresh(&mut viewers);
         self.status()
     }
 
@@ -279,7 +285,7 @@ impl PrivacyController {
         let mut viewers = self.lock_viewers();
         viewers.may_blank += usize::from(lease.may_blank);
         viewers.may_lock += usize::from(lease.may_lock);
-        self.refresh(&viewers);
+        self.refresh(&mut viewers);
         lease
     }
 
@@ -288,13 +294,27 @@ impl PrivacyController {
         self.viewers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn refresh(&self, viewers: &PrivacyViewers) {
+    fn refresh(&self, viewers: &mut PrivacyViewers) {
         let cfg = self.config();
-        self.apply(
-            cfg.blank_screen && viewers.may_blank > 0,
-            cfg.lock_local_input && viewers.may_lock > 0,
-            &cfg,
-        );
+        viewers.want_blank = cfg.blank_screen && viewers.may_blank > 0;
+        viewers.want_lock = cfg.lock_local_input && viewers.may_lock > 0;
+        self.apply(viewers, &cfg);
+    }
+
+    /// Describes the parts of Privacy Mode that should be on but are not, because the operating
+    /// system refused them.
+    #[must_use]
+    pub fn shortfall(&self) -> Option<String> {
+        let viewers = self.lock_viewers();
+        let status = self.status();
+        let mut missing = Vec::new();
+        if viewers.want_blank && !status.screen_blanked {
+            missing.push("the screen could not be blanked and stays visible");
+        }
+        if viewers.want_lock && !status.local_input_locked {
+            missing.push("the local keyboard and mouse could not be locked");
+        }
+        (!missing.is_empty()).then(|| missing.join("; "))
     }
 
     /// Returns the current [`PrivacyStatus`].
@@ -310,29 +330,37 @@ impl PrivacyController {
     /// Engages or disengages physical screen blanking and/or local input lock right away,
     /// regardless of connected viewers. The next viewer or configuration change overrides it.
     pub fn set_privacy(&self, blank_screen: bool, lock_local_input: bool) -> PrivacyStatus {
-        let _viewers = self.lock_viewers();
-        self.apply(blank_screen, lock_local_input, &self.config());
+        let mut viewers = self.lock_viewers();
+        viewers.want_blank = blank_screen;
+        viewers.want_lock = lock_local_input;
+        self.apply(&viewers, &self.config());
         self.status()
     }
 
-    /// The caller must hold the `viewers` lock.
-    fn apply(&self, blank_screen: bool, lock_local_input: bool, cfg: &PrivacyConfig) {
-        let apply_os = cfg.apply_os_hooks;
-
-        let prev_blank = self.screen_blanked.swap(blank_screen, Ordering::SeqCst);
-        if apply_os && prev_blank != blank_screen {
-            self.apply_screen_blanking_os(blank_screen, cfg);
+    /// Brings the OS hooks in line with what is wanted. A part the OS refused is tried again at
+    /// the next change. The caller holds the `viewers` lock.
+    fn apply(&self, viewers: &PrivacyViewers, cfg: &PrivacyConfig) {
+        let (blank, lock) = (viewers.want_blank, viewers.want_lock);
+        if self.screen_blanked.load(Ordering::SeqCst) != blank {
+            let on = if cfg.apply_os_hooks {
+                self.apply_screen_blanking_os(blank, cfg)
+            } else {
+                blank
+            };
+            self.screen_blanked.store(on, Ordering::SeqCst);
         }
-
-        let prev_lock = self
-            .local_input_locked
-            .swap(lock_local_input, Ordering::SeqCst);
-        if apply_os && prev_lock != lock_local_input {
-            let active = apply_local_input_lock_os(lock_local_input);
+        if self.local_input_locked.load(Ordering::SeqCst) != lock {
+            let on = if cfg.apply_os_hooks {
+                apply_local_input_lock_os(lock) && lock
+            } else {
+                lock
+            };
+            self.local_input_locked.store(on, Ordering::SeqCst);
             self.os_input_lock_active
-                .store(lock_local_input && active, Ordering::SeqCst);
-        } else if !lock_local_input {
-            self.os_input_lock_active.store(false, Ordering::SeqCst);
+                .store(on && cfg.apply_os_hooks, Ordering::SeqCst);
+            if lock && !on {
+                tracing::warn!(target: "Privacy", "Local input could not be locked; administrator rights may be needed");
+            }
         }
     }
 
@@ -341,47 +369,75 @@ impl PrivacyController {
         let _ = self.set_privacy(false, false);
     }
 
+    /// Shows or removes the curtain. Returns whether it is up.
     #[cfg(windows)]
-    fn apply_screen_blanking_os(&self, enable: bool, cfg: &PrivacyConfig) {
-        if enable {
-            let stop = Arc::new(AtomicBool::new(false));
-            if let Ok(mut guard) = self.curtain_stop.lock() {
-                if let Some(prev) = guard.take() {
-                    prev.store(true, Ordering::SeqCst);
-                }
-                *guard = Some(Arc::clone(&stop));
-            }
-            let curtain_rgb = cfg.curtain_rgb;
-            let decoded_bgra = cfg.curtain_jpeg_path.as_deref().and_then(|p| {
-                match load_privacy_jpeg_file_rgba(p) {
-                    Ok((w, h, rgba)) => {
-                        let mut bgra = Vec::with_capacity(rgba.len());
-                        for px in rgba.as_chunks::<4>().0 {
-                            bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
-                        }
-                        Some((i32::from(w), i32::from(h), bgra))
-                    }
-                    Err(err) => {
-                        tracing::warn!(target: "Privacy", path = %p.display(), %err, "Failed to load custom JPEG curtain; using solid colour");
-                        None
-                    }
-                }
-            });
-            let _ = std::thread::Builder::new()
-                .name("rfb-privacy-curtain".to_owned())
-                .spawn(move || {
-                    run_windows_privacy_curtain(&stop, curtain_rgb, decoded_bgra);
-                });
-        } else if let Ok(mut guard) = self.curtain_stop.lock()
-            && let Some(prev) = guard.take()
-        {
-            prev.store(true, Ordering::SeqCst);
+    fn apply_screen_blanking_os(&self, enable: bool, cfg: &PrivacyConfig) -> bool {
+        /// Longer than creating a window can take unless something is badly wrong.
+        const START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+        let mut curtain = self
+            .curtain_stop
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(previous) = curtain.take() {
+            previous.store(true, Ordering::SeqCst);
         }
+        if !enable {
+            return false;
+        }
+        let curtain_rgb = cfg.curtain_rgb;
+        let decoded_bgra = cfg.curtain_jpeg_path.as_deref().and_then(|p| {
+            match load_privacy_jpeg_file_rgba(p) {
+                Ok((w, h, rgba)) => {
+                    let mut bgra = Vec::with_capacity(rgba.len());
+                    for px in rgba.as_chunks::<4>().0 {
+                        bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                    }
+                    Some((i32::from(w), i32::from(h), bgra))
+                }
+                Err(err) => {
+                    tracing::warn!(target: "Privacy", path = %p.display(), %err, "Failed to load custom JPEG curtain; using solid colour");
+                    None
+                }
+            }
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ready, started) = std::sync::mpsc::sync_channel(1);
+        let stop_curtain = Arc::clone(&stop);
+        let spawned = std::thread::Builder::new()
+            .name("rfb-privacy-curtain".to_owned())
+            .spawn(move || {
+                run_windows_privacy_curtain(
+                    &stop_curtain,
+                    virtual_desktop(),
+                    curtain_rgb,
+                    decoded_bgra,
+                    &ready,
+                );
+            });
+        let result = spawned.map_err(|err| err.to_string()).and_then(|_| {
+            started
+                .recv_timeout(START_TIMEOUT)
+                .unwrap_or_else(|err| Err(err.to_string()))
+        });
+        if let Err(reason) = result {
+            // Also ends a curtain that comes up late.
+            stop.store(true, Ordering::SeqCst);
+            tracing::warn!(target: "Privacy", %reason, "The screen could not be blanked");
+            return false;
+        }
+        *curtain = Some(stop);
+        true
     }
 
     #[cfg(not(windows))]
     #[allow(clippy::unused_self)]
-    fn apply_screen_blanking_os(&self, _enable: bool, _cfg: &PrivacyConfig) {}
+    fn apply_screen_blanking_os(&self, enable: bool, _cfg: &PrivacyConfig) -> bool {
+        if enable {
+            tracing::warn!(target: "Privacy", "Blanking the screen is only supported on Windows");
+        }
+        false
+    }
 }
 
 /// Keeps Privacy Mode available to one connected viewer until dropped.
@@ -397,7 +453,7 @@ impl Drop for PrivacyLease {
         let mut viewers = self.controller.lock_viewers();
         viewers.may_blank -= usize::from(self.may_blank);
         viewers.may_lock -= usize::from(self.may_lock);
-        self.controller.refresh(&viewers);
+        self.controller.refresh(&mut viewers);
     }
 }
 
@@ -425,15 +481,39 @@ fn apply_local_input_lock_os(_lock: bool) -> bool {
     false
 }
 
-/// Spawns a topmost Windows privacy curtain excluded from DXGI/GDI screen capture via
+/// Position and size of all monitors together.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn virtual_desktop() -> (i32, i32, i32, i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    // SAFETY: `GetSystemMetrics` has no preconditions.
+    unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(640),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(480),
+        )
+    }
+}
+
+/// Shows a topmost Windows privacy curtain excluded from DXGI/GDI screen capture via
 /// `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` so physical onlookers see a blank screen
 /// (or custom `.jpg`/`.jpeg` curtain image) while remote admins continue viewing the live desktop.
+///
+/// Clicks pass through it, so viewers can use the windows underneath, and it never takes the
+/// keyboard focus. Reports to `ready` whether the curtain is up, then runs until `stop`.
 #[cfg(windows)]
 #[allow(unsafe_code, clippy::too_many_lines)]
 fn run_windows_privacy_curtain(
     stop: &AtomicBool,
+    (left, top, width, height): (i32, i32, i32, i32),
     curtain_rgb: [u8; 3],
     custom_bgra: Option<(i32, i32, Vec<u8>)>,
+    ready: &std::sync::mpsc::SyncSender<Result<(), String>>,
 ) {
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
@@ -442,11 +522,11 @@ fn run_windows_privacy_curtain(
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-        GetSystemMetrics, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SM_CXVIRTUALSCREEN,
-        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW,
-        SetWindowDisplayAffinity, ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_PAINT,
-        WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, LWA_ALPHA,
+        MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_SHOWNOACTIVATE,
+        SetLayeredWindowAttributes, SetWindowDisplayAffinity, ShowWindow, TranslateMessage,
+        WDA_EXCLUDEFROMCAPTURE, WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
     use windows::core::w;
 
@@ -517,8 +597,12 @@ fn run_windows_privacy_curtain(
 
     // SAFETY: All Win32 window handles and brushes are created and destroyed on this thread.
     unsafe {
-        let Ok(hinstance) = GetModuleHandleW(None) else {
-            return;
+        let hinstance = match GetModuleHandleW(None) {
+            Ok(hinstance) => hinstance,
+            Err(err) => {
+                let _ = ready.send(Err(format!("no module handle: {err}")));
+                return;
+            }
         };
         let colorref = COLORREF(
             u32::from(curtain_rgb[0])
@@ -536,32 +620,45 @@ fn run_windows_privacy_curtain(
         };
         let _ = RegisterClassW(&raw const wc);
 
-        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(640);
-        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(480);
-
-        let Ok(hwnd) = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        let hwnd = match CreateWindowExW(
+            WS_EX_TOPMOST
+                | WS_EX_TOOLWINDOW
+                | WS_EX_NOACTIVATE
+                // Together these two let the mouse reach windows of other programs below.
+                | WS_EX_LAYERED
+                | WS_EX_TRANSPARENT,
             class_name,
             w!("RustVNC Privacy Mode"),
-            WS_POPUP | WS_VISIBLE,
-            vx,
-            vy,
-            vw,
-            vh,
+            WS_POPUP,
+            left,
+            top,
+            width,
+            height,
             None,
             None,
             Some(hinstance.into()),
             None,
-        ) else {
-            let _ = DeleteObject(brush.into());
-            return;
+        ) {
+            Ok(hwnd) => hwnd,
+            Err(err) => {
+                let _ = DeleteObject(brush.into());
+                let _ = ready.send(Err(format!("no curtain window: {err}")));
+                return;
+            }
         };
 
         // Exclude curtain from screen capture so the remote admin sees the live desktop underneath.
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        // Without that viewers would only see the curtain, so it must not go up.
+        let prepared = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)
+            .and_then(|()| SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE));
+        if let Err(err) = prepared {
+            let _ = DestroyWindow(hwnd);
+            let _ = DeleteObject(brush.into());
+            let _ = ready.send(Err(format!("curtain cannot be hidden from viewers: {err}")));
+            return;
+        }
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = ready.send(Ok(()));
 
         let mut msg = MSG::default();
         while !stop.load(Ordering::SeqCst) {
@@ -611,6 +708,56 @@ mod tests {
         assert!(st.screen_blanked && st.local_input_locked);
         ctrl.release_all();
         assert!(!ctrl.status().screen_blanked && !ctrl.status().local_input_locked);
+    }
+
+    /// A 1x1 window outside every monitor, so the test never covers the screen.
+    #[cfg(windows)]
+    #[test]
+    #[allow(unsafe_code)]
+    fn curtain_is_hidden_from_capture_and_lets_clicks_through()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, GWL_EXSTYLE, GetWindowDisplayAffinity, GetWindowLongW,
+            WDA_EXCLUDEFROMCAPTURE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+        };
+        use windows::core::w;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ready, started) = std::sync::mpsc::sync_channel(1);
+        let curtain = std::thread::spawn({
+            let stop = Arc::clone(&stop);
+            move || run_windows_privacy_curtain(&stop, (-32000, -32000, 1, 1), [0; 3], None, &ready)
+        });
+        started.recv_timeout(std::time::Duration::from_secs(10))??;
+        // SAFETY: Read-only queries with a valid out pointer.
+        let (affinity, style) = unsafe {
+            let hwnd = FindWindowW(w!("RustVncPrivacyCurtain"), None)?;
+            let mut affinity = 0;
+            GetWindowDisplayAffinity(hwnd, &raw mut affinity)?;
+            (affinity, GetWindowLongW(hwnd, GWL_EXSTYLE).cast_unsigned())
+        };
+        stop.store(true, Ordering::SeqCst);
+        assert!(curtain.join().is_ok());
+        assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE.0);
+        let wanted = (WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE).0;
+        assert_eq!(style & wanted, wanted);
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unsupported_privacy_mode_is_reported_instead_of_claimed() {
+        let ctrl = Arc::new(PrivacyController::new(PrivacyConfig {
+            blank_screen: true,
+            lock_local_input: true,
+            ..PrivacyConfig::default()
+        }));
+        assert_eq!(ctrl.shortfall(), None);
+        let viewer = ctrl.viewer_connected(Role::Admin.default_permissions());
+        assert_eq!(ctrl.status(), PrivacyStatus::default());
+        assert!(ctrl.shortfall().is_some());
+        drop(viewer);
+        assert_eq!(ctrl.shortfall(), None);
     }
 
     #[test]

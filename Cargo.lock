@@ -4385,7 +4385,6 @@ name = "rfb-client"
 version = "0.1.4"
 dependencies = [
  "bytes",
- "flate2",
  "rand 0.10.5",
  "rfb-config",
  "rfb-core",
@@ -4434,6 +4433,7 @@ name = "rfb-core"
 version = "0.1.4"
 dependencies = [
  "bytes",
+ "flate2",
  "proptest",
  "thiserror 2.0.21",
 ]
@@ -4515,6 +4515,7 @@ dependencies = [
 name = "rfb-server"
 version = "0.1.4"
 dependencies = [
+ "arboard",
  "ashpd",
  "bytes",
  "clap",

@@ -15,6 +15,7 @@ use rfb_framebuffer::OutputPixelOrder;
 
 use crate::encoder::{MoveRect, TileDiffer};
 use crate::error::ServerError;
+use crate::input::ScreenArea;
 
 /// Active screen capture backend implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +84,8 @@ pub struct CapturedFrame {
     pub width: u16,
     /// Frame height in pixels.
     pub height: u16,
+    /// Position of the top-left pixel on the host's virtual desktop.
+    pub origin: (i32, i32),
     /// Byte order of `pixels` (`Bgra8` on Windows DXGI/GDI, `Rgba8` on synthetic).
     pub order: OutputPixelOrder,
     /// Tightly-packed 32-bit pixels (`width * height * 4` bytes, row-major).
@@ -91,6 +94,19 @@ pub struct CapturedFrame {
     pub move_rects: Vec<MoveRect>,
     /// Damaged regions to encode and transmit to viewers.
     pub dirty_rects: Vec<Rect>,
+}
+
+impl CapturedFrame {
+    /// The part of the desktop this frame shows.
+    #[must_use]
+    pub const fn area(&self) -> ScreenArea {
+        ScreenArea {
+            x: self.origin.0,
+            y: self.origin.1,
+            width: self.width,
+            height: self.height,
+        }
+    }
 }
 
 /// Platform-independent screen capture trait consumed by [`crate::RfbServer`].
@@ -115,13 +131,20 @@ pub trait ScreenCapturer: Send {
     /// Returns the enumerated list of attached displays (`MonitorSelect` / `ExtendedDesktopSize`).
     fn monitors(&self) -> Vec<MonitorInfo>;
 
-    /// Selects a single monitor by index (`Some(idx)`) or the entire virtual desktop (`None`).
+    /// Selects a single monitor by index (`Some(idx)`) or the platform default (`None`):
+    /// the primary monitor on Windows, the whole screen elsewhere.
     fn select_monitor(&mut self, index: Option<usize>) -> Result<(), ServerError>;
 
     /// Captures the latest screen state. Returns `Ok(None)` when no pixels changed since the
     /// previous capture; returns `Ok(Some(frame))` when new damage or moves are available.
     /// When `force_full` is `true`, always returns a full-screen dirty frame.
     fn capture_frame(&mut self, force_full: bool) -> Result<Option<CapturedFrame>, ServerError>;
+}
+
+/// Prepares this process for capturing the screen. Call once at startup, before any window opens.
+pub fn prepare_process() {
+    #[cfg(windows)]
+    windows::enable_dpi_awareness();
 }
 
 /// Creates the best available platform [`ScreenCapturer`] for the current OS.
@@ -140,7 +163,9 @@ pub fn create_default_capturer() -> Result<Box<dyn ScreenCapturer>, ServerError>
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        Ok(Box::new(SyntheticCapturer::new(1280, 720)))
+        Err(ServerError::Capture(
+            "screen capture is not supported on this operating system".to_owned(),
+        ))
     }
 }
 
@@ -260,6 +285,7 @@ impl ScreenCapturer for SyntheticCapturer {
         Ok(Some(CapturedFrame {
             width: self.width,
             height: self.height,
+            origin: (0, 0),
             order: OutputPixelOrder::Rgba8,
             pixels: self.pixels.clone(),
             move_rects: Vec::new(),

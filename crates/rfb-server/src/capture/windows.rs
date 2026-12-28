@@ -2,36 +2,41 @@
 //! - Primary: **DXGI Desktop Duplication API** (`IDXGIOutput1::DuplicateOutput`) reading GPU
 //!   frames plus hardware `GetFrameDirtyRects` and `GetFrameMoveRects` (direct RFB `CopyRect`!)
 //! - Automatic fallback: **Win32 GDI** (`BitBlt` + `GetDIBits`) for UAC/Winlogon/RDP/headless
-//!   sessions where DXGI Desktop Duplication is unavailable.
+//!   sessions where DXGI Desktop Duplication is unavailable. DXGI is tried again later.
+//! - Both show the same monitor: the selected one, or the primary one.
 //! - Multi-monitor inventory via `EnumDisplayMonitors`.
 
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
 
 use rfb_core::Rect;
 use rfb_framebuffer::OutputPixelOrder;
 use windows::Win32::Foundation::{HMODULE, LPARAM, RECT};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE90,
+    DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-    DXGI_OUTDUPL_MOVE_RECT, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    CreateDXGIFactory1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
+    IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW,
     HDC, HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 use windows::core::{BOOL, Interface};
 
 use super::{CaptureBackendKind, CapturedFrame, MonitorInfo, ScreenCapturer};
@@ -106,25 +111,119 @@ pub fn enumerate_windows_monitors() -> Vec<MonitorInfo> {
     monitors
 }
 
+/// Makes Windows report real pixels on scaled displays. Capture and pointer coordinates only
+/// match when they use the same unit. Has no effect once the process has chosen a DPI mode.
+pub(crate) fn enable_dpi_awareness() {
+    // SAFETY: Takes a constant context value.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+/// Maps desktop images, which DXGI always delivers unrotated, to what the monitor shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rotation {
+    None,
+    Clockwise90,
+    Half,
+    Clockwise270,
+}
+
+impl Rotation {
+    const fn from_dxgi(mode: DXGI_MODE_ROTATION) -> Self {
+        match mode {
+            DXGI_MODE_ROTATION_ROTATE90 => Self::Clockwise90,
+            DXGI_MODE_ROTATION_ROTATE180 => Self::Half,
+            DXGI_MODE_ROTATION_ROTATE270 => Self::Clockwise270,
+            _ => Self::None,
+        }
+    }
+
+    /// Size on the monitor of an unrotated `width x height` image.
+    const fn size(self, width: u16, height: u16) -> (u16, u16) {
+        match self {
+            Self::None | Self::Half => (width, height),
+            Self::Clockwise90 | Self::Clockwise270 => (height, width),
+        }
+    }
+
+    /// Maps `rect` of an unrotated `width x height` image.
+    const fn rect(self, r: Rect, width: u16, height: u16) -> Rect {
+        let right = width.saturating_sub(r.x.saturating_add(r.width));
+        let bottom = height.saturating_sub(r.y.saturating_add(r.height));
+        match self {
+            Self::None => r,
+            Self::Clockwise90 => Rect::new(bottom, r.x, r.height, r.width),
+            Self::Half => Rect::new(right, bottom, r.width, r.height),
+            Self::Clockwise270 => Rect::new(r.y, right, r.height, r.width),
+        }
+    }
+
+    /// Copies unrotated 32-bit pixels from `src`, whose rows are `pitch` bytes apart, to the
+    /// tightly packed `dst`.
+    fn copy(self, src: &[u8], pitch: usize, (width, height): (u16, u16), dst: &mut [u8]) {
+        let (w, h) = (usize::from(width), usize::from(height));
+        for (y, row) in src.chunks(pitch).take(h).enumerate() {
+            let row = &row[..w * 4];
+            // Position of the first pixel of this row and distance to the next one, in pixels.
+            let (start, step) = match self {
+                Self::None => {
+                    dst[y * w * 4..][..w * 4].copy_from_slice(row);
+                    continue;
+                }
+                Self::Half => (w * h - 1 - y * w, -1),
+                Self::Clockwise90 => (h - 1 - y, h.cast_signed()),
+                Self::Clockwise270 => (h * (w - 1) + y, -h.cast_signed()),
+            };
+            let mut at = start;
+            for pixel in row.as_chunks::<4>().0 {
+                dst[at * 4..][..4].copy_from_slice(pixel);
+                at = at.wrapping_add_signed(step);
+            }
+        }
+    }
+}
+
+/// Converts a DXGI rectangle, or returns `None` when it is empty.
+fn to_rect(r: RECT) -> Option<Rect> {
+    let side = |v: i32| u16::try_from(v.max(0)).unwrap_or(0);
+    let (w, h) = (side(r.right - r.left), side(r.bottom - r.top));
+    (w > 0 && h > 0).then(|| Rect::new(side(r.left), side(r.top), w, h))
+}
+
 struct DxgiState {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
-    staging: ID3D11Texture2D,
+    rotation: Rotation,
+    /// CPU-readable copy of the desktop image and its unrotated size.
+    staging: Option<(ID3D11Texture2D, u16, u16)>,
+    /// Last image as shown on the monitor. Empty until the first one arrives.
+    frame_buf: Vec<u8>,
     width: u16,
     height: u16,
-    frame_buf: Vec<u8>,
+    origin: (i32, i32),
+    connected_at: Instant,
 }
 
 impl DxgiState {
-    fn try_new(output_index: u32) -> Result<Self, String> {
+    /// A working duplication delivers the current image right away. On some laptops with two
+    /// graphics chips Windows attaches it to the wrong one, which reports no error but never
+    /// delivers anything.
+    const FIRST_IMAGE_TIMEOUT: Duration = Duration::from_secs(1);
+
+    const fn has_image(&self) -> bool {
+        !self.frame_buf.is_empty()
+    }
+
+    fn try_new(monitor: &MonitorInfo) -> Result<Self, String> {
+        let (adapter, output) = Self::find_output(monitor)?;
         // SAFETY: Standard D3D11 device + DXGI output duplication initialization sequence.
         unsafe {
             let mut device: Option<ID3D11Device> = None;
             let mut context: Option<ID3D11DeviceContext> = None;
+            // An output can only be duplicated by a device of the adapter it is connected to.
             D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 None,
@@ -137,238 +236,284 @@ impl DxgiState {
 
             let device = device.ok_or_else(|| "D3D11 device missing".to_owned())?;
             let context = context.ok_or_else(|| "D3D11 context missing".to_owned())?;
-
-            let dxgi_device: IDXGIDevice = device
-                .cast()
-                .map_err(|e| format!("IDXGIDevice cast failed: {e}"))?;
-            let adapter = dxgi_device
-                .GetAdapter()
-                .map_err(|e| format!("GetAdapter failed: {e}"))?;
-            let output = adapter
-                .EnumOutputs(output_index)
-                .map_err(|e| format!("EnumOutputs({output_index}) failed: {e}"))?;
-            let output1: IDXGIOutput1 = output
-                .cast()
-                .map_err(|e| format!("IDXGIOutput1 cast failed: {e}"))?;
-            let duplication = output1
+            let duplication = output
                 .DuplicateOutput(&device)
                 .map_err(|e| format!("DuplicateOutput failed: {e}"))?;
-
-            let desc = duplication.GetDesc();
-            let width = u16::try_from(desc.ModeDesc.Width.max(1)).unwrap_or(1920);
-            let height = u16::try_from(desc.ModeDesc.Height.max(1)).unwrap_or(1080);
-
-            let tex_desc = D3D11_TEXTURE2D_DESC {
-                Width: u32::from(width),
-                Height: u32::from(height),
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: desc.ModeDesc.Format,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-            };
-            let mut staging: Option<ID3D11Texture2D> = None;
-            device
-                .CreateTexture2D(&raw const tex_desc, None, Some(&raw mut staging))
-                .map_err(|e| format!("CreateTexture2D staging failed: {e}"))?;
-            let staging = staging.ok_or_else(|| "staging texture missing".to_owned())?;
+            let rotation = Rotation::from_dxgi(duplication.GetDesc().Rotation);
 
             Ok(Self {
                 device,
                 context,
                 duplication,
-                staging,
-                width,
-                height,
-                frame_buf: vec![0u8; usize::from(width) * usize::from(height) * 4],
+                rotation,
+                staging: None,
+                frame_buf: Vec::new(),
+                width: monitor.width,
+                height: monitor.height,
+                origin: (monitor.x, monitor.y),
+                connected_at: Instant::now(),
             })
         }
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn acquire(&mut self, force_full: bool) -> Result<Option<CapturedFrame>, DxgiAcquireError> {
+    fn find_output(monitor: &MonitorInfo) -> Result<(IDXGIAdapter1, IDXGIOutput1), String> {
+        // SAFETY: Plain COM enumeration; every returned interface is reference counted.
+        unsafe {
+            let factory: IDXGIFactory1 =
+                CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1 failed: {e}"))?;
+            for adapter in (0..).map_while(|i| factory.EnumAdapters1(i).ok()) {
+                for output in (0..).map_while(|i| adapter.EnumOutputs(i).ok()) {
+                    let Ok(desc) = output.GetDesc() else {
+                        continue;
+                    };
+                    let name = String::from_utf16_lossy(&desc.DeviceName);
+                    if name.trim_end_matches('\0') == monitor.name {
+                        let output = output
+                            .cast()
+                            .map_err(|e| format!("IDXGIOutput1 cast failed: {e}"))?;
+                        return Ok((adapter, output));
+                    }
+                }
+            }
+        }
+        Err(format!("no DXGI output named {}", monitor.name))
+    }
+
+    fn frame(&self, move_rects: Vec<MoveRect>, dirty_rects: Vec<Rect>) -> CapturedFrame {
+        CapturedFrame {
+            width: self.width,
+            height: self.height,
+            origin: self.origin,
+            order: OutputPixelOrder::Bgra8,
+            pixels: self.frame_buf.clone(),
+            move_rects,
+            dirty_rects,
+        }
+    }
+
+    /// Returns `None` when nothing changed since the last frame.
+    fn acquire(&mut self, force_full: bool) -> Result<Option<CapturedFrame>, String> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
         // SAFETY: `AcquireNextFrame` is balanced with `ReleaseFrame` before returning on success.
-        let hr = unsafe {
+        let acquired = unsafe {
             self.duplication
                 .AcquireNextFrame(16, &raw mut info, &raw mut resource)
         };
-        if let Err(err) = hr {
-            if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
-                if force_full && !self.frame_buf.is_empty() {
-                    return Ok(Some(CapturedFrame {
-                        width: self.width,
-                        height: self.height,
-                        order: OutputPixelOrder::Bgra8,
-                        pixels: self.frame_buf.clone(),
-                        move_rects: Vec::new(),
-                        dirty_rects: vec![Rect::new(0, 0, self.width, self.height)],
-                    }));
-                }
-                return Ok(None);
+        let first = !self.has_image();
+        let damage = match acquired {
+            Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => None,
+            Err(err) => return Err(err.to_string()),
+            // Zero means only the mouse pointer moved or changed; the image is the same.
+            Ok(()) if info.LastPresentTime == 0 && !first => {
+                self.release_frame();
+                None
             }
-            if err.code() == DXGI_ERROR_ACCESS_LOST {
-                return Err(DxgiAcquireError::AccessLost);
+            Ok(()) => {
+                let damage = resource
+                    .ok_or_else(|| "missing resource".to_owned())
+                    .and_then(|resource| self.read_image(&resource))
+                    .map(|()| self.damage(info.TotalMetadataBufferSize as usize));
+                self.release_frame();
+                Some(damage?)
             }
-            return Err(DxgiAcquireError::Other(err.to_string()));
+        };
+        let full = || vec![Rect::new(0, 0, self.width, self.height)];
+        Ok(match damage {
+            None if force_full && !first => Some(self.frame(Vec::new(), full())),
+            None => None,
+            // Without any details about what changed, everything may have.
+            Some((moves, dirty))
+                if force_full || first || (moves.is_empty() && dirty.is_empty()) =>
+            {
+                Some(self.frame(Vec::new(), full()))
+            }
+            Some((moves, dirty)) => Some(self.frame(moves, dirty)),
+        })
+    }
+
+    fn release_frame(&self) {
+        // SAFETY: Only called after `AcquireNextFrame` succeeded.
+        let _ = unsafe { self.duplication.ReleaseFrame() };
+    }
+
+    /// Copies the acquired desktop image to `frame_buf`, turned the way the monitor shows it.
+    fn read_image(&mut self, resource: &IDXGIResource) -> Result<(), String> {
+        let texture: ID3D11Texture2D = resource
+            .cast()
+            .map_err(|e| format!("texture cast failed: {e}"))?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `desc` is a valid out pointer.
+        unsafe { texture.GetDesc(&raw mut desc) };
+        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+            return Err(format!("unsupported desktop format {}", desc.Format.0));
         }
+        let size = u16::try_from(desc.Width)
+            .ok()
+            .zip(u16::try_from(desc.Height).ok())
+            .filter(|&(w, h)| w > 0 && h > 0);
+        let Some((raw_w, raw_h)) = size else {
+            return Err("unsupported desktop size".to_owned());
+        };
+        if !matches!(self.staging, Some((_, w, h)) if (w, h) == (raw_w, raw_h)) {
+            self.staging = Some((self.create_staging(&desc)?, raw_w, raw_h));
+            (self.width, self.height) = self.rotation.size(raw_w, raw_h);
+            self.frame_buf.clear();
+            self.frame_buf
+                .resize(usize::from(raw_w) * usize::from(raw_h) * 4, 0);
+        }
+        let Some((staging, ..)) = &self.staging else {
+            return Err("staging texture missing".to_owned());
+        };
 
-        let result = (|| -> Result<Option<CapturedFrame>, DxgiAcquireError> {
-            let mut move_rects = Vec::new();
-            let mut dirty_rects = Vec::new();
-
-            if info.TotalMetadataBufferSize > 0 {
-                // 1. Read DXGI MoveRects -> RFB CopyRect
-                let mut move_buf_size = 0u32;
-                let max_moves = (info.TotalMetadataBufferSize as usize)
-                    / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>().max(1);
-                if max_moves > 0 {
-                    let mut raw_moves = vec![DXGI_OUTDUPL_MOVE_RECT::default(); max_moves];
-                    let bytes = u32::try_from(
-                        raw_moves.len() * std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>(),
-                    )
-                    .unwrap_or(0);
-                    // SAFETY: Buffer size matches allocation in bytes.
-                    if unsafe {
-                        self.duplication.GetFrameMoveRects(
-                            bytes,
-                            raw_moves.as_mut_ptr(),
-                            &raw mut move_buf_size,
-                        )
-                    }
-                    .is_ok()
-                    {
-                        let count = (move_buf_size as usize)
-                            / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
-                        for mv in raw_moves.into_iter().take(count) {
-                            let dx = u16::try_from(mv.DestinationRect.left.max(0)).unwrap_or(0);
-                            let dy = u16::try_from(mv.DestinationRect.top.max(0)).unwrap_or(0);
-                            let dw = u16::try_from(
-                                (mv.DestinationRect.right - mv.DestinationRect.left).max(0),
-                            )
-                            .unwrap_or(0);
-                            let dh = u16::try_from(
-                                (mv.DestinationRect.bottom - mv.DestinationRect.top).max(0),
-                            )
-                            .unwrap_or(0);
-                            let sx = u16::try_from(mv.SourcePoint.x.max(0)).unwrap_or(0);
-                            let sy = u16::try_from(mv.SourcePoint.y.max(0)).unwrap_or(0);
-                            if dw > 0 && dh > 0 {
-                                move_rects.push(MoveRect {
-                                    src_x: sx,
-                                    src_y: sy,
-                                    dst: Rect::new(dx, dy, dw, dh),
-                                });
-                            }
-                        }
-                    }
-                }
-
-                // 2. Read DXGI DirtyRects
-                let mut dirty_buf_size = 0u32;
-                let max_dirty =
-                    (info.TotalMetadataBufferSize as usize) / std::mem::size_of::<RECT>().max(1);
-                if max_dirty > 0 {
-                    let mut raw_dirty = vec![RECT::default(); max_dirty];
-                    let bytes =
-                        u32::try_from(raw_dirty.len() * std::mem::size_of::<RECT>()).unwrap_or(0);
-                    // SAFETY: Buffer size matches allocation in bytes.
-                    if unsafe {
-                        self.duplication.GetFrameDirtyRects(
-                            bytes,
-                            raw_dirty.as_mut_ptr(),
-                            &raw mut dirty_buf_size,
-                        )
-                    }
-                    .is_ok()
-                    {
-                        let count = (dirty_buf_size as usize) / std::mem::size_of::<RECT>();
-                        for r in raw_dirty.into_iter().take(count) {
-                            let x = u16::try_from(r.left.max(0)).unwrap_or(0);
-                            let y = u16::try_from(r.top.max(0)).unwrap_or(0);
-                            let w = u16::try_from((r.right - r.left).max(0)).unwrap_or(0);
-                            let h = u16::try_from((r.bottom - r.top).max(0)).unwrap_or(0);
-                            if w > 0 && h > 0 {
-                                dirty_rects.push(Rect::new(x, y, w, h));
-                            }
-                        }
-                    }
-                }
-            }
-
-            if force_full || (dirty_rects.is_empty() && move_rects.is_empty()) {
-                dirty_rects.clear();
-                dirty_rects.push(Rect::new(0, 0, self.width, self.height));
-            }
-
-            // Copy desktop surface into CPU-readable staging texture and read rows.
-            let res = resource.ok_or_else(|| DxgiAcquireError::Other("missing resource".into()))?;
-            let desktop_tex: ID3D11Texture2D = res
-                .cast()
-                .map_err(|e| DxgiAcquireError::Other(format!("texture cast failed: {e}")))?;
-
-            // SAFETY: Both textures share identical dimensions/format; `Unmap` is always called.
-            unsafe {
-                self.context.CopyResource(&self.staging, &desktop_tex);
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                self.context
-                    .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped))
-                    .map_err(|e| DxgiAcquireError::Other(format!("Map staging failed: {e}")))?;
-
-                let row_bytes = usize::from(self.width) * 4;
-                let src_pitch = mapped.RowPitch as usize;
-                let src_ptr = mapped.pData.cast::<u8>();
-                for row in 0..usize::from(self.height) {
-                    let src_slice =
-                        std::slice::from_raw_parts(src_ptr.add(row * src_pitch), row_bytes);
-                    let dst_off = row * row_bytes;
-                    self.frame_buf[dst_off..dst_off + row_bytes].copy_from_slice(src_slice);
-                }
-                self.context.Unmap(&self.staging, 0);
-            }
-
-            let _ = &self.device;
-            Ok(Some(CapturedFrame {
-                width: self.width,
-                height: self.height,
-                order: OutputPixelOrder::Bgra8,
-                pixels: self.frame_buf.clone(),
-                move_rects,
-                dirty_rects,
-            }))
-        })();
-
-        // SAFETY: Always release DXGI frame after `AcquireNextFrame` succeeded.
+        // SAFETY: Both textures share identical dimensions/format. The mapped memory holds
+        // `RowPitch` bytes per row, of which the last row may only have its pixels, and is not
+        // used after `Unmap`.
         unsafe {
-            let _ = self.duplication.ReleaseFrame();
+            self.context.CopyResource(staging, &texture);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped))
+                .map_err(|e| format!("Map staging failed: {e}"))?;
+            let pitch = mapped.RowPitch as usize;
+            let len = pitch * (usize::from(raw_h) - 1) + usize::from(raw_w) * 4;
+            let pixels = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), len);
+            self.rotation
+                .copy(pixels, pitch, (raw_w, raw_h), &mut self.frame_buf);
+            self.context.Unmap(staging, 0);
         }
-        result
+        Ok(())
+    }
+
+    fn create_staging(&self, image: &D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D, String> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: image.Width,
+            Height: image.Height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: image.Format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0.cast_unsigned(),
+            MiscFlags: 0,
+        };
+        let mut staging: Option<ID3D11Texture2D> = None;
+        // SAFETY: `desc` and `staging` outlive the call.
+        unsafe {
+            self.device
+                .CreateTexture2D(&raw const desc, None, Some(&raw mut staging))
+        }
+        .map_err(|e| format!("CreateTexture2D staging failed: {e}"))?;
+        staging.ok_or_else(|| "staging texture missing".to_owned())
+    }
+
+    /// Reads what changed in the acquired frame. Returns nothing if any part of it is unknown,
+    /// which counts as a change of the whole screen.
+    fn damage(&self, metadata_len: usize) -> (Vec<MoveRect>, Vec<Rect>) {
+        let Some((_, raw_w, raw_h)) = self.staging else {
+            return (Vec::new(), Vec::new());
+        };
+        let place = |r: Rect| self.rotation.rect(r, raw_w, raw_h);
+
+        let mut moves = vec![
+            DXGI_OUTDUPL_MOVE_RECT::default();
+            metadata_len / size_of::<DXGI_OUTDUPL_MOVE_RECT>()
+        ];
+        let mut dirty = vec![RECT::default(); metadata_len / size_of::<RECT>()];
+        let (mut moves_len, mut dirty_len) = (0u32, 0u32);
+        let bytes = |len: usize| u32::try_from(len).unwrap_or(0);
+        // SAFETY: Both buffers are at least as long as the sizes passed along with them.
+        let read = unsafe {
+            self.duplication
+                .GetFrameMoveRects(
+                    bytes(size_of_val(moves.as_slice())),
+                    moves.as_mut_ptr(),
+                    &raw mut moves_len,
+                )
+                .and_then(|()| {
+                    self.duplication.GetFrameDirtyRects(
+                        bytes(size_of_val(dirty.as_slice())),
+                        dirty.as_mut_ptr(),
+                        &raw mut dirty_len,
+                    )
+                })
+        };
+        if read.is_err() {
+            return (Vec::new(), Vec::new());
+        }
+        moves.truncate(moves_len as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>());
+        dirty.truncate(dirty_len as usize / size_of::<RECT>());
+
+        let moves = moves
+            .into_iter()
+            .filter_map(|mv| {
+                let dst = to_rect(mv.DestinationRect)?;
+                let side = |v: i32| u16::try_from(v.max(0)).unwrap_or(0);
+                let src = place(Rect::new(
+                    side(mv.SourcePoint.x),
+                    side(mv.SourcePoint.y),
+                    dst.width,
+                    dst.height,
+                ));
+                Some(MoveRect {
+                    src_x: src.x,
+                    src_y: src.y,
+                    dst: place(dst),
+                })
+            })
+            .collect();
+        let dirty = dirty.into_iter().filter_map(to_rect).map(place).collect();
+        (moves, dirty)
     }
 }
 
-enum DxgiAcquireError {
-    AccessLost,
-    Other(String),
+/// Spaces out attempts to get DXGI back after the UAC prompt, the lock screen or a display
+/// change took it away. Each attempt creates a graphics device, so they must not follow each
+/// other closely where DXGI never works, e.g. in some remote sessions.
+#[derive(Debug)]
+struct DxgiRetry {
+    at: Instant,
+    delay: Duration,
+}
+
+impl DxgiRetry {
+    const FIRST: Duration = Duration::from_millis(500);
+    const MAX: Duration = Duration::from_secs(30);
+
+    const fn new(now: Instant) -> Self {
+        Self {
+            at: now,
+            delay: Self::FIRST,
+        }
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        now >= self.at
+    }
+
+    /// Schedules the next attempt. Returns `true` for the first failure in a row.
+    fn failed(&mut self, now: Instant) -> bool {
+        let first = self.delay == Self::FIRST;
+        self.at = now + self.delay;
+        self.delay = (self.delay * 2).min(Self::MAX);
+        first
+    }
 }
 
 /// Windows screen capturer combining DXGI Desktop Duplication with automatic GDI fallback.
 pub struct WindowsScreenCapturer {
     dxgi: Option<DxgiState>,
+    retry: DxgiRetry,
     monitors: Vec<MonitorInfo>,
     selected_monitor: Option<usize>,
     gdi_differ: TileDiffer,
     gdi_buf: Vec<u8>,
     width: u16,
     height: u16,
-    origin_x: i32,
-    origin_y: i32,
 }
 
 impl std::fmt::Debug for WindowsScreenCapturer {
@@ -382,65 +527,80 @@ impl std::fmt::Debug for WindowsScreenCapturer {
     }
 }
 
+/// The selected monitor, or the primary one without a selection or after it was unplugged.
+fn shared_monitor(monitors: &[MonitorInfo], selected: Option<usize>) -> Option<&MonitorInfo> {
+    selected
+        .and_then(|index| monitors.get(index))
+        .or_else(|| monitors.iter().find(|m| m.primary))
+        .or_else(|| monitors.first())
+}
+
 impl WindowsScreenCapturer {
     /// Creates a Windows capturer, attempting DXGI Desktop Duplication first and falling back
     /// seamlessly to Win32 GDI if DXGI cannot attach (e.g. RDP, lock screen, or virtual session).
     pub fn new() -> Result<Self, ServerError> {
-        let monitors = enumerate_windows_monitors();
-        let dxgi = match DxgiState::try_new(0) {
+        let mut capturer = Self {
+            dxgi: None,
+            retry: DxgiRetry::new(Instant::now()),
+            monitors: Vec::new(),
+            selected_monitor: None,
+            gdi_differ: TileDiffer::new(),
+            gdi_buf: Vec::new(),
+            width: 0,
+            height: 0,
+        };
+        capturer.connect_dxgi();
+        Ok(capturer)
+    }
+
+    /// Looks the monitors up again and returns the shared one.
+    fn refresh_monitor(&mut self) -> Result<MonitorInfo, ServerError> {
+        self.monitors = enumerate_windows_monitors();
+        let monitor = shared_monitor(&self.monitors, self.selected_monitor)
+            .cloned()
+            .ok_or_else(|| ServerError::Capture("no monitor found".to_owned()))?;
+        (self.width, self.height) = (monitor.width, monitor.height);
+        Ok(monitor)
+    }
+
+    fn connect_dxgi(&mut self) {
+        let state = self
+            .refresh_monitor()
+            .map_err(|err| err.to_string())
+            .and_then(|monitor| DxgiState::try_new(&monitor));
+        match state {
             Ok(state) => {
                 tracing::info!(
                     target: "RfbServerCapture",
                     width = state.width,
                     height = state.height,
-                    "Initialized Windows DXGI Desktop Duplication capturer"
+                    "Capturing with Windows DXGI Desktop Duplication"
                 );
-                Some(state)
+                self.dxgi = Some(state);
             }
-            Err(err) => {
-                tracing::warn!(
-                    target: "RfbServerCapture",
-                    reason = %err,
-                    "DXGI Desktop Duplication unavailable; using Win32 GDI BitBlt fallback"
-                );
-                None
-            }
-        };
+            Err(reason) => self.dxgi_failed(&reason),
+        }
+    }
 
-        let (origin_x, origin_y, width, height) = if let Some(ref d) = dxgi {
-            (0, 0, d.width, d.height)
-        } else {
-            gdi_virtual_bounds()
-        };
-
-        Ok(Self {
-            dxgi,
-            monitors,
-            selected_monitor: None,
-            gdi_differ: TileDiffer::new(),
-            gdi_buf: vec![0u8; usize::from(width) * usize::from(height) * 4],
-            width,
-            height,
-            origin_x,
-            origin_y,
-        })
+    fn dxgi_failed(&mut self, reason: &str) {
+        self.dxgi = None;
+        if self.retry.failed(Instant::now()) {
+            tracing::warn!(
+                target: "RfbServerCapture",
+                %reason,
+                "DXGI Desktop Duplication unavailable; using Win32 GDI until it works again"
+            );
+        }
     }
 
     fn capture_gdi(&mut self, force_full: bool) -> Result<Option<CapturedFrame>, ServerError> {
-        let (ox, oy, w, h) = if let Some(idx) = self.selected_monitor {
-            if let Some(m) = self.monitors.get(idx) {
-                (m.x, m.y, m.width, m.height)
-            } else {
-                gdi_virtual_bounds()
-            }
-        } else {
-            gdi_virtual_bounds()
-        };
-
-        self.origin_x = ox;
-        self.origin_y = oy;
-        self.width = w;
-        self.height = h;
+        let MonitorInfo {
+            x: ox,
+            y: oy,
+            width: w,
+            height: h,
+            ..
+        } = self.refresh_monitor()?;
         let byte_len = usize::from(w) * usize::from(h) * 4;
         if self.gdi_buf.len() != byte_len {
             self.gdi_buf.resize(byte_len, 0);
@@ -533,38 +693,12 @@ impl WindowsScreenCapturer {
         Ok(Some(CapturedFrame {
             width: w,
             height: h,
+            origin: (ox, oy),
             order: OutputPixelOrder::Bgra8,
             pixels: self.gdi_buf.clone(),
             move_rects: Vec::new(),
             dirty_rects: dirty,
         }))
-    }
-}
-
-fn gdi_virtual_bounds() -> (i32, i32, u16, u16) {
-    // SAFETY: `GetSystemMetrics` has no preconditions.
-    unsafe {
-        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        if vw > 0 && vh > 0 {
-            (
-                vx,
-                vy,
-                u16::try_from(vw).unwrap_or(1920),
-                u16::try_from(vh).unwrap_or(1080),
-            )
-        } else {
-            let w = GetSystemMetrics(SM_CXSCREEN).max(640);
-            let h = GetSystemMetrics(SM_CYSCREEN).max(480);
-            (
-                0,
-                0,
-                u16::try_from(w).unwrap_or(1920),
-                u16::try_from(h).unwrap_or(1080),
-            )
-        }
     }
 }
 
@@ -590,40 +724,116 @@ impl ScreenCapturer for WindowsScreenCapturer {
     }
 
     fn select_monitor(&mut self, index: Option<usize>) -> Result<(), ServerError> {
-        self.selected_monitor = index;
         self.monitors = enumerate_windows_monitors();
-        let out_idx = u32::try_from(index.unwrap_or(0)).unwrap_or(0);
-        self.dxgi = DxgiState::try_new(out_idx).ok();
-        if let Some(ref d) = self.dxgi {
-            self.width = d.width;
-            self.height = d.height;
+        if let Some(i) = index
+            && i >= self.monitors.len()
+        {
+            return Err(ServerError::Capture(format!(
+                "monitor index {i} out of range ({} displays)",
+                self.monitors.len()
+            )));
         }
+        self.selected_monitor = index;
         self.gdi_differ.reset();
+        self.connect_dxgi();
         Ok(())
     }
 
     fn capture_frame(&mut self, force_full: bool) -> Result<Option<CapturedFrame>, ServerError> {
-        if let Some(ref mut dxgi) = self.dxgi {
+        if self.dxgi.is_none() && self.retry.is_due(Instant::now()) {
+            self.connect_dxgi();
+        }
+        if let Some(dxgi) = &mut self.dxgi {
             match dxgi.acquire(force_full) {
-                Ok(frame) => return Ok(frame),
-                Err(DxgiAcquireError::AccessLost) => {
-                    tracing::warn!(
-                        target: "RfbServerCapture",
-                        "DXGI_ERROR_ACCESS_LOST (desktop/UAC switch); re-initializing DXGI or falling back to GDI"
-                    );
-                    let idx = u32::try_from(self.selected_monitor.unwrap_or(0)).unwrap_or(0);
-                    self.dxgi = DxgiState::try_new(idx).ok();
+                Ok(Some(frame)) => {
+                    (self.width, self.height) = (frame.width, frame.height);
+                    self.retry.delay = DxgiRetry::FIRST;
+                    return Ok(Some(frame));
                 }
-                Err(DxgiAcquireError::Other(err)) => {
-                    tracing::warn!(
-                        target: "RfbServerCapture",
-                        reason = %err,
-                        "DXGI frame acquire error; falling back to Win32 GDI"
-                    );
-                    self.dxgi = None;
+                Ok(None) if dxgi.has_image() => return Ok(None),
+                Ok(None) => {
+                    // GDI delivers images until DXGI has its first one.
+                    if dxgi.connected_at.elapsed() > DxgiState::FIRST_IMAGE_TIMEOUT {
+                        self.dxgi_failed("no image arrived");
+                    }
                 }
+                Err(reason) if dxgi.has_image() => {
+                    // Usually a display change or the secure desktop; often over already.
+                    tracing::debug!(target: "RfbServerCapture", %reason, "DXGI capture interrupted");
+                    self.gdi_differ.reset();
+                    self.connect_dxgi();
+                }
+                Err(reason) => self.dxgi_failed(&reason),
             }
         }
         self.capture_gdi(force_full)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotated_monitors_show_an_upright_image() {
+        // Unrotated 3x2 image with 4 bytes of row padding.
+        let raw: Vec<u8> = [[1u8, 2, 3, 99], [4, 5, 6, 99]]
+            .concat()
+            .into_iter()
+            .flat_map(|v| [v; 4])
+            .collect();
+        let pixel = Rect::new(2, 0, 1, 1); // value 3
+        for (rotation, size, expected, place) in [
+            (Rotation::None, (3, 2), [1, 2, 3, 4, 5, 6], (2, 0)),
+            (Rotation::Clockwise90, (2, 3), [4, 1, 5, 2, 6, 3], (1, 2)),
+            (Rotation::Half, (3, 2), [6, 5, 4, 3, 2, 1], (0, 1)),
+            (Rotation::Clockwise270, (2, 3), [3, 6, 2, 5, 1, 4], (0, 0)),
+        ] {
+            assert_eq!(rotation.size(3, 2), size);
+            let mut out = vec![0; 24];
+            rotation.copy(&raw, 16, (3, 2), &mut out);
+            let shown: Vec<u8> = out.iter().step_by(4).copied().collect();
+            assert_eq!(shown, expected, "{rotation:?}");
+            assert_eq!(
+                rotation.rect(pixel, 3, 2),
+                Rect::new(place.0, place.1, 1, 1),
+                "{rotation:?}"
+            );
+        }
+        assert_eq!(
+            Rotation::Clockwise90.rect(Rect::new(0, 0, 2, 1), 3, 2),
+            Rect::new(1, 0, 1, 2)
+        );
+    }
+
+    #[test]
+    fn dxgi_is_retried_with_growing_pauses() {
+        let start = Instant::now();
+        let mut retry = DxgiRetry::new(start);
+        assert!(retry.is_due(start));
+        assert!(retry.failed(start));
+        assert!(!retry.is_due(start) && retry.is_due(start + DxgiRetry::FIRST));
+        for _ in 0..10 {
+            assert!(!retry.failed(start));
+        }
+        assert!(retry.is_due(start + DxgiRetry::MAX));
+    }
+
+    #[test]
+    fn both_backends_share_the_primary_monitor_by_default() {
+        let monitor = |id, x, primary| MonitorInfo {
+            id,
+            name: String::new(),
+            x,
+            y: 0,
+            width: 10,
+            height: 10,
+            primary,
+        };
+        let monitors = [monitor(1, -10, false), monitor(2, 0, true)];
+        let id = |selected| shared_monitor(&monitors, selected).map(|m| m.id);
+        assert_eq!(id(None), Some(2));
+        assert_eq!(id(Some(0)), Some(1));
+        assert_eq!(id(Some(7)), Some(2), "unplugged");
     }
 }

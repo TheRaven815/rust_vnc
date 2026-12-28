@@ -19,7 +19,7 @@ pub use proxy::{
 };
 pub use reverse::{InboundConnection, ReverseListener, ReverseListenerConfig};
 pub use stream::{BoxedStream, IoStream};
-pub use tcp::{TcpConfig, connect_tcp, parse_target};
+pub use tcp::{TcpConfig, configure_socket, connect_tcp, parse_target};
 
 #[cfg(test)]
 mod tests {

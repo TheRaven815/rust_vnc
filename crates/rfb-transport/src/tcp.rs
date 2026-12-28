@@ -169,7 +169,9 @@ pub async fn connect_tcp(
     Err(last_err.unwrap_or(RfbError::Timeout))
 }
 
-fn configure_socket(stream: &TcpStream, config: &TcpConfig) -> Result<(), RfbError> {
+/// Applies `TCP_NODELAY` and keepalive to a connected or accepted socket. Keepalive is what
+/// ends a session whose peer vanished without closing the connection.
+pub fn configure_socket(stream: &TcpStream, config: &TcpConfig) -> Result<(), RfbError> {
     stream.set_nodelay(config.nodelay)?;
     if let Some(keepalive_time) = config.keepalive_time {
         let mut ka = TcpKeepalive::new().with_time(keepalive_time);

@@ -6,7 +6,7 @@ use rfb_core::pointer_buttons;
 use windows::Win32::Foundation::FreeLibrary;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE,
     MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
@@ -16,21 +16,192 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_F1, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
     VK_MULTIPLY, VK_NEXT, VK_NUMLOCK, VK_NUMPAD0, VK_PAUSE, VK_PRIOR, VK_RCONTROL, VK_RETURN,
     VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT, VK_SNAPSHOT, VK_SPACE,
-    VK_SUBTRACT, VK_TAB, VK_UP,
+    VK_SUBTRACT, VK_TAB, VK_UP, VkKeyScanExW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 use windows::core::s;
 
-use super::{InputInjector, keysym_to_unicode};
+use super::{InputInjector, ScreenArea, keysym_to_unicode};
 use crate::error::ServerError;
 
 /// Standard Windows scroll wheel delta per notch (`WHEEL_DELTA = 120`).
 const WHEEL_DELTA: i32 = 120;
+
+/// What a pressed key was sent to Windows as. Its release must be sent the same way, even if
+/// Ctrl or Alt went up in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stroke {
+    /// Physical key from the viewer's scancode.
+    Scan { code: u16, extended: bool },
+    /// Virtual key, which combines with held modifiers.
+    Key { vk: VIRTUAL_KEY, extended: bool },
+    /// Character typed regardless of the host's keyboard layout.
+    Text(char),
+}
+
+/// Modifier keys currently held by viewers.
+#[derive(Debug, Clone, Copy, Default)]
+#[allow(clippy::struct_excessive_bools)]
+struct Modifiers {
+    ctrl: bool,
+    alt: bool,
+    right_alt: bool,
+    win: bool,
+}
+
+impl Modifiers {
+    fn held(strokes: impl Iterator<Item = Stroke>) -> Self {
+        let mut mods = Self::default();
+        for stroke in strokes {
+            match stroke {
+                Stroke::Scan { code: 0x1D, .. } => mods.ctrl = true,
+                Stroke::Scan {
+                    code: 0x38,
+                    extended,
+                } => {
+                    mods.alt = true;
+                    mods.right_alt |= extended;
+                }
+                Stroke::Scan {
+                    code: 0x5B | 0x5C,
+                    extended: true,
+                } => mods.win = true,
+                Stroke::Key { vk, .. } => match vk {
+                    VK_LCONTROL | VK_RCONTROL | VK_CONTROL => mods.ctrl = true,
+                    VK_LMENU | VK_MENU => mods.alt = true,
+                    VK_RMENU => {
+                        mods.alt = true;
+                        mods.right_alt = true;
+                    }
+                    VK_LWIN | VK_RWIN => mods.win = true,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        mods
+    }
+}
+
+/// Decides how to send a key. `layout` returns the virtual key and Shift state (`VkKeyScanExW`)
+/// that type a character on the host's keyboard.
+fn plan_stroke(
+    keysym: u32,
+    xt_scancode: Option<u32>,
+    mods: Modifiers,
+    layout: impl Fn(char) -> Option<(VIRTUAL_KEY, u8)>,
+) -> Option<Stroke> {
+    // Shift state bits 2 and 4: the layout types the character with Ctrl+Alt (AltGr).
+    const ALT_GR: u8 = 6;
+
+    // 1. Prefer QEMU Extended Key Event physical XT Set 1 scancode when provided.
+    if let Some(raw) = xt_scancode {
+        #[allow(clippy::cast_possible_truncation)]
+        let code = (raw & 0x7F) as u16;
+        if code != 0 {
+            let extended = (raw & 0x80) != 0 || (raw & 0xE000) == 0xE000;
+            return Some(Stroke::Scan { code, extended });
+        }
+    }
+    // 2. Named X11 KeySyms -> Win32 Virtual Keys.
+    if let Some((vk, extended)) = keysym_to_vk(keysym) {
+        return Some(Stroke::Key { vk, extended });
+    }
+    let ch = keysym_to_unicode(keysym)?;
+    // 3. Shortcuts such as Ctrl+C need a real key: `KEYEVENTF_UNICODE` ignores modifiers.
+    if mods.ctrl || mods.alt || mods.win {
+        // A viewer types characters such as '@' by holding AltGr itself. Those stay text unless
+        // the host's layout has them on AltGr too.
+        let alt_gr = mods.right_alt || (mods.ctrl && mods.alt);
+        let key = |vk| {
+            Some(Stroke::Key {
+                vk,
+                extended: false,
+            })
+        };
+        match layout(ch) {
+            Some((vk, state))
+                if !alt_gr || ch.is_ascii_alphanumeric() || (state & ALT_GR) == ALT_GR =>
+            {
+                return key(vk);
+            }
+            // Letters missing from a non-Latin layout. Their virtual keys equal their ASCII codes.
+            None if ch.is_ascii_alphanumeric() => {
+                return key(VIRTUAL_KEY(ch.to_ascii_uppercase() as u16));
+            }
+            _ => {}
+        }
+    }
+    // 4. Plain text (including Turkish ğ, ü, ş, ı, İ, ö, ç).
+    Some(Stroke::Text(ch))
+}
+
+/// Looks `ch` up in the keyboard layout of the window that receives the input.
+fn host_layout_key(ch: char) -> Option<(VIRTUAL_KEY, u8)> {
+    let mut units = [0u16; 2];
+    let [unit] = *ch.encode_utf16(&mut units) else {
+        return None;
+    };
+    // SAFETY: None of these calls has pointer preconditions; a null window yields thread 0, which
+    // selects the current thread's layout.
+    let found = unsafe {
+        let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        VkKeyScanExW(unit, GetKeyboardLayout(thread))
+    };
+    let [vk, state] = found.to_le_bytes();
+    (found != -1).then_some((VIRTUAL_KEY(u16::from(vk)), state))
+}
+
+fn stroke_inputs(stroke: Stroke, down: bool) -> Vec<INPUT> {
+    let up_flag = if down {
+        KEYBD_EVENT_FLAGS(0)
+    } else {
+        KEYEVENTF_KEYUP
+    };
+    let extended_flag = |extended| {
+        if extended {
+            KEYEVENTF_EXTENDEDKEY
+        } else {
+            KEYBD_EVENT_FLAGS(0)
+        }
+    };
+    match stroke {
+        Stroke::Scan { code, extended } => vec![kbd_input(
+            VIRTUAL_KEY(0),
+            code,
+            KEYEVENTF_SCANCODE | up_flag | extended_flag(extended),
+        )],
+        Stroke::Key { vk, extended } => {
+            vec![kbd_input(vk, 0, up_flag | extended_flag(extended))]
+        }
+        Stroke::Text(ch) => ch
+            .encode_utf16(&mut [0u16; 2])
+            .iter()
+            .map(|&unit| kbd_input(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE | up_flag))
+            .collect(),
+    }
+}
+
+/// Converts a desktop pixel to the `0..=65535` range `SendInput` spreads over the virtual
+/// desktop, which starts at `start` and is `extent` pixels long. Rounds up, because Windows
+/// rounds down when it converts back.
+fn absolute_coordinate(pixel: i32, start: i32, extent: i32) -> i32 {
+    let extent = i64::from(extent.max(1));
+    let offset = (i64::from(pixel) - i64::from(start)).clamp(0, extent - 1);
+    let value = (offset * 65_536 + extent - 1) / extent;
+    i32::try_from(value.min(65_535)).unwrap_or(65_535)
+}
 
 /// Win32 `SendInput` + `SendSAS` input injector.
 #[derive(Debug, Default)]
 pub struct WindowsInputInjector {
     prev_buttons: u8,
     prev_ext_buttons: u8,
+    /// Pressed keys by `(keysym, scancode)`.
+    held: Vec<((u32, Option<u32>), Stroke)>,
 }
 
 impl WindowsInputInjector {
@@ -40,6 +211,7 @@ impl WindowsInputInjector {
         Self {
             prev_buttons: 0,
             prev_ext_buttons: 0,
+            held: Vec::new(),
         }
     }
 }
@@ -51,13 +223,21 @@ impl InputInjector for WindowsInputInjector {
         ext_buttons: u8,
         x: u16,
         y: u16,
-        fb_width: u16,
-        fb_height: u16,
+        area: ScreenArea,
     ) -> Result<(), ServerError> {
-        let width = i32::from(fb_width.max(1));
-        let height = i32::from(fb_height.max(1));
-        let norm_x = (i32::from(x) * 65_535) / (width - 1).max(1);
-        let norm_y = (i32::from(y) * 65_535) / (height - 1).max(1);
+        // SAFETY: `GetSystemMetrics` has no preconditions.
+        let (left, top, width, height) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        };
+        let x = i32::from(x.min(area.width.saturating_sub(1)));
+        let y = i32::from(y.min(area.height.saturating_sub(1)));
+        let norm_x = absolute_coordinate(area.x.saturating_add(x), left, width);
+        let norm_y = absolute_coordinate(area.y.saturating_add(y), top, height);
 
         let mut inputs: Vec<INPUT> = Vec::with_capacity(6);
 
@@ -151,47 +331,23 @@ impl InputInjector for WindowsInputInjector {
         keysym: u32,
         xt_scancode: Option<u32>,
     ) -> Result<(), ServerError> {
-        let up_flag = if down {
-            KEYBD_EVENT_FLAGS(0)
-        } else {
-            KEYEVENTF_KEYUP
-        };
-
-        // 1. Prefer QEMU Extended Key Event physical XT Set 1 scancode when provided.
-        if let Some(code) = xt_scancode {
-            let is_extended = (code & 0x80) != 0 || (code & 0xE000) == 0xE000;
-            #[allow(clippy::cast_possible_truncation)]
-            let scan = (code & 0x7F) as u16;
-            if scan != 0 {
-                let mut flags = KEYEVENTF_SCANCODE | up_flag;
-                if is_extended {
-                    flags |= KEYEVENTF_EXTENDEDKEY;
+        let id = (keysym, xt_scancode);
+        let position = self.held.iter().position(|(held, _)| *held == id);
+        let stroke = match position {
+            Some(index) if down => self.held[index].1,
+            Some(index) => self.held.remove(index).1,
+            None => {
+                let mods = Modifiers::held(self.held.iter().map(|(_, stroke)| *stroke));
+                let Some(stroke) = plan_stroke(keysym, xt_scancode, mods, host_layout_key) else {
+                    return Ok(());
+                };
+                if down {
+                    self.held.push((id, stroke));
                 }
-                return send_inputs(&[kbd_input(VIRTUAL_KEY(0), scan, flags)]);
+                stroke
             }
-        }
-
-        // 2. Named X11 KeySyms -> Win32 Virtual Keys.
-        if let Some((vk, extended)) = keysym_to_vk(keysym) {
-            let mut flags = up_flag;
-            if extended {
-                flags |= KEYEVENTF_EXTENDEDKEY;
-            }
-            return send_inputs(&[kbd_input(vk, 0, flags)]);
-        }
-
-        // 3. Unicode characters (including Turkish ğ, ü, ş, ı, İ, ö, ç) via `KEYEVENTF_UNICODE`.
-        if let Some(ch) = keysym_to_unicode(keysym) {
-            let mut utf16 = [0u16; 2];
-            let units = ch.encode_utf16(&mut utf16);
-            let inputs: Vec<INPUT> = units
-                .iter()
-                .map(|&unit| kbd_input(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE | up_flag))
-                .collect();
-            return send_inputs(&inputs);
-        }
-
-        Ok(())
+        };
+        send_inputs(&stroke_inputs(stroke, down))
     }
 
     fn inject_sas(&mut self) -> Result<(), ServerError> {
@@ -319,5 +475,85 @@ const fn keysym_to_vk(ks: u32) -> Option<(VIRTUAL_KEY, bool)> {
         0xFFE8 => Some((VK_CONTROL, false)),
         0xFFE6 => Some((VK_SHIFT, false)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CTRL: u32 = 0xFFE3;
+    const ALT_GR: u32 = 0xFE03;
+
+    /// Turkish Q layout: '@' is AltGr+Q.
+    fn turkish(ch: char) -> Option<(VIRTUAL_KEY, u8)> {
+        match ch {
+            'c' => Some((VIRTUAL_KEY(0x43), 0)),
+            '@' => Some((VIRTUAL_KEY(0x51), 6)),
+            '#' => Some((VIRTUAL_KEY(0x33), 6)),
+            _ => None,
+        }
+    }
+
+    /// US layout: '@' is Shift+2.
+    fn us(ch: char) -> Option<(VIRTUAL_KEY, u8)> {
+        (ch == '@').then_some((VIRTUAL_KEY(0x32), 1))
+    }
+
+    fn plan(
+        held: &[u32],
+        ch: char,
+        layout: fn(char) -> Option<(VIRTUAL_KEY, u8)>,
+    ) -> Option<Stroke> {
+        let held: Vec<_> = held
+            .iter()
+            .filter_map(|&keysym| plan_stroke(keysym, None, Modifiers::default(), layout))
+            .collect();
+        plan_stroke(
+            rfb_core::char_to_keysym(ch)?,
+            None,
+            Modifiers::held(held.into_iter()),
+            layout,
+        )
+    }
+
+    fn vk(code: u16) -> Stroke {
+        Stroke::Key {
+            vk: VIRTUAL_KEY(code),
+            extended: false,
+        }
+    }
+
+    #[test]
+    fn shortcuts_use_real_keys_and_text_stays_unicode() {
+        assert_eq!(plan(&[], 'c', turkish), Some(Stroke::Text('c')));
+        assert_eq!(plan(&[CTRL], 'c', turkish), Some(vk(0x43)));
+        assert_eq!(plan(&[0xFFEB], 'c', turkish), Some(vk(0x43)));
+        // A Cyrillic or Greek host layout has no 'v', but Ctrl+V must still work.
+        assert_eq!(plan(&[CTRL], 'v', turkish), Some(vk(0x56)));
+        // Shift alone is not a shortcut.
+        assert_eq!(plan(&[0xFFE1], 'ğ', turkish), Some(Stroke::Text('ğ')));
+        // Characters the viewer composed with AltGr.
+        assert_eq!(plan(&[ALT_GR], '@', turkish), Some(vk(0x51)));
+        assert_eq!(plan(&[ALT_GR], '@', us), Some(Stroke::Text('@')));
+        // Scancodes always win.
+        assert_eq!(
+            plan_stroke(0x63, Some(0x2E), Modifiers::default(), us),
+            Some(Stroke::Scan {
+                code: 0x2E,
+                extended: false
+            })
+        );
+    }
+
+    #[test]
+    fn coordinates_reach_the_exact_pixel_on_every_monitor() {
+        // Two 1920 px monitors, the second one left of the primary.
+        let (start, extent) = (-1920, 3840);
+        for pixel in start..start + extent {
+            let sent = absolute_coordinate(pixel, start, extent);
+            assert_eq!(((sent * extent) >> 16) + start, pixel);
+        }
+        assert_eq!(absolute_coordinate(9999, start, extent), 65_519);
     }
 }

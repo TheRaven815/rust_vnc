@@ -1,6 +1,6 @@
 //! Integrated Inbound VNC Server ("Bu Cihaz / This Device") management panel,
 //! interactive `AllowConnection` approval modal, Privacy Mode controls (including custom
-//! `.jpg`/`.jpeg` curtain path), and 9-digit Code Connect generator (`rfb-app` <-> `rfb-server`).
+//! `.jpg`/`.jpeg` curtain path) (`rfb-app` <-> `rfb-server`).
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -88,8 +88,6 @@ pub struct InboundServerState {
     pub pending_approvals: VecDeque<PendingApproval>,
     /// Currently connected remote viewers.
     pub connected_viewers: Vec<ConnectedViewerEntry>,
-    /// Most recently issued 9-digit Code Connect ticket (`XXX-XXX-XXX`).
-    pub active_code_connect: Option<String>,
     /// Recent lifecycle log lines (newest first).
     pub event_log: VecDeque<String>,
     /// Last startup or configuration error.
@@ -129,7 +127,6 @@ impl Default for InboundServerState {
             approval_rx: None,
             pending_approvals: VecDeque::new(),
             connected_viewers: Vec::new(),
-            active_code_connect: None,
             event_log: VecDeque::with_capacity(32),
             last_error: None,
         }
@@ -297,7 +294,6 @@ impl InboundServerState {
             self.push_log("Inbound VNC server stopped".to_owned());
         }
         self.connected_viewers.clear();
-        self.active_code_connect = None;
     }
 
     /// Polls incoming `ServerEvent`s and interactive `ApprovalRequest`s without blocking the UI.
@@ -314,7 +310,6 @@ impl InboundServerState {
             self.approval_rx = None;
             self.pending_approvals.clear();
             self.connected_viewers.clear();
-            self.active_code_connect = None;
             self.push_log("Screen sharing ended; server stopped".into());
             return true;
         }
@@ -373,22 +368,15 @@ impl InboundServerState {
                 ServerEvent::ViewerRejected { peer, reason } => {
                     self.push_log(format!("Rejected connection from {peer}: {reason}"));
                 }
+                ServerEvent::PrivacyIncomplete { reason } => {
+                    let message = format!("Privacy Mode is incomplete: {reason}");
+                    self.push_log(message.clone());
+                    self.last_error = Some(message);
+                }
             }
         }
 
         changed
-    }
-
-    /// Issues a fresh single-use 9-digit Code Connect ticket (`XXX-XXX-XXX`, valid for 10 min).
-    pub fn generate_code_connect(&mut self) {
-        if let Some(ref handle) = self.handle {
-            let ticket = handle
-                .code_connect
-                .mint(&self.desktop_name, Duration::from_secs(600));
-            let formatted = ticket.display_code;
-            self.push_log(format!("Generated one-time Code Connect: {formatted}"));
-            self.active_code_connect = Some(formatted);
-        }
     }
 
     /// Passes the Privacy Mode settings to the running server, which engages them only while a
@@ -401,6 +389,9 @@ impl InboundServerState {
             let trimmed = self.curtain_jpeg_path.trim();
             cfg.curtain_jpeg_path = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
             let _ = handle.privacy.update_config(cfg);
+            let shortfall = handle.privacy.shortfall();
+            self.last_error =
+                shortfall.map(|reason| format!("Privacy Mode is incomplete: {reason}"));
         }
     }
 
@@ -420,8 +411,6 @@ pub struct InboundPanelActions {
     pub start_server: bool,
     /// Stop the embedded inbound server.
     pub stop_server: bool,
-    /// Generate a fresh 9-digit Code Connect ticket.
-    pub generate_code: bool,
     /// Apply live Privacy Mode toggles to the running server.
     pub apply_privacy: bool,
 }
@@ -564,29 +553,6 @@ pub fn render_inbound_panel(
                                 );
                             });
                         }
-                        ui.add_space(8.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .add(
-                                    secondary_button(
-                                        pal,
-                                        t(
-                                            locale,
-                                            "Tek kullanımlık kod üret",
-                                            "Generate One-Time Code",
-                                        ),
-                                    )
-                                    .min_size(egui::vec2(0.0, 28.0)),
-                                )
-                                .clicked()
-                            {
-                                actions.generate_code = true;
-                            }
-                            if let Some(ref code) = state.active_code_connect {
-                                ui.add_space(8.0);
-                                badge_pill(ui, pal.accent_soft, pal.accent, code);
-                            }
-                        });
                     });
                 ui.add_space(12.0);
             }
@@ -695,39 +661,52 @@ pub fn render_inbound_panel(
                 );
                 ui.add_space(4.0);
                 let mut priv_changed = false;
-                ui.horizontal_wrapped(|ui| {
-                    priv_changed |= ui
-                        .checkbox(
-                            &mut state.blank_screen,
-                            t(
-                                locale,
-                                "Uzak bağlantı varken fiziksel ekranı karart",
-                                "Blank physical screen while viewer connected",
-                            ),
-                        )
-                        .changed();
-                    priv_changed |= ui
-                        .checkbox(
-                            &mut state.lock_local_input,
-                            t(
-                                locale,
-                                "Yerel klavye/fareyi kilitle (Ctrl+Alt+Del açar)",
-                                "Lock local input (Ctrl+Alt+Del unlocks)",
-                            ),
-                        )
-                        .changed();
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(t(
-                        locale,
-                        "Özel Karartma Görseli (.jpg/.jpeg):",
-                        "Custom Blank Screen Image (.jpg/.jpeg):",
-                    ));
-                    ui.add_sized(
-                        [280.0, 26.0],
-                        egui::TextEdit::singleline(&mut state.curtain_jpeg_path)
-                            .hint_text("C:\\path\\to\\privacy.jpg"),
+                if !cfg!(windows) {
+                    ui.label(
+                        egui::RichText::new(t(
+                            locale,
+                            "Yalnızca Windows'ta kullanılabilir.",
+                            "Only available on Windows.",
+                        ))
+                        .size(12.5)
+                        .color(pal.text_muted),
                     );
+                }
+                ui.add_enabled_ui(cfg!(windows), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        priv_changed |= ui
+                            .checkbox(
+                                &mut state.blank_screen,
+                                t(
+                                    locale,
+                                    "Uzak bağlantı varken fiziksel ekranı karart",
+                                    "Blank physical screen while viewer connected",
+                                ),
+                            )
+                            .changed();
+                        priv_changed |= ui
+                            .checkbox(
+                                &mut state.lock_local_input,
+                                t(
+                                    locale,
+                                    "Yerel klavye/fareyi kilitle (Ctrl+Alt+Del açar)",
+                                    "Lock local input (Ctrl+Alt+Del unlocks)",
+                                ),
+                            )
+                            .changed();
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(t(
+                            locale,
+                            "Özel Karartma Görseli (.jpg/.jpeg):",
+                            "Custom Blank Screen Image (.jpg/.jpeg):",
+                        ));
+                        ui.add_sized(
+                            [280.0, 26.0],
+                            egui::TextEdit::singleline(&mut state.curtain_jpeg_path)
+                                .hint_text("C:\\path\\to\\privacy.jpg"),
+                        );
+                    });
                 });
                 if priv_changed && state.is_running() {
                     actions.apply_privacy = true;

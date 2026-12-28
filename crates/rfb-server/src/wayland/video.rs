@@ -381,6 +381,7 @@ fn pack(
     Some(CapturedFrame {
         width,
         height,
+        origin: (0, 0),
         order,
         pixels,
         move_rects: Vec::new(),

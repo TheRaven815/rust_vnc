@@ -1,17 +1,23 @@
 //! Per-client RFB 3.3 / 3.7 / 3.8 server connection engine (`SConnection` / `SProto` — `P6.1`).
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::mpsc;
 
 use bytes::{BufMut, BytesMut};
+use rfb_core::clipboard::{
+    ExtendedClipboardAction, decode_ext_clipboard, decode_legacy_cut_text, encode_ext_caps,
+    encode_ext_notify_text, encode_ext_provide_text, encode_ext_request_text,
+    encode_legacy_cut_text, to_crlf,
+};
 use rfb_core::protocol::{
     MAX_CHAT_TEXT_LEN, MAX_CUT_TEXT_LEN, MAX_EXTENDED_DESKTOP_SCREENS, MAX_FENCE_PAYLOAD_LEN,
     MAX_FILE_TRANSFER_LEN,
 };
 use rfb_core::{
     ClientInit, ClientMessage, EncodingId, FileTransferOp, PixelFormat, PseudoEncoding, Rect,
-    RectHeader, RfbError, Screen, ServerInit, ServerMessage, TextChatPayload, XvpCode, fence_flags,
-    pointer_buttons,
+    RectHeader, RfbError, Screen, ServerInit, ServerMessage, TextChatPayload, XvpCode,
+    extended_clipboard_flags, fence_flags, pointer_buttons,
 };
 use rfb_transport::{BoxedStream, BufferedStream};
 use tokio::sync::{broadcast, watch};
@@ -21,7 +27,7 @@ use crate::auth::{AuthConfig, ServerIdentity, perform_server_handshake};
 use crate::capture::CapturedFrame;
 use crate::encoder::ClientEncoderState;
 use crate::error::ServerError;
-use crate::input::InputInjector;
+use crate::input::hub::{InputHub, ViewerInput};
 use crate::limits::{AuthRateLimiter, ClientKey, HandshakeTimeouts, PendingHandshakeGuard};
 use crate::rbac::{
     ApprovalRequest, AuthenticatedPrincipal, ConnectionApprover, Role, apply_approval,
@@ -81,6 +87,12 @@ pub enum ServerEvent {
         /// Rejection reason.
         reason: String,
     },
+    /// Privacy Mode is switched on, but the computer refused part of it: people near it may
+    /// still see the screen or use the keyboard and mouse.
+    PrivacyIncomplete {
+        /// What is missing.
+        reason: String,
+    },
 }
 
 /// A full snapshot with damage relative to the previous sequence number.
@@ -100,8 +112,10 @@ pub struct ConnectionContext {
     pub identity: Arc<ServerIdentity>,
     /// Host `AllowConnection` approver.
     pub approver: Arc<dyn ConnectionApprover>,
-    /// Shared input injector mutex.
-    pub injector: Arc<Mutex<Box<dyn InputInjector>>>,
+    /// Input shared by all viewers.
+    pub input: Arc<InputHub>,
+    /// Puts text from viewers on the host's clipboard, if that is shared.
+    pub host_clipboard: Option<mpsc::Sender<String>>,
     /// Latest snapshot, or `None` while the source is suspended.
     pub frame_rx: watch::Receiver<Option<FrameUpdate>>,
     /// Broadcast sideband events (clipboard/chat/exclusive takeover).
@@ -126,6 +140,93 @@ impl std::fmt::Debug for ConnectionContext {
             .field("desktop_name", &self.desktop_name)
             .finish_non_exhaustive()
     }
+}
+
+/// Largest clipboard text a viewer may send without being asked first.
+const MAX_UNSOLICITED_CLIPBOARD: u32 = 1024 * 1024;
+
+/// Clipboard exchange with one viewer.
+#[derive(Debug, Default)]
+struct ViewerClipboard {
+    /// `Extended Clipboard` support was announced to the viewer.
+    announced: bool,
+    /// Largest text the viewer takes without asking for it.
+    max_unsolicited: Option<usize>,
+    /// Text the viewer was told about, for when it asks.
+    offered: Option<String>,
+}
+
+impl ViewerClipboard {
+    /// Returns the message that announces `Extended Clipboard`, once.
+    fn announce(&mut self) -> Option<ServerMessage> {
+        (!std::mem::replace(&mut self.announced, true))
+            .then(|| ServerMessage::ExtendedCutText(encode_ext_caps(MAX_UNSOLICITED_CLIPBOARD)))
+    }
+
+    /// Returns the message that offers new `text` to the viewer.
+    fn offer(&mut self, text: &str) -> Result<ServerMessage, RfbError> {
+        if !self.announced {
+            return Ok(ServerMessage::ServerCutText(encode_legacy_cut_text(
+                text, false,
+            )));
+        }
+        let text = to_crlf(text);
+        // A viewer that never sent its limits accepts at least 20 MiB by definition.
+        let message = if self.max_unsolicited.is_none_or(|max| text.len() <= max) {
+            encode_ext_provide_text(&text)?
+        } else {
+            encode_ext_notify_text()
+        };
+        self.offered = Some(text);
+        Ok(ServerMessage::ExtendedCutText(message))
+    }
+
+    /// Handles an `Extended Clipboard` payload. Returns text for the host and other viewers, and
+    /// a reply to the viewer.
+    fn receive(
+        &mut self,
+        payload: &[u8],
+    ) -> Result<(Option<String>, Option<ServerMessage>), RfbError> {
+        let has_text = |flags| (flags & extended_clipboard_flags::FORMAT_TEXT) != 0;
+        let reply = match decode_ext_clipboard(payload)? {
+            ExtendedClipboardAction::Caps {
+                max_unsolicited_text,
+                ..
+            } => {
+                let max = max_unsolicited_text.unwrap_or(0);
+                self.max_unsolicited = Some(usize::try_from(max).unwrap_or(usize::MAX));
+                None
+            }
+            ExtendedClipboardAction::Notify { flags } => {
+                has_text(flags).then(encode_ext_request_text)
+            }
+            ExtendedClipboardAction::Request { flags } if has_text(flags) => self
+                .offered
+                .as_deref()
+                .map(encode_ext_provide_text)
+                .transpose()?,
+            ExtendedClipboardAction::Peek { .. } => {
+                self.offered.as_ref().map(|_| encode_ext_notify_text())
+            }
+            ExtendedClipboardAction::ProvideText(text) => {
+                self.offered = None;
+                return Ok((Some(text), None));
+            }
+            ExtendedClipboardAction::Request { .. } | ExtendedClipboardAction::Other { .. } => None,
+        };
+        Ok((None, reply.map(ServerMessage::ExtendedCutText)))
+    }
+}
+
+/// Gives text copied by a viewer to the host and the other viewers.
+fn share_clipboard(ctx: &ConnectionContext, text: String) {
+    if let Some(host) = &ctx.host_clipboard {
+        let _ = host.send(text.clone());
+    }
+    let _ = ctx.sideband_tx.send(SidebandEvent::Clipboard {
+        origin_id: ctx.connection_id,
+        text,
+    });
 }
 
 async fn current_frame(
@@ -221,6 +322,9 @@ pub async fn run_server_connection(
     drop(initial_frame);
     let mut last_sent = None;
     let mut xvp_announced = false;
+    let mut clipboard = ViewerClipboard::default();
+    // Releases the keys and buttons this viewer holds, however the connection ends.
+    let input = ctx.input.viewer(ctx.connection_id);
 
     loop {
         // Flush a framebuffer update immediately if:
@@ -302,10 +406,15 @@ pub async fn run_server_connection(
                         break;
                     }
                     Ok(SidebandEvent::Clipboard { origin_id, text }) if origin_id != ctx.connection_id && principal.permissions.clipboard => {
-                        out_buf.clear();
-                        let latin1: Vec<u8> = text.chars().map(|c| u8::try_from(c as u32).unwrap_or(b'?')).collect();
-                        ServerMessage::ServerCutText(latin1).encode(&mut out_buf)?;
-                        stream.write_and_flush(&out_buf).await?;
+                        match clipboard.offer(&text) {
+                            Ok(message) => {
+                                out_buf.clear();
+                                message.encode(&mut out_buf)?;
+                                stream.write_and_flush(&out_buf).await?;
+                            }
+                            // Too long. Losing one copied text must not end the session.
+                            Err(err) => tracing::debug!(target: "RfbServer", %err, "Clipboard text not sent"),
+                        }
                     }
                     Ok(SidebandEvent::Chat { origin_id, payload }) if origin_id != ctx.connection_id && principal.permissions.chat => {
                         out_buf.clear();
@@ -333,7 +442,9 @@ pub async fn run_server_connection(
                             msg,
                             &ctx,
                             &principal,
+                            &input,
                             &mut encoder,
+                            &mut clipboard,
                             &mut pending_fbur,
                             &mut out_buf,
                             &mut stream,
@@ -405,12 +516,30 @@ fn report_input(result: Result<(), ServerError>) {
     }
 }
 
-#[allow(clippy::too_many_lines)]
+fn inject_pointer(
+    ctx: &ConnectionContext,
+    principal: &AuthenticatedPrincipal,
+    input: &ViewerInput,
+    (button_mask, ext_buttons): (u8, u8),
+    (x, y): (u16, u16),
+) {
+    if !principal.permissions.pointerevents {
+        return;
+    }
+    let area = ctx.frame_rx.borrow().as_ref().map(|(_, f)| f.area());
+    if let Some(area) = area {
+        report_input(input.pointer(button_mask, ext_buttons, x, y, area));
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn handle_client_msg(
     msg: ClientMessage,
     ctx: &ConnectionContext,
     principal: &AuthenticatedPrincipal,
+    input: &ViewerInput,
     encoder: &mut ClientEncoderState,
+    clipboard: &mut ViewerClipboard,
     pending_fbur: &mut Option<(bool, Rect)>,
     out_buf: &mut BytesMut,
     stream: &mut BufferedStream,
@@ -423,6 +552,12 @@ async fn handle_client_msg(
             encoder.apply_set_encodings(&list);
             out_buf.clear();
             encoder.announce_extensions(out_buf)?;
+            if encoder.supports_extended_clipboard
+                && principal.permissions.clipboard
+                && let Some(message) = clipboard.announce()
+            {
+                message.encode(out_buf)?;
+            }
             if !out_buf.is_empty() {
                 stream.write_and_flush(out_buf).await?;
             }
@@ -436,10 +571,8 @@ async fn handle_client_msg(
             *pending_fbur = Some((next_inc, rect));
         }
         ClientMessage::KeyEvent { down, key } => {
-            if principal.permissions.keyevents
-                && let Ok(mut inj) = ctx.injector.lock()
-            {
-                report_input(inj.inject_key(down, key, None));
+            if principal.permissions.keyevents {
+                report_input(input.key(down, key, None));
             }
         }
         ClientMessage::QemuExtendedKeyEvent {
@@ -447,28 +580,12 @@ async fn handle_client_msg(
             keysym,
             keycode,
         } => {
-            if principal.permissions.keyevents
-                && let Ok(mut inj) = ctx.injector.lock()
-            {
-                report_input(inj.inject_key(down, keysym, Some(keycode)));
+            if principal.permissions.keyevents {
+                report_input(input.key(down, keysym, Some(keycode)));
             }
         }
         ClientMessage::PointerEvent { button_mask, x, y } => {
-            if principal.permissions.pointerevents {
-                let frame = ctx.frame_rx.borrow().clone();
-                if let Some((_, frame)) = frame
-                    && let Ok(mut inj) = ctx.injector.lock()
-                {
-                    report_input(inj.inject_pointer(
-                        button_mask,
-                        0,
-                        x,
-                        y,
-                        frame.width,
-                        frame.height,
-                    ));
-                }
-            }
+            inject_pointer(ctx, principal, input, (button_mask, 0), (x, y));
         }
         ClientMessage::ExtendedPointerEvent {
             button_mask,
@@ -476,29 +593,36 @@ async fn handle_client_msg(
             x,
             y,
         } => {
-            if principal.permissions.pointerevents {
-                let frame = ctx.frame_rx.borrow().clone();
-                if let Some((_, frame)) = frame
-                    && let Ok(mut inj) = ctx.injector.lock()
-                {
-                    report_input(inj.inject_pointer(
-                        button_mask,
-                        extended_buttons,
-                        x,
-                        y,
-                        frame.width,
-                        frame.height,
-                    ));
-                }
-            }
+            inject_pointer(
+                ctx,
+                principal,
+                input,
+                (button_mask, extended_buttons),
+                (x, y),
+            );
         }
         ClientMessage::ClientCutText(bytes) => {
             if principal.permissions.clipboard {
-                let text: String = bytes.iter().map(|&b| char::from(b)).collect();
-                let _ = ctx.sideband_tx.send(SidebandEvent::Clipboard {
-                    origin_id: ctx.connection_id,
-                    text,
-                });
+                share_clipboard(ctx, decode_legacy_cut_text(&bytes, false));
+            }
+        }
+        ClientMessage::ExtendedCutText(payload) => {
+            if principal.permissions.clipboard {
+                match clipboard.receive(&payload) {
+                    Ok((text, reply)) => {
+                        if let Some(text) = text {
+                            share_clipboard(ctx, text);
+                        }
+                        if let Some(reply) = reply {
+                            out_buf.clear();
+                            reply.encode(out_buf)?;
+                            stream.write_and_flush(out_buf).await?;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(target: "RfbServer", %err, "Ignored a clipboard message");
+                    }
+                }
             }
         }
         ClientMessage::TextChat(payload) => {
@@ -563,8 +687,7 @@ async fn handle_client_msg(
             .encode(out_buf)?;
             stream.write_and_flush(out_buf).await?;
         }
-        ClientMessage::ExtendedCutText(_)
-        | ClientMessage::SetDesktopSize { .. }
+        ClientMessage::SetDesktopSize { .. }
         | ClientMessage::QemuAudioEnable { .. }
         | ClientMessage::QemuAudioSetFormat { .. } => {}
     }
@@ -731,6 +854,44 @@ mod tests {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[test]
+    fn viewer_clipboard_keeps_turkish_text_and_respects_limits() -> Result<(), RfbError> {
+        let action = |message| match message {
+            Some(ServerMessage::ExtendedCutText(payload)) => decode_ext_clipboard(&payload),
+            other => Err(RfbError::ProtocolViolation(format!("{other:?}"))),
+        };
+        let provided = |text: &str| ExtendedClipboardAction::ProvideText(text.to_owned());
+
+        let mut clipboard = ViewerClipboard::default();
+        assert_eq!(
+            clipboard.offer("ç\r\nğ")?,
+            ServerMessage::ServerCutText(b"\xE7\n?".to_vec()),
+            "a viewer without the extension gets Latin-1"
+        );
+        assert!(clipboard.announce().is_some());
+        assert!(clipboard.announce().is_none());
+        assert_eq!(action(Some(clipboard.offer("ğ\nİ")?))?, provided("ğ\r\nİ"));
+
+        // Longer than the viewer wants unasked: only announced, then sent on request.
+        clipboard.receive(&encode_ext_caps(4))?;
+        assert!(matches!(
+            action(Some(clipboard.offer("uzun metin")?))?,
+            ExtendedClipboardAction::Notify { .. }
+        ));
+        let (_, reply) = clipboard.receive(&encode_ext_request_text())?;
+        assert_eq!(action(reply)?, provided("uzun metin"));
+
+        let (_, reply) = clipboard.receive(&encode_ext_notify_text())?;
+        assert!(matches!(
+            action(reply)?,
+            ExtendedClipboardAction::Request { .. }
+        ));
+        let (text, reply) = clipboard.receive(&encode_ext_provide_text("şifre")?)?;
+        assert_eq!((text.as_deref(), reply), (Some("şifre"), None));
+        assert!(clipboard.receive(&[1, 2]).is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn resumed_source_skipped_damage_and_resize() -> Result<(), Box<dyn std::error::Error>> {
         let auth = AuthConfig {
@@ -748,7 +909,8 @@ mod tests {
             identity: Arc::new(ServerIdentity::generate(&auth.tls_subject_alt_names, 1024)?),
             auth: Arc::new(auth),
             approver: Arc::new(StaticApprover::allow()),
-            injector: Arc::new(Mutex::new(Box::new(NoopInputInjector))),
+            input: Arc::new(InputHub::new(Box::new(NoopInputInjector))),
+            host_clipboard: None,
             frame_rx,
             sideband_tx: broadcast::channel(1).0,
             disconnect_others_on_non_shared: false,

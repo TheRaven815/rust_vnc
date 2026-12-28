@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use arboard::Clipboard;
+use rfb_core::clipboard::to_native_newlines;
 
 /// Outcome of reading text from the OS clipboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,7 +214,7 @@ impl LocalClipboard {
         let Some(cb) = self.inner.as_mut() else {
             return;
         };
-        if let Err(err) = cb.set_text(text.to_owned()) {
+        if let Err(err) = cb.set_text(to_native_newlines(text)) {
             // The previous contents are still there and must not look like a new local copy.
             tracing::debug!(target: "Clipboard", %err, "Failed to update local OS clipboard");
             return;

@@ -64,14 +64,15 @@ Both Linux executables link to `libpipewire-0.3.so.0`, including when running on
 - **Flexible Networking:** Direct TCP, HTTP `CONNECT`, SOCKS5, **Windows WinHTTP** automatic system proxy (WPAD/PAC & IE settings), and Reverse VNC (`rustvnc listen`).
 
 ### Server (built-in or standalone)
-- **Windows:** DXGI Desktop Duplication with GDI fallback for capture and `SendInput` for keyboard and mouse control.
+- **Windows:** DXGI Desktop Duplication with GDI fallback for capture and `SendInput` for keyboard and mouse control. The server shares the primary monitor.
 - **Linux / Wayland:** Share one monitor through the desktop’s `ScreenCast` portal and PipeWire. With `RemoteDesktop` permission, viewers can use the keyboard, move the pointer, click, drag and scroll.
-- **Linux / X11:** Capture uses `import` (ImageMagick) and input uses `xdotool`.
+- **Linux / X11:** Capture uses `import` (ImageMagick) and input uses `xdotool`. Sharing fails with an error if the capture tool is missing.
 - **macOS:** The capture adapter uses `screencapture`. The current release workflow does not publish a macOS package.
 - **Authentication:** `VeNCrypt` over TLS 1.3 supports `X509Plain`, `X509Vnc`, or `X509None` depending on the configured credentials. When `--username` is set, only account login (`X509Plain` and `RA256` with username) is enabled by default; `--allow-x509-vnc` opts in to `X509Vnc` and `--allow-vnc-auth` opts in to legacy unencrypted `VncAuth` (neither enables password-only `RA2`/`RA256`). Password-only setups keep `X509Vnc` and `RA256` enabled and warn at startup if the password is longer than 8 bytes, since DES-based `X509Vnc`/`VncAuth` only use the first 8 bytes.
 - **Connection & Brute-Force Protection:** The server enforces handshake timeouts (10 s for the initial version exchange, 120 s overall before authentication finishes, excluding local approval dialogs), caps simultaneous unauthenticated connections globally and per client IP/IPv6 `/64`, and temporarily blocks an address after 5 consecutive failed logins with exponential backoff.
-- **Access Control & Privacy Mode:** Role-Based Access Control (`Admin`, `Standard`, `ViewOnly`, `InputOnly`), interactive `AllowConnection` approval dialog, 9-digit **Code Connect** ticket minting, and Windows Privacy Curtain (`WDA_EXCLUDEFROMCAPTURE`) supporting **custom JPEG curtain images**.
-- **Standalone mode:** `rustvnc-server run` starts a user-mode server. It refuses to start without a password unless you pass `--allow-none`. The Windows service reads its password from the file given with `--password-file`; `rustvnc-server info` prints the setup commands. Windows service and session broker commands are separate from the MSI installation.
+- **Access Control & Privacy Mode:** Role-Based Access Control (`Admin`, `Standard`, `ViewOnly`, `InputOnly`), interactive `AllowConnection` approval dialog, and a Windows-only Privacy Curtain (`WDA_EXCLUDEFROMCAPTURE`) supporting **custom JPEG curtain images**.
+- **Clipboard:** Text copied on the host while a viewer is connected is shared with viewers, and text they send is placed on the host clipboard, if their role allows clipboard use.
+- **Standalone mode:** `rustvnc-server run` starts a user-mode server. It refuses to start without a password unless you pass `--allow-none`. The Windows service reads its password from the file given with `--password-file`; `rustvnc-server info` prints the setup commands. The Windows service and session broker are **experimental**: a service runs outside the user's desktop session and cannot share that desktop yet, so use `rustvnc-server run` or the built-in server instead. The MSI does not install or start them.
 
 #### Sharing a Wayland desktop
 
@@ -132,7 +133,7 @@ The server starts listening only after approval and the first video frame. Denyi
 | `rfb-client` | `forbid` | Async session runner, flow control (`Fence`, `ContinuousUpdates`), cursor & clipboard managers |
 | `rfb-app` | `forbid` | Desktop GUI (`winit` + `wgpu` + `egui`), CLI, audio, MJPEG recorder, print spooler, tray, inbound UI |
 | `rfb-hardening` | `deny` *(isolated FFI)* | Windows Process Mitigations, Linux Landlock/seccomp-bpf, Windows WinHTTP proxy resolver |
-| `rfb-server` | `deny` *(isolated FFI)* | Inbound VNC host (`rustvnc-server`), OS screen capture & input injection, RBAC, Privacy Mode, Win32 Service |
+| `rfb-server` | `deny` *(isolated FFI)* | Inbound VNC host (`rustvnc-server`), OS screen capture & input injection, RBAC, Privacy Mode, experimental Win32 Service |
 
 </details>
 

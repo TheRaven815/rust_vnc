@@ -3075,9 +3075,6 @@ impl ViewerApp {
         if actions.inbound.stop_server {
             self.inbound_server.stop(&self.rt_handle);
         }
-        if actions.inbound.generate_code {
-            self.inbound_server.generate_code_connect();
-        }
         if actions.inbound.apply_privacy {
             self.inbound_server.apply_live_privacy();
         }

@@ -6,8 +6,7 @@ use std::fmt;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -18,11 +17,12 @@ use rfb_server::capture::{SyntheticCapturer, create_default_capturer};
 use rfb_server::identity::IDENTITY_FILE_NAME;
 use rfb_server::input::create_default_injector;
 use rfb_server::{
-    AuthConfig, BrokerHandler, BrokerRequest, BrokerResponse, CodeConnectRegistry,
-    ConnectionApprover, NativePromptApprover, PrivacyConfig, PrivacyController, RfbServer, Role,
-    ServerConfig, ServerEvent, StaticApprover, UserAccount, broker_endpoint_name,
-    default_identity_path, generate_broker_token, generate_device_id, query_host_session_info,
-    run_broker_server, run_windows_service_dispatcher, windows_service_sc_commands,
+    AuthConfig, BrokerHandler, BrokerRequest, BrokerResponse, ConnectionApprover, InputInjector,
+    NativePromptApprover, PrivacyConfig, PrivacyController, RfbServer, Role, ScreenArea,
+    ServerConfig, ServerError, ServerEvent, StaticApprover, UserAccount,
+    WINDOWS_SERVICE_LIMITATION, broker_endpoint_name, default_identity_path, prepare_process,
+    query_host_session_info, run_broker_server, run_windows_service_dispatcher,
+    windows_service_sc_commands,
 };
 use zeroize::Zeroizing;
 
@@ -92,6 +92,7 @@ enum Command {
         #[arg(long)]
         require_approval: bool,
         /// Enable Privacy Mode (blank physical screen & lock local input while viewer connected).
+        /// Windows only.
         #[arg(long)]
         privacy_mode: bool,
         /// Also offer `VeNCrypt X509Vnc` (TLS + DES, uses only the first 8 password bytes) when
@@ -110,7 +111,8 @@ enum Command {
         #[arg(long)]
         synthetic: bool,
     },
-    /// Run as a Windows Session 0 Service via Win32 Service Control Manager (SCM).
+    /// [Experimental] Run as a Windows service. It cannot show or control the desktop of a
+    /// signed-in user yet; use `run` for that.
     Service {
         /// Bind address for the Session 0 service listener.
         #[arg(long, default_value = "0.0.0.0:5900")]
@@ -120,20 +122,15 @@ enum Command {
         #[arg(long)]
         password_file: PathBuf,
     },
-    /// Run the interactive User-Session Named Pipe Broker agent (`\\.\pipe\RustVnc.<Session>.Broker`).
+    /// [Experimental] Run the User-Session Named Pipe Broker agent
+    /// (`\\.\pipe\RustVnc.<Session>.Broker`). The service does not use it yet.
     Broker {
         /// OS session ID to bind (defaults to active console session).
         #[arg(long)]
         session_id: Option<u32>,
-        /// Shared authentication token (generated automatically if omitted).
+        /// Secret that programs using the broker must present.
         #[arg(long, env = "RUSTVNC_BROKER_TOKEN", hide_env_values = true)]
-        token: Option<String>,
-    },
-    /// Mint a one-time 9-digit Code Connect ticket and print its formatted code.
-    CodeConnect {
-        /// Lifetime in seconds before the code expires.
-        #[arg(long, default_value_t = 300)]
-        ttl_secs: u64,
+        token: String,
     },
     /// Print host capture/session info, Windows Service install commands, and hardening status.
     Info,
@@ -167,24 +164,42 @@ impl fmt::Debug for Command {
                 .field("bind", bind)
                 .field("password_file", password_file)
                 .finish(),
-            Self::Broker { session_id, token } => f
+            Self::Broker { session_id, .. } => f
                 .debug_struct("Broker")
                 .field("session_id", session_id)
-                .field("token", &token.as_ref().map(|_| "[REDACTED]"))
-                .finish(),
-            Self::CodeConnect { ttl_secs } => f
-                .debug_struct("CodeConnect")
-                .field("ttl_secs", ttl_secs)
+                .field("token", &"[REDACTED]")
                 .finish(),
             Self::Info => f.write_str("Info"),
         }
     }
 }
 
-#[derive(Debug)]
 struct DefaultBrokerHandler {
     session_id: u32,
     privacy: Arc<PrivacyController>,
+    /// Kept between requests: it knows which buttons and modifiers are held.
+    injector: Mutex<Box<dyn InputInjector>>,
+}
+
+impl fmt::Debug for DefaultBrokerHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DefaultBrokerHandler")
+            .field("session_id", &self.session_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DefaultBrokerHandler {
+    fn inject(
+        &self,
+        event: impl FnOnce(&mut dyn InputInjector) -> Result<(), ServerError>,
+    ) -> BrokerResponse {
+        let mut injector = self.injector.lock().unwrap_or_else(PoisonError::into_inner);
+        match event(&mut **injector) {
+            Ok(()) => BrokerResponse::Ok,
+            Err(err) => BrokerResponse::Error(err.to_string()),
+        }
+    }
 }
 
 impl BrokerHandler for DefaultBrokerHandler {
@@ -225,30 +240,20 @@ impl BrokerHandler for DefaultBrokerHandler {
                 fb_width,
                 fb_height,
             } => {
-                let mut inj = create_default_injector();
-                match inj.inject_pointer(button_mask, ext_buttons, x, y, fb_width, fb_height) {
-                    Ok(()) => BrokerResponse::Ok,
-                    Err(e) => BrokerResponse::Error(e.to_string()),
-                }
+                let area = ScreenArea {
+                    x: 0,
+                    y: 0,
+                    width: fb_width,
+                    height: fb_height,
+                };
+                self.inject(|inj| inj.inject_pointer(button_mask, ext_buttons, x, y, area))
             }
             BrokerRequest::InjectKey {
                 down,
                 keysym,
                 xt_scancode,
-            } => {
-                let mut inj = create_default_injector();
-                match inj.inject_key(down, keysym, xt_scancode) {
-                    Ok(()) => BrokerResponse::Ok,
-                    Err(e) => BrokerResponse::Error(e.to_string()),
-                }
-            }
-            BrokerRequest::InjectSas => {
-                let mut inj = create_default_injector();
-                match inj.inject_sas() {
-                    Ok(()) => BrokerResponse::Ok,
-                    Err(e) => BrokerResponse::Error(e.to_string()),
-                }
-            }
+            } => self.inject(|inj| inj.inject_key(down, keysym, xt_scancode)),
+            BrokerRequest::InjectSas => self.inject(|inj| inj.inject_sas()),
             BrokerRequest::ShowApprovalDialog(_req) => {
                 BrokerResponse::ApprovalResult(rfb_server::ApprovalDecision::Deny)
             }
@@ -433,6 +438,7 @@ fn main() -> ExitCode {
         Err(err) => err.exit(),
     };
     let _log = init_logging(&cli.log_level, 256);
+    prepare_process();
 
     let hardening = apply_process_hardening(&HardeningConfig {
         restricted_mode: !cli.no_mitigations,
@@ -460,26 +466,18 @@ fn main() -> ExitCode {
             );
             if let Ok(exe) = std::env::current_exe() {
                 println!("\nWindows Service Commands (elevated Command Prompt):");
+                println!("  {WINDOWS_SERVICE_LIMITATION}");
                 for cmd in windows_service_sc_commands(&exe) {
                     println!("  {cmd}");
                 }
             }
             ExitCode::SUCCESS
         }
-        Command::CodeConnect { ttl_secs } => {
-            let dev_id = generate_device_id();
-            let reg = CodeConnectRegistry::new();
-            let ticket = reg.mint(&dev_id, Duration::from_secs(ttl_secs));
-            println!("Device ID   : {}", ticket.device_id);
-            println!("Code Connect: {}", ticket.display_code);
-            println!("Expires Unix: {} ({ttl_secs}s)", ticket.expires_unix);
-            ExitCode::SUCCESS
-        }
         Command::Broker { session_id, token } => {
             let sid =
                 session_id.unwrap_or_else(|| query_host_session_info().active_console_session_id);
             let endpoint = broker_endpoint_name(sid);
-            let tok = token.map_or_else(generate_broker_token, Zeroizing::new);
+            let tok = Zeroizing::new(token);
             let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
@@ -490,6 +488,7 @@ fn main() -> ExitCode {
             let handler = Arc::new(DefaultBrokerHandler {
                 session_id: sid,
                 privacy: Arc::new(PrivacyController::new(PrivacyConfig::default())),
+                injector: Mutex::new(create_default_injector()),
             });
             println!("Broker listening on {endpoint} (session {sid})");
             let cancel = tokio_util::sync::CancellationToken::new();
@@ -506,30 +505,22 @@ fn main() -> ExitCode {
             bind,
             password_file,
         } => {
-            let cfg = match service_config(bind, &password_file) {
-                Ok(cfg) => cfg,
-                Err(err) => {
-                    eprintln!("Failed to start service: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let res = run_windows_service_dispatcher(Box::new(move |stop_token| {
-                if let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+            eprintln!("{WINDOWS_SERVICE_LIMITATION}");
+            let res = run_windows_service_dispatcher(Box::new(move |stop_token, running| {
+                let cfg = service_config(bind, &password_file)?;
+                let rt = tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .build()
-                {
-                    rt.block_on(async move {
-                        match RfbServer::start_default(cfg).await {
-                            Ok(handle) => {
-                                stop_token.cancelled().await;
-                                handle.shutdown().await;
-                            }
-                            Err(err) => {
-                                tracing::error!(target: "RfbServer", %err, "Service failed to start");
-                            }
-                        }
-                    });
-                }
+                    .map_err(|err| format!("failed to create Tokio runtime: {err}"))?;
+                rt.block_on(async move {
+                    let handle = RfbServer::start_default(cfg)
+                        .await
+                        .map_err(|err| format!("failed to start the server: {err}"))?;
+                    running();
+                    stop_token.cancelled().await;
+                    handle.shutdown().await;
+                    Ok(())
+                })
             }));
             match res {
                 Ok(()) => ExitCode::SUCCESS,
@@ -554,6 +545,10 @@ fn main() -> ExitCode {
             allow_none,
             synthetic,
         } => {
+            if privacy_mode && !cfg!(windows) {
+                eprintln!("Failed to start rustvnc-server: --privacy-mode only works on Windows");
+                return ExitCode::FAILURE;
+            }
             let mut stdin = std::io::stdin().lock();
             let (resolved_password, pw_warnings) =
                 match resolve_run_password(password, run_pw_source, password_stdin, &mut stdin) {
@@ -668,6 +663,9 @@ fn main() -> ExitCode {
                         }
                         ServerEvent::ViewerRejected { peer, reason } => {
                             println!("[!] Viewer rejected ({peer}): {reason}");
+                        }
+                        ServerEvent::PrivacyIncomplete { reason } => {
+                            eprintln!("WARNING: Privacy Mode is incomplete: {reason}");
                         }
                     }
                 }

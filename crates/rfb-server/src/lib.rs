@@ -24,6 +24,7 @@ pub mod cloud_inbound;
 pub mod connection;
 pub mod encoder;
 pub mod error;
+pub mod host_clipboard;
 pub mod identity;
 pub mod input;
 pub mod limits;
@@ -41,7 +42,7 @@ pub use broker::{
 };
 pub use capture::{
     CaptureBackendKind, CapturedFrame, MonitorInfo, ScreenCapturer, SyntheticCapturer,
-    create_default_capturer,
+    create_default_capturer, prepare_process,
 };
 pub use cloud_inbound::{
     CloudInboundConfig, CodeConnectRegistry, CodeConnectTicket, InboundCloudAgent, PresenceState,
@@ -50,8 +51,12 @@ pub use cloud_inbound::{
 pub use connection::{ServerEvent, SidebandEvent};
 pub use encoder::{ClientEncoderState, MoveRect, TileDiffer};
 pub use error::ServerError;
+pub use host_clipboard::{HostClipboard, OsClipboard};
 pub use identity::default_identity_path;
-pub use input::{InputInjector, NoopInputInjector, RecordedInput, RecordingInputInjector};
+pub use input::hub::{InputHub, ViewerInput};
+pub use input::{
+    InputInjector, NoopInputInjector, RecordedInput, RecordingInputInjector, ScreenArea,
+};
 pub use limits::{
     AuthCheckOutcome, AuthRateLimiter, AuthRateLimiterConfig, ClientKey, HandshakeTimeouts,
     PendingHandshakeGuard, PendingHandshakeLimiter, ViewerGuard,
@@ -65,7 +70,7 @@ pub use rbac::{
 };
 pub use server::{RfbServer, ServerConfig, ServerHandle};
 pub use service::{
-    HostSessionInfo, ServerRunMode, TrayStatusSnapshot, WINDOWS_SERVICE_DISPLAY_NAME,
-    WINDOWS_SERVICE_NAME, query_host_session_info, run_windows_service_dispatcher,
-    windows_service_sc_commands,
+    HostSessionInfo, ServerRunMode, ServiceMain, TrayStatusSnapshot, WINDOWS_SERVICE_DISPLAY_NAME,
+    WINDOWS_SERVICE_LIMITATION, WINDOWS_SERVICE_NAME, query_host_session_info,
+    run_windows_service_dispatcher, windows_service_sc_commands,
 };

@@ -3,12 +3,11 @@
 use std::net::SocketAddr;
 
 use rfb_core::{RfbError, branding};
-use socket2::{SockRef, TcpKeepalive};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::stream::BoxedStream;
-use crate::tcp::TcpConfig;
+use crate::tcp::{TcpConfig, configure_socket};
 
 /// Configuration for the Reverse VNC listening socket.
 #[derive(Debug, Clone)]
@@ -82,7 +81,7 @@ impl ReverseListener {
             res = self.listener.accept() => res.map_err(RfbError::Io)?,
         };
 
-        tune_accepted_socket(&stream, &self.tcp)?;
+        configure_socket(&stream, &self.tcp)?;
         tracing::info!(
             target: "ReverseVnc",
             %peer_addr,
@@ -95,17 +94,4 @@ impl ReverseListener {
             peer_addr,
         })
     }
-}
-
-fn tune_accepted_socket(stream: &TcpStream, config: &TcpConfig) -> Result<(), RfbError> {
-    stream.set_nodelay(config.nodelay)?;
-    if let Some(keepalive_time) = config.keepalive_time {
-        let mut ka = TcpKeepalive::new().with_time(keepalive_time);
-        if let Some(interval) = config.keepalive_interval {
-            ka = ka.with_interval(interval);
-        }
-        let sock_ref = SockRef::from(stream);
-        sock_ref.set_tcp_keepalive(&ka)?;
-    }
-    Ok(())
 }

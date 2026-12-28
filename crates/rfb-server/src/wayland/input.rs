@@ -16,6 +16,7 @@ use rfb_core::pointer_buttons as buttons;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::input::ScreenArea;
 use crate::{InputInjector, ServerError};
 
 #[derive(Debug, Clone, Copy)]
@@ -214,9 +215,9 @@ impl InputInjector for Injector {
         ext: u8,
         x: u16,
         y: u16,
-        w: u16,
-        h: u16,
+        area: ScreenArea,
     ) -> Result<(), ServerError> {
+        let (w, h) = (area.width, area.height);
         if self.position != Some((x, y, w, h)) {
             let (lw, lh) = self.logical_size.unwrap_or_default();
             self.send(Event::Motion(coordinate(x, w, lw), coordinate(y, h, lh)))?;
@@ -299,13 +300,19 @@ mod tests {
             position: None,
             buttons: 0,
         };
+        let area = ScreenArea {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
         for (mask, x) in [
             (buttons::LEFT, 960),
             (buttons::LEFT, 1200),
             (buttons::WHEEL_DOWN, 1200),
             (0, 1200),
         ] {
-            input.inject_pointer(mask, 0, x, 540, 1920, 1080)?;
+            input.inject_pointer(mask, 0, x, 540, area)?;
         }
         input.inject_key(true, 0xffe1, None)?;
         input.release_all();

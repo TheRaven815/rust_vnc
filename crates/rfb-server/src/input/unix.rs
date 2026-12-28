@@ -5,7 +5,7 @@ use std::process::Command;
 use rfb_core::pointer_buttons;
 
 use crate::error::ServerError;
-use crate::input::{InputInjector, keysym_to_unicode};
+use crate::input::{InputInjector, ScreenArea, keysym_to_unicode};
 
 /// Active Unix input injection backend discovered at runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,8 +57,7 @@ impl InputInjector for UnixInputInjector {
         _ext_buttons: u8,
         x: u16,
         y: u16,
-        _fb_width: u16,
-        _fb_height: u16,
+        _area: ScreenArea,
     ) -> Result<(), ServerError> {
         let prev = self.last_buttons;
         self.last_buttons = button_mask;

@@ -7,8 +7,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::input::InputInjector;
-
 /// Normalized remote source key used for per-source pending-handshake caps and auth throttling.
 ///
 /// - IPv4 addresses and IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) map to [`Self::Ipv4`].
@@ -333,10 +331,9 @@ fn prune_or_evict(
 }
 
 /// Atomically reserves one active viewer slot up to `max_viewers` and releases it on `Drop`
-/// (including on panic or cancellation), releasing all remote input keys when the last viewer exits.
+/// (including on panic or cancellation).
 pub struct ViewerGuard {
     active_viewers: Arc<AtomicUsize>,
-    injector: Arc<Mutex<Box<dyn InputInjector>>>,
 }
 
 impl std::fmt::Debug for ViewerGuard {
@@ -353,11 +350,7 @@ impl std::fmt::Debug for ViewerGuard {
 impl ViewerGuard {
     /// Atomically increments `active_viewers` iff it is currently below `max_viewers`.
     #[must_use]
-    pub fn try_acquire(
-        active_viewers: &Arc<AtomicUsize>,
-        max_viewers: usize,
-        injector: &Arc<Mutex<Box<dyn InputInjector>>>,
-    ) -> Option<Self> {
+    pub fn try_acquire(active_viewers: &Arc<AtomicUsize>, max_viewers: usize) -> Option<Self> {
         let mut current = active_viewers.load(Ordering::SeqCst);
         loop {
             if current >= max_viewers {
@@ -372,7 +365,6 @@ impl ViewerGuard {
                 Ok(_) => {
                     return Some(Self {
                         active_viewers: Arc::clone(active_viewers),
-                        injector: Arc::clone(injector),
                     });
                 }
                 Err(observed) => current = observed,
@@ -383,15 +375,7 @@ impl ViewerGuard {
 
 impl Drop for ViewerGuard {
     fn drop(&mut self) {
-        let remaining = self
-            .active_viewers
-            .fetch_sub(1, Ordering::SeqCst)
-            .saturating_sub(1);
-        if remaining == 0
-            && let Ok(mut injector) = self.injector.lock()
-        {
-            injector.release_all();
-        }
+        self.active_viewers.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -400,7 +384,6 @@ mod tests {
     use std::net::{Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
     use super::*;
-    use crate::input::NoopInputInjector;
 
     #[test]
     fn client_key_normalizes_ipv4_mapped_ipv6_and_groups_ipv6_by_slash_64() {
@@ -594,16 +577,14 @@ mod tests {
     fn viewer_guard_enforces_max_viewers_atomically_and_releases_on_drop()
     -> Result<(), &'static str> {
         let active = Arc::new(AtomicUsize::new(0));
-        let injector: Arc<Mutex<Box<dyn InputInjector>>> =
-            Arc::new(Mutex::new(Box::new(NoopInputInjector)));
 
-        let g1 = ViewerGuard::try_acquire(&active, 2, &injector).ok_or("viewer 1")?;
-        let g2 = ViewerGuard::try_acquire(&active, 2, &injector).ok_or("viewer 2")?;
-        assert!(ViewerGuard::try_acquire(&active, 2, &injector).is_none());
+        let g1 = ViewerGuard::try_acquire(&active, 2).ok_or("viewer 1")?;
+        let g2 = ViewerGuard::try_acquire(&active, 2).ok_or("viewer 2")?;
+        assert!(ViewerGuard::try_acquire(&active, 2).is_none());
         assert_eq!(active.load(Ordering::SeqCst), 2);
         drop(g1);
         assert_eq!(active.load(Ordering::SeqCst), 1);
-        let g3 = ViewerGuard::try_acquire(&active, 2, &injector).ok_or("viewer 3")?;
+        let g3 = ViewerGuard::try_acquire(&active, 2).ok_or("viewer 3")?;
         drop(g2);
         drop(g3);
         assert_eq!(active.load(Ordering::SeqCst), 0);

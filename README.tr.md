@@ -64,14 +64,15 @@ Linux’ta her iki çalıştırılabilir dosya da X11 dâhil tüm oturumlarda `l
 - **Esnek Ağ ve Proxy Desteği:** Doğrudan TCP, HTTP `CONNECT`, SOCKS5, **Windows WinHTTP** otomatik sistem proxy çözümlemesi (WPAD/PAC ve IE ayarları) ve Reverse VNC (`rustvnc listen`).
 
 ### VNC sunucusu (yerleşik veya bağımsız)
-- **Windows:** Ekran yakalamak için DXGI Desktop Duplication, bu yöntem kullanılamazsa GDI devreye girer. Klavye ve fare denetimi için `SendInput` kullanılır.
+- **Windows:** Ekran yakalamak için DXGI Desktop Duplication, bu yöntem kullanılamazsa GDI devreye girer. Klavye ve fare denetimi için `SendInput` kullanılır. Sunucu birincil monitörü paylaşır.
 - **Linux / Wayland:** Masaüstünün `ScreenCast` portalı ve PipeWire üzerinden tek bir monitör paylaşılır. `RemoteDesktop` izniyle bağlanan kullanıcılar klavyeyi kullanabilir, imleci hareket ettirebilir, tıklayabilir, sürükleyebilir ve kaydırabilir.
-- **Linux / X11:** Ekran yakalamak için `import` (ImageMagick), klavye ve fare denetimi için `xdotool` gerekir.
+- **Linux / X11:** Ekran yakalamak için `import` (ImageMagick), klavye ve fare denetimi için `xdotool` gerekir. Yakalama aracı yoksa paylaşım hata vererek durur.
 - **macOS:** Ekran yakalama için `screencapture` kullanılır. Mevcut sürüm süreci macOS paketi yayımlamıyor.
 - **Kimlik doğrulama:** `VeNCrypt` (TLS 1.3), tanımlanan kimlik bilgilerine göre `X509Plain`, `X509Vnc` veya `X509None` sunar. `--username` verildiğinde varsayılan olarak yalnızca hesap girişi (`X509Plain` ve kullanıcı adlı `RA256`) açılır; `X509Vnc` için `--allow-x509-vnc`, şifrelenmemiş eski `VncAuth` için `--allow-vnc-auth` açıkça verilmelidir (ikisi de kullanıcı adı olmadan `RA2`/`RA256` girişini açmaz). Yalnızca parolalı kurulumlarda `X509Vnc` ve `RA256` açık kalır; parola 8 bayttan uzunsa DES tabanlı `X509Vnc`/`VncAuth` yalnızca ilk 8 baytı kullandığı için açılışta uyarı verilir.
 - **Bağlantı ve Deneme Koruması:** Sunucu, kimlik doğrulama öncesi el sıkışma zaman aşımı (sürüm değişimi için 10 sn, doğrulama bitene kadar toplam 120 sn; yerel onay penceresi hariç), toplam ve IP / IPv6 `/64` başına bekleyen bağlantı sınırı ile art arda 5 hatalı girişten sonra katlanarak artan geçici engelleme uygular.
-- **Erişim Kontrolü ve Gizlilik Modu:** Rol Tabanlı Erişim Kontrolü (`Admin`, `Standard`, `ViewOnly`, `InputOnly`), etkileşimli `AllowConnection` bağlantı onay penceresi, 9 haneli **Code Connect** tek kullanımlık kod üretimi ve **özel JPEG perde görseli** destekli Windows Gizlilik Modu (`WDA_EXCLUDEFROMCAPTURE`).
-- **Bağımsız kullanım:** `rustvnc-server run` sunucuyu kullanıcı modunda başlatır. Parola verilmezse ve `--allow-none` seçilmezse sunucu başlamaz. Windows hizmeti parolasını `--password-file` ile verilen dosyadan okur; kurulum komutlarını `rustvnc-server info` gösterir. Windows hizmeti ve oturum aracısı için ayrı komutlar vardır. MSI kurulumu bunları otomatik olarak başlatmaz.
+- **Erişim Kontrolü ve Gizlilik Modu:** Rol Tabanlı Erişim Kontrolü (`Admin`, `Standard`, `ViewOnly`, `InputOnly`), etkileşimli `AllowConnection` bağlantı onay penceresi ve **özel JPEG perde görseli** destekli, yalnızca Windows'ta çalışan Gizlilik Modu (`WDA_EXCLUDEFROMCAPTURE`).
+- **Pano:** Bir izleyici bağlıyken sunucu bilgisayarda kopyalanan metin izleyicilere iletilir, onların gönderdiği metin de sunucu bilgisayarın panosuna yazılır. Bunun için izleyicinin rolünün panoya izin vermesi gerekir.
+- **Bağımsız kullanım:** `rustvnc-server run` sunucuyu kullanıcı modunda başlatır. Parola verilmezse ve `--allow-none` seçilmezse sunucu başlamaz. Windows hizmeti parolasını `--password-file` ile verilen dosyadan okur; kurulum komutlarını `rustvnc-server info` gösterir. Windows hizmeti ve oturum aracısı **deneyseldir**: Hizmet, kullanıcının masaüstü oturumunun dışında çalıştığı için o masaüstünü henüz paylaşamaz. Bunun yerine `rustvnc-server run` komutunu veya yerleşik sunucuyu kullanın. MSI kurulumu bunları kurmaz ve başlatmaz.
 
 #### Wayland masaüstünü paylaşma
 
@@ -132,7 +133,7 @@ Sunucu, paylaşımı onaylayıp ilk görüntü karesi alındıktan sonra bağlan
 | `rfb-client` | `forbid` | Asenkron oturum durum makinesi, akış kontrolü (`Fence`, `ContinuousUpdates`), imleç ve pano yöneticileri |
 | `rfb-app` | `forbid` | Masaüstü arayüz (`winit` + `wgpu` + `egui`), CLI, canlı ses, MJPEG kaydedici, yazdırma, sistem tepsisi, sunucu paneli |
 | `rfb-hardening` | `deny` *(izole FFI)* | Windows Süreç Sertleştirmesi, Linux Landlock/seccomp-bpf, Windows WinHTTP proxy çözümleyici |
-| `rfb-server` | `deny` *(izole FFI)* | Yerleşik VNC sunucusu (`rustvnc-server`), ekran yakalama ve girdi enjeksiyonu, RBAC, Gizlilik Modu, Win32 Servisi |
+| `rfb-server` | `deny` *(izole FFI)* | Yerleşik VNC sunucusu (`rustvnc-server`), ekran yakalama ve girdi enjeksiyonu, RBAC, Gizlilik Modu, deneysel Win32 Servisi |
 
 </details>
 

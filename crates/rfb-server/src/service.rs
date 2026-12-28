@@ -11,7 +11,9 @@ use crate::broker::broker_endpoint_name;
 /// Canonical Windows Service name registered with Service Control Manager (SCM).
 pub const WINDOWS_SERVICE_NAME: &str = "RustVncServer";
 /// Human-readable display name shown in `services.msc`.
-pub const WINDOWS_SERVICE_DISPLAY_NAME: &str = "RustVNC Server (Session 0 Service)";
+pub const WINDOWS_SERVICE_DISPLAY_NAME: &str = "RustVNC Server (Experimental)";
+/// What the service cannot do yet, shown wherever it is offered.
+pub const WINDOWS_SERVICE_LIMITATION: &str = "Experimental: the service runs in Session 0 and cannot show or control the desktop of a signed-in user yet. Use `rustvnc-server run` in the user's own session instead.";
 
 /// Execution mode for `rustvnc-server`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,7 +106,7 @@ pub fn windows_service_sc_commands(exe_path: &Path) -> Vec<String> {
             "sc.exe create {WINDOWS_SERVICE_NAME} binPath= \"{bin}\" start= auto DisplayName= \"{WINDOWS_SERVICE_DISPLAY_NAME}\""
         ),
         format!(
-            "sc.exe description {WINDOWS_SERVICE_NAME} \"Pure-Rust VNC Server running in Session 0 with Named Pipe Broker IPC for UAC and Winlogon support.\""
+            "sc.exe description {WINDOWS_SERVICE_NAME} \"Experimental. Cannot show the desktop of a signed-in user yet.\""
         ),
         format!("sc.exe start {WINDOWS_SERVICE_NAME}"),
         format!("sc.exe stop {WINDOWS_SERVICE_NAME}"),
@@ -165,19 +167,57 @@ fn windows_input_desktop_name() -> Option<String> {
     }
 }
 
+/// Work done by the service: gets a stop token and a callback to report that it is running.
+pub type ServiceMain = Box<
+    dyn FnOnce(tokio_util::sync::CancellationToken, &dyn Fn()) -> Result<(), String>
+        + Send
+        + 'static,
+>;
+
+/// Writes an error to the Windows "Application" event log. A service has no console to print to.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn log_service_error(message: &str) {
+    use windows::Win32::System::EventLog::{
+        DeregisterEventSource, EVENTLOG_ERROR_TYPE, RegisterEventSourceW, ReportEventW,
+    };
+    use windows::core::{HSTRING, PCWSTR};
+
+    let message = HSTRING::from(message);
+    // SAFETY: Both strings are NUL-terminated and outlive the calls; the handle is closed.
+    unsafe {
+        let Ok(log) = RegisterEventSourceW(None, &HSTRING::from(WINDOWS_SERVICE_NAME)) else {
+            return;
+        };
+        let _ = ReportEventW(
+            log,
+            EVENTLOG_ERROR_TYPE,
+            0,
+            1,
+            None,
+            0,
+            Some(&[PCWSTR(message.as_ptr())]),
+            None,
+        );
+        let _ = DeregisterEventSource(log);
+    }
+}
+
 /// Dispatches the process into the Windows Service Control Manager (`StartServiceCtrlDispatcherW`).
 ///
-/// When launched by Windows SCM in Session 0, this registers the service control handler, reports
-/// `SERVICE_RUNNING`, executes `service_main_fn` until `SERVICE_CONTROL_STOP`/`SHUTDOWN`, and
-/// reports `SERVICE_STOPPED`. When invoked interactively from a console outside SCM, returns an
+/// When launched by Windows SCM in Session 0, this registers the service control handler and runs
+/// `on_run` until `SERVICE_CONTROL_STOP`/`SHUTDOWN`. `on_run` calls its second argument once the
+/// server accepts connections, which reports `SERVICE_RUNNING`. An error it returns goes to the
+/// Windows event log, and the service stops with a failure code. When invoked interactively from a console outside SCM, returns an
 /// informative error directing the user to `rustvnc-server run` or `sc.exe start`.
 #[cfg(windows)]
 #[allow(unsafe_code, clippy::too_many_lines)]
 pub fn run_windows_service_dispatcher(
-    on_run: Box<dyn FnOnce(tokio_util::sync::CancellationToken) + Send + 'static>,
+    on_run: ServiceMain,
 ) -> Result<(), crate::error::ServerError> {
     use std::sync::{Mutex, OnceLock};
     use tokio_util::sync::CancellationToken;
+    use windows::Win32::Foundation::ERROR_SERVICE_SPECIFIC_ERROR;
     use windows::Win32::System::Services::{
         RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
         SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
@@ -187,8 +227,9 @@ pub fn run_windows_service_dispatcher(
     };
     use windows::core::{PCWSTR, PWSTR};
 
-    type RunCallback = Box<dyn FnOnce(CancellationToken) + Send + 'static>;
-    static CALLBACK: OnceLock<Mutex<Option<RunCallback>>> = OnceLock::new();
+    /// Longest expected start: a new RSA key may have to be generated first.
+    const START_WAIT_MS: u32 = 60_000;
+    static CALLBACK: OnceLock<Mutex<Option<ServiceMain>>> = OnceLock::new();
     static STOP_TOKEN: OnceLock<CancellationToken> = OnceLock::new();
     static STATUS_HANDLE: OnceLock<Mutex<Option<isize>>> = OnceLock::new();
 
@@ -196,6 +237,7 @@ pub fn run_windows_service_dispatcher(
         handle: SERVICE_STATUS_HANDLE,
         state: SERVICE_STATUS_CURRENT_STATE,
         wait_ms: u32,
+        failed: bool,
     ) {
         let accepted = if state == SERVICE_RUNNING {
             SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
@@ -206,8 +248,12 @@ pub fn run_windows_service_dispatcher(
             dwServiceType: SERVICE_WIN32_OWN_PROCESS,
             dwCurrentState: state,
             dwControlsAccepted: accepted,
-            dwWin32ExitCode: 0,
-            dwServiceSpecificExitCode: 0,
+            dwWin32ExitCode: if failed {
+                ERROR_SERVICE_SPECIFIC_ERROR.0
+            } else {
+                0
+            },
+            dwServiceSpecificExitCode: u32::from(failed),
             dwCheckPoint: 0,
             dwWaitHint: wait_ms,
         };
@@ -236,6 +282,7 @@ pub fn run_windows_service_dispatcher(
                         SERVICE_STATUS_HANDLE(raw as *mut std::ffi::c_void),
                         SERVICE_STOP_PENDING,
                         3000,
+                        false,
                     );
                 }
                 0
@@ -262,18 +309,17 @@ pub fn run_windows_service_dispatcher(
             *g = Some(handle.0 as isize);
         }
 
-        report_status(handle, SERVICE_START_PENDING, 2000);
+        report_status(handle, SERVICE_START_PENDING, START_WAIT_MS, false);
         let tok = STOP_TOKEN.get_or_init(CancellationToken::new).clone();
-        report_status(handle, SERVICE_RUNNING, 0);
-
-        if let Some(cb_cell) = CALLBACK.get() {
-            let maybe_cb = cb_cell.lock().ok().and_then(|mut g| g.take());
-            if let Some(cb) = maybe_cb {
-                cb(tok);
-            }
+        let on_run = CALLBACK
+            .get()
+            .and_then(|cell| cell.lock().ok().and_then(|mut g| g.take()));
+        let running = || report_status(handle, SERVICE_RUNNING, 0, false);
+        let result = on_run.map_or(Ok(()), |on_run| on_run(tok, &running));
+        if let Err(err) = &result {
+            log_service_error(err);
         }
-
-        report_status(handle, SERVICE_STOPPED, 0);
+        report_status(handle, SERVICE_STOPPED, 0, result.is_err());
     }
 
     let cell = CALLBACK.get_or_init(|| Mutex::new(None));
@@ -306,7 +352,7 @@ pub fn run_windows_service_dispatcher(
 
 #[cfg(not(windows))]
 pub fn run_windows_service_dispatcher(
-    _on_run: Box<dyn FnOnce(tokio_util::sync::CancellationToken) + Send + 'static>,
+    _on_run: ServiceMain,
 ) -> Result<(), crate::error::ServerError> {
     Err(crate::error::ServerError::Broker(
         "Windows Service Mode is only supported on Windows; use `rustvnc-server run` (systemd/launchd)".to_owned(),

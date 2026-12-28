@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod clipboard;
 pub mod error;
 pub mod keysym;
 pub mod messages;
