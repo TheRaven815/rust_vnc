@@ -10,8 +10,8 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -73,6 +73,8 @@ pub struct RecordingStats {
 /// Active background screen recorder handle.
 pub struct ScreenRecorder {
     stop_flag: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    stop_reason: Arc<Mutex<Option<String>>>,
     frames_written: Arc<AtomicU64>,
     bytes_written: Arc<AtomicU64>,
     started_at: Instant,
@@ -132,10 +134,14 @@ impl ScreenRecorder {
         let target_bitrate_kbps = config.target_bitrate_kbps.max(250);
         let initial_quality = config.jpeg_quality.clamp(40, 95);
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let stop_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let frames_written = Arc::new(AtomicU64::new(0));
         let bytes_written = Arc::new(AtomicU64::new(0));
 
         let stop_bg = Arc::clone(&stop_flag);
+        let finished_bg = Arc::clone(&finished);
+        let reason_bg = Arc::clone(&stop_reason);
         let frames_bg = Arc::clone(&frames_written);
         let bytes_bg = Arc::clone(&bytes_written);
         let path_bg = output_path.clone();
@@ -143,7 +149,7 @@ impl ScreenRecorder {
         let worker = std::thread::Builder::new()
             .name("rfb-recorder".to_owned())
             .spawn(move || {
-                if let Err(err) = record_avi_loop(
+                match record_avi_loop(
                     file,
                     &framebuffer,
                     u32::from(width),
@@ -156,19 +162,48 @@ impl ScreenRecorder {
                     &frames_bg,
                     &bytes_bg,
                 ) {
-                    tracing::warn!(target: "Recorder", path = %path_bg.display(), %err, "Recording stopped with error");
+                    Ok(Some(limit_msg)) => {
+                        tracing::warn!(target: "Recorder", path = %path_bg.display(), "{limit_msg}");
+                        if let Ok(mut slot) = reason_bg.lock() {
+                            *slot = Some(limit_msg);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!(target: "Recorder", path = %path_bg.display(), %err, "Recording stopped with error");
+                        if let Ok(mut slot) = reason_bg.lock() {
+                            *slot = Some(format!("Recording error: {err}"));
+                        }
+                    }
                 }
+                finished_bg.store(true, Ordering::Release);
             })
             .map_err(|e| format!("failed to spawn recorder thread: {e}"))?;
 
         Ok(Self {
             stop_flag,
+            finished,
+            stop_reason,
             frames_written,
             bytes_written,
             started_at: Instant::now(),
             output_path,
             worker: Some(worker),
         })
+    }
+
+    /// Returns `Some(reason)` if the recorder stopped early due to an I/O error or hitting the
+    /// 3.8 GiB RIFF/AVI size limit.
+    #[must_use]
+    pub fn poll_finished_reason(&self) -> Option<String> {
+        if !self.finished.load(Ordering::Acquire) {
+            return None;
+        }
+        self.stop_reason
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| Some("Recording stopped".to_owned()))
     }
 
     /// Returns a snapshot of current recording stats.
@@ -225,7 +260,7 @@ fn record_avi_loop(
     stop: &AtomicBool,
     frames_written: &AtomicU64,
     bytes_written: &AtomicU64,
-) -> std::io::Result<()> {
+) -> std::io::Result<Option<String>> {
     let mut writer = BufWriter::with_capacity(256 * 1024, file);
     let stride = (width * 3).div_ceil(4) * 4;
     let raw_frame_size = stride * height;
@@ -268,9 +303,10 @@ fn record_avi_loop(
     let mut index_entries: Vec<IndexEntry> = Vec::with_capacity(1024);
     let mut max_frame_bytes = 0u32;
     let mut movi_data_bytes = 4u64; // includes 'movi' tag
+    let mut stop_reason: Option<String> = None;
+    let record_start = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
-        let tick_start = Instant::now();
         if let Some((sw, sh, rgba)) = framebuffer.snapshot_rgba() {
             let payload: &[u8] = match codec {
                 RecordingCodec::RawBgr24 => {
@@ -311,6 +347,15 @@ fn record_avi_loop(
                 }
             };
 
+            // Determine how many frame slots elapsed on the wall clock so playback timing stays
+            // accurate even if capture/encoding runs slower than target FPS.
+            let elapsed = record_start.elapsed();
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let target_frame_idx = (elapsed.as_secs_f64() * f64::from(fps)).floor() as usize + 1;
+            let slots_to_emit = target_frame_idx
+                .saturating_sub(index_entries.len())
+                .clamp(1, (fps as usize).max(1));
+
             let payload_len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
             let pad_byte = usize::from((payload_len & 1) != 0);
             let rel_offset = u32::try_from(movi_data_bytes).unwrap_or(u32::MAX);
@@ -321,7 +366,6 @@ fn record_avi_loop(
             if pad_byte == 1 {
                 writer.write_all(&[0u8])?;
             }
-
             index_entries.push(IndexEntry {
                 offset: rel_offset,
                 size: payload_len,
@@ -329,16 +373,35 @@ fn record_avi_loop(
             max_frame_bytes = max_frame_bytes.max(payload_len);
             let chunk_total = 8u64 + u64::from(payload_len) + (pad_byte as u64);
             movi_data_bytes = movi_data_bytes.saturating_add(chunk_total);
+
+            // Emit zero-length AVI repeat chunks for any missed wall-clock frame slots so
+            // players preserve real-time duration without multiplying disk usage.
+            for _ in 1..slots_to_emit {
+                let dup_offset = u32::try_from(movi_data_bytes).unwrap_or(u32::MAX);
+                writer.write_all(chunk_id)?;
+                writer.write_all(&0u32.to_le_bytes())?;
+                index_entries.push(IndexEntry {
+                    offset: dup_offset,
+                    size: 0,
+                });
+                movi_data_bytes = movi_data_bytes.saturating_add(8);
+            }
+
             frames_written.store(index_entries.len() as u64, Ordering::Relaxed);
             bytes_written.store(224 + movi_data_bytes, Ordering::Relaxed);
 
             // Prevent overflowing 32-bit RIFF AVI file size limit (~3.8 GiB safety cap).
             if movi_data_bytes > 3_800_000_000 {
+                stop_reason = Some(
+                    "Recording stopped automatically after reaching the 3.8 GiB AVI file size limit."
+                        .to_owned(),
+                );
                 break;
             }
         }
-        let spent = tick_start.elapsed();
-        if let Some(rem) = interval.checked_sub(spent) {
+        let next_due = record_start
+            + interval.saturating_mul(u32::try_from(index_entries.len()).unwrap_or(u32::MAX));
+        if let Some(rem) = next_due.checked_duration_since(Instant::now()) {
             std::thread::sleep(rem);
         }
     }
@@ -375,7 +438,28 @@ fn record_avi_loop(
         riff_size,
     )?;
     inner.flush()?;
-    Ok(())
+    Ok(stop_reason)
+}
+
+/// Computes an aspect-preserving centered letterbox placement of `(src_w, src_h)` inside
+/// `(dst_w, dst_h)` so mid-recording desktop resizes scale down instead of cropping.
+fn fit_letterbox(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (usize, usize, usize, usize) {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return (0, 0, 0, 0);
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return (0, 0, dst_w as usize, dst_h as usize);
+    }
+    let sx = f64::from(dst_w) / f64::from(src_w);
+    let sy = f64::from(dst_h) / f64::from(src_h);
+    let scale = sx.min(sy);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let fit_w = ((f64::from(src_w) * scale).round() as usize).clamp(1, dst_w as usize);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let fit_h = ((f64::from(src_h) * scale).round() as usize).clamp(1, dst_h as usize);
+    let off_x = (dst_w as usize - fit_w) / 2;
+    let off_y = (dst_h as usize - fit_h) / 2;
+    (off_x, off_y, fit_w, fit_h)
 }
 
 fn convert_rgba_to_top_down_rgb24(
@@ -387,16 +471,22 @@ fn convert_rgba_to_top_down_rgb24(
     out: &mut [u8],
 ) {
     out.fill(0);
-    let copy_w = src_w.min(dst_w) as usize;
-    let copy_h = src_h.min(dst_h) as usize;
+    let (off_x, off_y, fit_w, fit_h) = fit_letterbox(src_w, src_h, dst_w, dst_h);
+    if fit_w == 0 || fit_h == 0 {
+        return;
+    }
     let dst_stride = (dst_w as usize) * 3;
     let src_stride = (src_w as usize) * 4;
-    for y in 0..copy_h {
-        let dst_row = y * dst_stride;
-        let src_row = y * src_stride;
-        for x in 0..copy_w {
-            let sp = src_row + x * 4;
-            let dp = dst_row + x * 3;
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    for dy in 0..fit_h {
+        let sy = (dy * sh) / fit_h;
+        let dst_row = (off_y + dy) * dst_stride;
+        let src_row = sy * src_stride;
+        for dx in 0..fit_w {
+            let sx = (dx * sw) / fit_w;
+            let sp = src_row + sx * 4;
+            let dp = dst_row + (off_x + dx) * 3;
             if sp + 2 < rgba.len() && dp + 2 < out.len() {
                 out[dp] = rgba[sp];
                 out[dp + 1] = rgba[sp + 1];
@@ -416,19 +506,28 @@ fn convert_rgba_to_bottom_up_bgr24(
     out: &mut [u8],
 ) {
     out.fill(0);
-    let copy_w = src_w.min(dst_w) as usize;
-    let copy_h = src_h.min(dst_h) as usize;
-    for y in 0..copy_h {
-        let dst_y = (dst_h as usize) - 1 - y;
-        let dst_row = dst_y * (stride as usize);
-        let src_row = y * (src_w as usize) * 4;
-        for x in 0..copy_w {
-            let sp = src_row + x * 4;
-            let dp = dst_row + x * 3;
-            if sp + 3 < rgba.len() && dp + 2 < out.len() {
-                out[dp] = rgba[sp + 2]; // B
-                out[dp + 1] = rgba[sp + 1]; // G
-                out[dp + 2] = rgba[sp]; // R
+    let (off_x, off_y, fit_w, fit_h) = fit_letterbox(src_w, src_h, dst_w, dst_h);
+    if fit_w == 0 || fit_h == 0 {
+        return;
+    }
+    let src_stride = (src_w as usize) * 4;
+    let dst_stride = stride as usize;
+    let dh = dst_h as usize;
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    for dy in 0..fit_h {
+        let sy = (dy * sh) / fit_h;
+        let target_y = off_y + dy;
+        let dst_row = (dh - 1 - target_y) * dst_stride;
+        let src_row = sy * src_stride;
+        for dx in 0..fit_w {
+            let sx = (dx * sw) / fit_w;
+            let sp = src_row + sx * 4;
+            let dp = dst_row + (off_x + dx) * 3;
+            if sp + 2 < rgba.len() && dp + 2 < out.len() {
+                out[dp] = rgba[sp + 2];
+                out[dp + 1] = rgba[sp + 1];
+                out[dp + 2] = rgba[sp];
             }
         }
     }

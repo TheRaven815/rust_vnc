@@ -1052,6 +1052,12 @@ struct SessionRuntimeState {
     active_pf: PixelFormat,
     full_color_pf: PixelFormat,
     pending_pf: Option<PixelFormat>,
+    /// Number of outstanding `FramebufferUpdateRequest`s in flight (non-continuous mode).
+    /// Prevents `RequestFullRefresh` from inflating in-flight requests and ensures
+    /// `SetPixelFormat` is only sent once all in-flight updates have arrived.
+    in_flight_fbur: usize,
+    /// Coalesced full-refresh request queued while a `FramebufferUpdateRequest` is in flight.
+    pending_full_refresh: bool,
     colour_map: ColourMap,
     caps: ServerCapabilities,
     clipboard: ClipboardManager,
@@ -1081,6 +1087,9 @@ impl SessionRuntimeState {
             active_pf: info.pixel_format,
             full_color_pf: info.pixel_format,
             pending_pf: None,
+            // `connect_with_stream` sends the initial non-incremental `FramebufferUpdateRequest`.
+            in_flight_fbur: 1,
+            pending_full_refresh: false,
             colour_map: ColourMap::new(),
             caps: ServerCapabilities::default(),
             clipboard: ClipboardManager::new(config.clipboard.clone()),
@@ -1165,7 +1174,8 @@ async fn run_session_loop(
             match queued {
                 SessionInput::Disconnect => break (CloseReason::UserDisconnect, None),
                 other => {
-                    let (to_send, next_pending) = coalesce_pointer_moves(other, &mut input_rx);
+                    let (to_send, next_pending) =
+                        coalesce_pointer_moves(other, state.last_pointer_mask, &mut input_rx);
                     pending_input = next_pending;
                     if let Err(err) = process_input_with_interval(
                         to_send,
@@ -1203,7 +1213,8 @@ async fn run_session_loop(
                         break (CloseReason::UserDisconnect, None);
                     }
                     Some(input) => {
-                        let (to_send, next_pending) = coalesce_pointer_moves(input, &mut input_rx);
+                        let (to_send, next_pending) =
+                            coalesce_pointer_moves(input, state.last_pointer_mask, &mut input_rx);
                         pending_input = next_pending;
                         if let Err(err) = process_input_with_interval(
                             to_send,
@@ -1316,12 +1327,19 @@ async fn send_queued_releases(
 }
 
 /// Drains consecutive queued move-only `PointerEvent`s / `ExtendedPointerEvent`s that share
-/// the same button mask so rapid mouse motion never builds up queue lag, while preserving every
-/// click, release, scroll pulse, keyboard, and clipboard event in exact order.
+/// the already-active button mask so rapid mouse motion never builds up queue lag, while
+/// preserving every click, release, scroll pulse, keyboard, and clipboard event at its exact
+/// coordinates and in exact order.
 fn coalesce_pointer_moves(
     first: SessionInput,
+    last_pointer_mask: (u8, u8),
     input_rx: &mut QueueReceiver<SessionInput>,
 ) -> (SessionInput, Option<SessionInput>) {
+    const WHEEL_BITS: u8 = rfb_core::pointer_buttons::WHEEL_UP
+        | rfb_core::pointer_buttons::WHEEL_DOWN
+        | rfb_core::pointer_buttons::WHEEL_LEFT
+        | rfb_core::pointer_buttons::WHEEL_RIGHT;
+
     let (button_mask, ext_buttons, mut x, mut y, is_extended) = match first {
         SessionInput::PointerEvent { button_mask, x, y } => (button_mask, 0u8, x, y, false),
         SessionInput::ExtendedPointerEvent {
@@ -1332,6 +1350,15 @@ fn coalesce_pointer_moves(
         } => (button_mask, extended_buttons, x, y, true),
         other => return (other, None),
     };
+
+    // Never coalesce a button state transition (click / release) or scroll pulse with later
+    // drag moves — doing so would shift the click position to the later move's coordinates.
+    if (button_mask, ext_buttons) != last_pointer_mask || (button_mask & WHEEL_BITS) != 0 {
+        return (
+            build_pointer_input(button_mask, ext_buttons, x, y, is_extended),
+            None,
+        );
+    }
 
     loop {
         match input_rx.try_recv() {
@@ -1692,12 +1719,22 @@ async fn handle_non_pointer_input(
             stream.write_and_flush(out_buf).await
         }
         SessionInput::RequestFullRefresh => {
-            ClientMessage::FramebufferUpdateRequest {
-                incremental: false,
-                rect: Rect::new(0, 0, state.fb_width, state.fb_height),
+            if state.caps.continuous_updates_active || state.in_flight_fbur == 0 {
+                ClientMessage::FramebufferUpdateRequest {
+                    incremental: false,
+                    rect: Rect::new(0, 0, state.fb_width, state.fb_height),
+                }
+                .encode(out_buf)?;
+                if !state.caps.continuous_updates_active {
+                    state.in_flight_fbur = state.in_flight_fbur.saturating_add(1);
+                }
+                stream.write_and_flush(out_buf).await
+            } else {
+                // A request is already in flight; coalesce into the next frame boundary so we
+                // never accumulate multiple concurrent FBURs or race a `SetPixelFormat` switch.
+                state.pending_full_refresh = true;
+                Ok(())
             }
-            .encode(out_buf)?;
-            stream.write_and_flush(out_buf).await
         }
         SessionInput::PointerEvent { .. }
         | SessionInput::ExtendedPointerEvent { .. }
@@ -1970,32 +2007,43 @@ async fn handle_framebuffer_update(
         pipeline.send(DecodeJob::FrameBatch { rects: frame_rects })?;
     }
 
-    // Apply any pending pixel format switch cleanly at the frame boundary when not streaming.
+    // Apply any pending pixel format switch cleanly at the frame boundary when not streaming
+    // AND no earlier `FramebufferUpdateRequest` remains in flight on the wire.
     out_buf.clear();
     if !state.caps.continuous_updates_active {
-        if let Some(new_pf) = state.pending_pf.take() {
-            ClientMessage::SetPixelFormat(new_pf).encode(out_buf)?;
-            state.active_pf = new_pf;
-            pipeline.send(DecodeJob::SetPixelFormat(new_pf))?;
+        state.in_flight_fbur = state.in_flight_fbur.saturating_sub(1);
+        if state.pending_full_refresh {
+            state.pending_full_refresh = false;
             request_full_refresh = true;
         }
-        // No update can be in flight here, so this is the safe place to start streaming.
-        if state.caps.continuous_updates {
-            ClientMessage::EnableContinuousUpdates {
-                enable: true,
-                rect: Rect::new(0, 0, state.fb_width, state.fb_height),
+        if state.in_flight_fbur == 0 {
+            if let Some(new_pf) = state.pending_pf.take() {
+                ClientMessage::SetPixelFormat(new_pf).encode(out_buf)?;
+                state.active_pf = new_pf;
+                pipeline.send(DecodeJob::SetPixelFormat(new_pf))?;
+                request_full_refresh = true;
             }
-            .encode(out_buf)?;
-            state.caps.continuous_updates_active = true;
-        }
-        if !state.caps.continuous_updates_active || request_full_refresh {
-            ClientMessage::FramebufferUpdateRequest {
-                incremental: !request_full_refresh,
-                rect: Rect::new(0, 0, state.fb_width, state.fb_height),
+            // No update can be in flight here, so this is the safe place to start streaming.
+            if state.caps.continuous_updates {
+                ClientMessage::EnableContinuousUpdates {
+                    enable: true,
+                    rect: Rect::new(0, 0, state.fb_width, state.fb_height),
+                }
+                .encode(out_buf)?;
+                state.caps.continuous_updates_active = true;
             }
-            .encode(out_buf)?;
+            if !state.caps.continuous_updates_active || request_full_refresh {
+                ClientMessage::FramebufferUpdateRequest {
+                    incremental: !request_full_refresh,
+                    rect: Rect::new(0, 0, state.fb_width, state.fb_height),
+                }
+                .encode(out_buf)?;
+                if !state.caps.continuous_updates_active {
+                    state.in_flight_fbur = 1;
+                }
+            }
+            stream.write_and_flush(out_buf).await?;
         }
-        stream.write_and_flush(out_buf).await?;
     } else if resized_this_update && state.pending_pf.is_none() {
         // Re-announce continuous updates for the new virtual desktop bounds. While a pixel
         // format switch is pending, `EndOfContinuousUpdates` does this with the new size.
@@ -2416,5 +2464,55 @@ mod tests {
         assert_eq!(resized, Some((16, 12, true)));
 
         Ok(())
+    }
+
+    #[test]
+    fn coalesce_pointer_moves_never_shifts_click_position() {
+        let (tx, mut rx) = crate::queue::queue();
+        let click = SessionInput::PointerEvent {
+            button_mask: rfb_core::pointer_buttons::LEFT,
+            x: 100,
+            y: 100,
+        };
+        let drag1 = SessionInput::PointerEvent {
+            button_mask: rfb_core::pointer_buttons::LEFT,
+            x: 120,
+            y: 130,
+        };
+        let drag2 = SessionInput::PointerEvent {
+            button_mask: rfb_core::pointer_buttons::LEFT,
+            x: 150,
+            y: 160,
+        };
+        tx.send_lossy(drag1);
+        tx.send_lossy(drag2);
+
+        // Previous mask was (0, 0): click is a button transition and MUST stay at (100, 100).
+        let (sent_click, next) = coalesce_pointer_moves(click, (0, 0), &mut rx);
+        assert!(matches!(
+            sent_click,
+            SessionInput::PointerEvent {
+                button_mask: 1,
+                x: 100,
+                y: 100
+            }
+        ));
+        assert!(next.is_none());
+
+        // Subsequent drag moves (mask already LEFT) DO coalesce to (150, 160).
+        let first_drag = rx.try_recv().ok();
+        assert!(first_drag.is_some());
+        if let Some(d) = first_drag {
+            let (sent_drag, _) =
+                coalesce_pointer_moves(d, (rfb_core::pointer_buttons::LEFT, 0), &mut rx);
+            assert!(matches!(
+                sent_drag,
+                SessionInput::PointerEvent {
+                    button_mask: 1,
+                    x: 150,
+                    y: 160
+                }
+            ));
+        }
     }
 }

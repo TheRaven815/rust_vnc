@@ -353,7 +353,7 @@ pub fn select_release_asset(
                 .iter()
                 .find(|a| {
                     let n = a.name.to_ascii_lowercase();
-                    n.contains("rustvnc") && has_ext(&a.name, "msi")
+                    n.contains("rustvnc") && !n.contains("server") && has_ext(&a.name, "msi")
                 })
                 .copied()
         };
@@ -385,7 +385,10 @@ pub fn select_release_asset(
                 .iter()
                 .find(|a| {
                     let n = a.name.to_ascii_lowercase();
-                    n.contains("rustvnc") && n.contains("windows") && has_ext(&a.name, "zip")
+                    n.contains("rustvnc")
+                        && !n.contains("server")
+                        && n.contains("windows")
+                        && has_ext(&a.name, "zip")
                 })
                 .copied()
         };

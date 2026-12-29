@@ -5,6 +5,7 @@
 //! encoding priority, persistent `flate2::Compress` streams (`ZRLE` and `Tight`), compression
 //! level, `ContinuousUpdates`, and pseudo-encoding capabilities.
 
+use crate::capture::CapturedCursor;
 use bytes::{BufMut, BytesMut};
 use flate2::{Compress, Compression, FlushCompress, Status};
 use rfb_core::{
@@ -145,6 +146,12 @@ pub struct ClientEncoderState {
     pub continuous_updates_enabled: bool,
     /// Viewer supports `QEMU Extended Key Event (-258)`.
     pub supports_qemu_extended_keys: bool,
+    /// Viewer supports `ExtendedMouseButtons (-316)`.
+    pub supports_extended_mouse_buttons: bool,
+    /// Viewer supports `CursorWithAlpha (-314)`.
+    pub supports_cursor_with_alpha: bool,
+    /// Viewer supports rich `Cursor (-239)`.
+    pub supports_cursor: bool,
     /// Viewer supports `ExtendedClipboard`.
     pub supports_extended_clipboard: bool,
     /// Viewer supports `XVP (-309)`.
@@ -159,6 +166,10 @@ pub struct ClientEncoderState {
     continuous_updates_announced: bool,
     /// `QemuExtendedKeyEvent` pseudo-rectangle already sent.
     qemu_extended_keys_announced: bool,
+    /// `ExtendedMouseButtons` pseudo-rectangle already sent.
+    extended_mouse_buttons_announced: bool,
+    /// `DesktopName` pseudo-rectangle already sent.
+    desktop_name_announced: bool,
     /// Persistent `ZRLE` zlib compressor for this viewer.
     zrle_comp: Compress,
     /// Persistent `Tight` zlib compressor streams (`0..4`) for this viewer.
@@ -201,6 +212,9 @@ impl ClientEncoderState {
             supports_continuous_updates: false,
             continuous_updates_enabled: false,
             supports_qemu_extended_keys: false,
+            supports_extended_mouse_buttons: false,
+            supports_cursor_with_alpha: false,
+            supports_cursor: false,
             supports_extended_clipboard: false,
             supports_xvp: false,
             supports_text_chat: false,
@@ -208,6 +222,8 @@ impl ClientEncoderState {
             fence_announced: false,
             continuous_updates_announced: false,
             qemu_extended_keys_announced: false,
+            extended_mouse_buttons_announced: false,
+            desktop_name_announced: false,
             zrle_comp: Compress::new(lvl, true),
             tight_comps: [
                 Compress::new(lvl, true),
@@ -255,6 +271,15 @@ impl ClientEncoderState {
                 }
                 EncodingId::Pseudo(PseudoEncoding::QemuExtendedKeyEvent) => {
                     self.supports_qemu_extended_keys = true;
+                }
+                EncodingId::Pseudo(PseudoEncoding::ExtendedMouseButtons) => {
+                    self.supports_extended_mouse_buttons = true;
+                }
+                EncodingId::Pseudo(PseudoEncoding::CursorWithAlpha) => {
+                    self.supports_cursor_with_alpha = true;
+                }
+                EncodingId::Pseudo(PseudoEncoding::Cursor) => {
+                    self.supports_cursor = true;
                 }
                 EncodingId::Pseudo(PseudoEncoding::ExtendedClipboard) => {
                     self.supports_extended_clipboard = true;
@@ -314,6 +339,163 @@ impl ClientEncoderState {
         Ok(())
     }
 
+    /// Returns `true` when the server has acknowledged `ExtendedMouseButtons (-316)` and should
+    /// therefore parse bit 7 of `PointerEvent.button_mask` as an extra button byte.
+    #[must_use]
+    pub const fn extended_mouse_buttons_active(&self) -> bool {
+        self.extended_mouse_buttons_announced
+    }
+
+    /// Appends a `DesktopName (-307)` pseudo-rectangle payload into a `FramebufferUpdate` body
+    /// once when the viewer supports it. Returns `true` if appended.
+    fn maybe_append_desktop_name(&mut self, name: &str, out: &mut BytesMut) -> bool {
+        if !self.supports_desktop_name || self.desktop_name_announced {
+            return false;
+        }
+        self.desktop_name_announced = true;
+        let bytes = name.as_bytes();
+        let len = bytes.len().min(rfb_core::protocol::MAX_DESKTOP_NAME_LEN);
+        let len_u32 = u32::try_from(len).unwrap_or(0);
+        write_pseudo_header(Rect::new(0, 0, 0, 0), PseudoEncoding::DesktopName, out);
+        out.put_u32(len_u32);
+        out.extend_from_slice(&bytes[..len]);
+        true
+    }
+
+    /// Appends a `CursorWithAlpha (-314)` or `Cursor (-239)` pseudo-rectangle payload into a
+    /// `FramebufferUpdate` body if the viewer advertised cursor pseudo-encoding support.
+    fn append_cursor_rect(&self, cursor: &CapturedCursor, out: &mut BytesMut) -> bool {
+        let pixel_count = usize::from(cursor.width) * usize::from(cursor.height);
+        if cursor.rgba_premultiplied.len() < pixel_count * 4 {
+            return false;
+        }
+        let rect = Rect::new(
+            cursor.hotspot_x,
+            cursor.hotspot_y,
+            cursor.width,
+            cursor.height,
+        );
+        if self.supports_cursor_with_alpha {
+            write_pseudo_header(rect, PseudoEncoding::CursorWithAlpha, out);
+            out.put_i32(Encoding::Raw.to_i32());
+            out.extend_from_slice(&cursor.rgba_premultiplied[..pixel_count * 4]);
+            return true;
+        }
+        if self.supports_cursor {
+            write_pseudo_header(rect, PseudoEncoding::Cursor, out);
+            let pf = self.pixel_format;
+            for px in cursor.rgba_premultiplied[..pixel_count * 4]
+                .as_chunks::<4>()
+                .0
+            {
+                let a = u16::from(px[3]);
+                let rgb = if a == 0 {
+                    [0, 0, 0]
+                } else if a == 255 {
+                    [px[0], px[1], px[2]]
+                } else {
+                    [
+                        u8::try_from((u16::from(px[0]) * 255 / a).min(255)).unwrap_or(255),
+                        u8::try_from((u16::from(px[1]) * 255 / a).min(255)).unwrap_or(255),
+                        u8::try_from((u16::from(px[2]) * 255 / a).min(255)).unwrap_or(255),
+                    ]
+                };
+                write_wire_pixel(rgb, pf, out);
+            }
+            let row_bytes = usize::from(cursor.width).div_ceil(8);
+            let mut bitmask = vec![0u8; row_bytes * usize::from(cursor.height)];
+            for y in 0..usize::from(cursor.height) {
+                for x in 0..usize::from(cursor.width) {
+                    let alpha =
+                        cursor.rgba_premultiplied[(y * usize::from(cursor.width) + x) * 4 + 3];
+                    if alpha >= 128 {
+                        bitmask[y * row_bytes + x / 8] |= 1u8 << (7 - (x % 8));
+                    }
+                }
+            }
+            out.extend_from_slice(&bitmask);
+            return true;
+        }
+        false
+    }
+
+    /// Encodes a standalone `FramebufferUpdate (0)` carrying only a cursor shape update (used
+    /// when cursor shape changes while the viewer has a pending FBUR or continuous updates).
+    #[must_use]
+    pub fn encode_cursor_update(&self, cursor: &CapturedCursor, out: &mut BytesMut) -> bool {
+        let mut body = BytesMut::new();
+        if !self.append_cursor_rect(cursor, &mut body) {
+            return false;
+        }
+        out.put_u8(0); // FramebufferUpdate
+        out.put_u8(0); // padding
+        out.put_u16(1);
+        out.extend_from_slice(&body);
+        true
+    }
+
+    /// Encodes a complete `FramebufferUpdate (0)` with optional `DesktopName` announcement and
+    /// hardware cursor update bundled inside the same solicited update.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_framebuffer_update_with_extras(
+        &mut self,
+        width: u16,
+        height: u16,
+        fb_order: OutputPixelOrder,
+        fb_pixels: &[u8],
+        move_rects: &[MoveRect],
+        dirty_rects: &[Rect],
+        desktop_name: Option<&str>,
+        cursor: Option<&CapturedCursor>,
+        out: &mut BytesMut,
+    ) -> Result<usize, RfbError> {
+        let mut extra_rects = BytesMut::new();
+        let mut extra_count = 0usize;
+        if let Some(name) = desktop_name
+            && self.maybe_append_desktop_name(name, &mut extra_rects)
+        {
+            extra_count += 1;
+        }
+        if let Some(cur) = cursor
+            && self.append_cursor_rect(cur, &mut extra_rects)
+        {
+            extra_count += 1;
+        }
+        let mut pixel_out = BytesMut::new();
+        let pixel_rects = self.encode_framebuffer_update(
+            width,
+            height,
+            fb_order,
+            fb_pixels,
+            move_rects,
+            dirty_rects,
+            &mut pixel_out,
+        )?;
+        let total = pixel_rects + extra_count;
+        if total == 0 {
+            return Ok(0);
+        }
+        if pixel_rects == 0 {
+            out.put_u8(0);
+            out.put_u8(0);
+            out.put_u16(u16::try_from(extra_count).unwrap_or(u16::MAX));
+            out.extend_from_slice(&extra_rects);
+            return Ok(extra_count);
+        }
+        let orig_count = u16::from_be_bytes([pixel_out[2], pixel_out[3]]);
+        let new_count = if orig_count == u16::MAX {
+            u16::MAX
+        } else {
+            u16::try_from(total).unwrap_or(u16::MAX)
+        };
+        out.put_u8(0);
+        out.put_u8(0);
+        out.put_u16(new_count);
+        out.extend_from_slice(&extra_rects);
+        out.extend_from_slice(&pixel_out[4..]);
+        Ok(total)
+    }
+
     /// Selects the highest-priority supported pixel encoding for this client.
     #[must_use]
     pub fn primary_encoding(&self) -> Encoding {
@@ -342,12 +524,21 @@ impl ClientEncoderState {
         let mut rect_payloads = BytesMut::with_capacity(64 * 1024);
         let mut rect_count: usize = 0;
 
-        // 1. Announce QEMU extended key events once.
+        // 1. Announce QEMU extended key events and extended mouse buttons once.
         if self.supports_qemu_extended_keys && !self.qemu_extended_keys_announced {
             self.qemu_extended_keys_announced = true;
             write_pseudo_header(
                 Rect::new(0, 0, 0, 0),
                 PseudoEncoding::QemuExtendedKeyEvent,
+                &mut rect_payloads,
+            );
+            rect_count += 1;
+        }
+        if self.supports_extended_mouse_buttons && !self.extended_mouse_buttons_announced {
+            self.extended_mouse_buttons_announced = true;
+            write_pseudo_header(
+                Rect::new(0, 0, 0, 0),
+                PseudoEncoding::ExtendedMouseButtons,
                 &mut rect_payloads,
             );
             rect_count += 1;

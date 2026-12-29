@@ -307,6 +307,8 @@ pub struct SettingsActions {
     pub set_theme: Option<ThemePreference>,
     /// Toggled automatic update checking on startup.
     pub set_startup_update_check: Option<bool>,
+    /// Toggled saving remote desktop preview thumbnails to SQLite.
+    pub set_save_thumbnails: Option<bool>,
     /// Default connection options were modified and should be persisted.
     pub connection_defaults_changed: bool,
     /// Check GitHub Releases for updates now.
@@ -342,6 +344,8 @@ pub struct SettingsView<'a> {
     pub palette: &'a AppPalette,
     /// Whether automatic update checks on startup are enabled.
     pub startup_update_check: bool,
+    /// Whether remote desktop preview thumbnails are saved locally in SQLite.
+    pub save_thumbnails: bool,
     /// Whether a GitHub Releases update check is currently in flight.
     pub update_checking: bool,
     /// Latest available version string (without leading `v`), if discovered.
@@ -1883,6 +1887,7 @@ fn render_removal_controls(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_system_tab(ui: &mut egui::Ui, view: &SettingsView<'_>, actions: &mut SettingsActions) {
     let loc = view.locale;
     let pal = view.palette;
@@ -1904,6 +1909,20 @@ fn render_system_tab(ui: &mut egui::Ui, view: &SettingsView<'_>, actions: &mut S
         .changed()
     {
         actions.set_startup_update_check = Some(startup);
+    }
+    let mut save_thumbs = view.save_thumbnails;
+    if ui
+        .checkbox(
+            &mut save_thumbs,
+            t(
+                loc,
+                "Bağlantı küçük resimlerini yerel veritabanına kaydet",
+                "Save remote desktop preview thumbnails locally",
+            ),
+        )
+        .changed()
+    {
+        actions.set_save_thumbnails = Some(save_thumbs);
     }
     ui.horizontal_wrapped(|ui| {
         actions.check_updates = ui
@@ -2271,6 +2290,7 @@ mod tests {
                             theme_pref: ThemePreference::Dark,
                             palette: &palette,
                             startup_update_check: true,
+                            save_thumbnails: true,
                             update_checking: false,
                             update_available_version: None,
                             known_identities: &[],
@@ -2347,6 +2367,7 @@ mod tests {
                         theme_pref: ThemePreference::Dark,
                         palette: &palette,
                         startup_update_check: true,
+                        save_thumbnails: true,
                         update_checking: false,
                         update_available_version: None,
                         known_identities: &identities,
@@ -2419,6 +2440,7 @@ mod tests {
                         theme_pref: ThemePreference::Dark,
                         palette: &palette,
                         startup_update_check: true,
+                        save_thumbnails: true,
                         update_checking: false,
                         update_available_version: None,
                         known_identities: &[],

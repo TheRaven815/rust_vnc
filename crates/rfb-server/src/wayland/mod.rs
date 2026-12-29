@@ -3,10 +3,11 @@
 mod input;
 mod video;
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use ashpd::desktop::{
-    CreateSessionOptions, Session, SessionPortal,
+    CreateSessionOptions, PersistMode, Session, SessionPortal,
     remote_desktop::{DeviceType, RemoteDesktop, SelectDevicesOptions, StartOptions},
     screencast::{
         CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
@@ -47,13 +48,81 @@ fn devices(auth: &AuthConfig) -> DeviceType {
     devices
 }
 
-pub(super) async fn open(auth: &AuthConfig) -> Result<Backends, ServerError> {
-    tokio::time::timeout(Duration::from_secs(120), request(devices(auth)))
-        .await
-        .map_err(|_| portal_error("screen selection timed out"))?
+fn restore_token_path(required: DeviceType) -> Option<PathBuf> {
+    let base = crate::default_identity_path()?.parent()?.to_path_buf();
+    let suffix = if required.is_empty() {
+        "wayland-screencast-token"
+    } else {
+        "wayland-remotedesktop-token"
+    };
+    Some(base.join(suffix))
 }
 
-async fn request(required: DeviceType) -> Result<Backends, ServerError> {
+fn load_restore_token(required: DeviceType) -> Option<String> {
+    let path = restore_token_path(required)?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn save_restore_token(required: DeviceType, token: Option<&str>) {
+    let Some(path) = restore_token_path(required) else {
+        return;
+    };
+    let Some(token) = token.filter(|t| !t.trim().is_empty()) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            let _ = file.write_all(token.as_bytes());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::write(&path, token.as_bytes());
+    }
+}
+
+fn clear_restore_token(required: DeviceType) {
+    if let Some(path) = restore_token_path(required) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+pub(super) async fn open(auth: &AuthConfig) -> Result<Backends, ServerError> {
+    let required = devices(auth);
+    let saved = load_restore_token(required);
+    let had_saved = saved.is_some();
+    match tokio::time::timeout(Duration::from_secs(120), request(required, saved)).await {
+        Ok(Ok(backends)) => Ok(backends),
+        Ok(Err(err)) if had_saved => {
+            tracing::info!(target: "RfbServerCapture", %err, "Saved Wayland restore token rejected; requesting fresh grant");
+            clear_restore_token(required);
+            tokio::time::timeout(Duration::from_secs(120), request(required, None))
+                .await
+                .map_err(|_| portal_error("screen selection timed out"))?
+        }
+        Ok(Err(err)) => Err(err),
+        Err(_) => Err(portal_error("screen selection timed out")),
+    }
+}
+
+async fn request(
+    required: DeviceType,
+    restore_token: Option<String>,
+) -> Result<Backends, ServerError> {
     // A private connection also releases pending requests if startup is cancelled.
     let bus = ashpd::zbus::Connection::session()
         .await
@@ -80,6 +149,9 @@ async fn request(required: DeviceType) -> Result<Backends, ServerError> {
             .await
             .map_err(portal_error)?;
         let session = monitor_session(session, cancel.clone()).await?;
+        let options = options
+            .set_persist_mode(PersistMode::ExplicitlyRevoked)
+            .set_restore_token(restore_token.as_deref());
         cast.select_sources(&session, options)
             .await
             .map_err(portal_error)?
@@ -91,6 +163,7 @@ async fn request(required: DeviceType) -> Result<Backends, ServerError> {
             .map_err(portal_error)?
             .response()
             .map_err(portal_error)?;
+        save_restore_token(required, result.restore_token());
         let stream = selected(result.streams())?;
         let fd = cast
             .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
@@ -116,10 +189,15 @@ async fn request(required: DeviceType) -> Result<Backends, ServerError> {
             .await
             .map_err(portal_error)?;
         let session = monitor_session(session, cancel.clone()).await?;
+        // Per xdg-desktop-portal spec, persistence/restore tokens belong on RemoteDesktop.SelectDevices
+        // when combining RemoteDesktop + Screencast.
         remote
             .select_devices(
                 &session,
-                SelectDevicesOptions::default().set_devices(required),
+                SelectDevicesOptions::default()
+                    .set_devices(required)
+                    .set_persist_mode(PersistMode::ExplicitlyRevoked)
+                    .set_restore_token(restore_token.as_deref()),
             )
             .await
             .map_err(portal_error)?
@@ -141,6 +219,7 @@ async fn request(required: DeviceType) -> Result<Backends, ServerError> {
                 "input permission denied; select ViewOnly to share without control",
             ));
         }
+        save_restore_token(required, result.restore_token());
         let stream = selected(result.streams())?;
         let fd = cast
             .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())

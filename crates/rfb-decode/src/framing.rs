@@ -7,6 +7,7 @@ use rfb_core::{Encoding, EncodingId, PixelFormat, Rect, RectHeader, RfbError};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::jpeg::H264FrameHeader;
+use crate::rre::MAX_RRE_SUBRECTS;
 use crate::tight::read_tight_rect_bytes;
 use crate::zlib::{MAX_COMPRESSED_RECT_BYTES, MAX_DECOMPRESSED_RECT_BYTES};
 use crate::zrle::{CpixelLayout, read_trle_rect_bytes};
@@ -142,7 +143,6 @@ async fn read_rre_bytes<R: AsyncRead + Unpin + Send>(
     pf: PixelFormat,
     compact: bool,
 ) -> Result<Vec<u8>, RfbError> {
-    const MAX_RRE_SUBRECTS: usize = 65_536;
     let bpp = pf.bytes_per_pixel();
     let mut hdr = [0u8; 4];
     reader.read_exact(&mut hdr).await?;
@@ -168,7 +168,21 @@ async fn read_rre_bytes<R: AsyncRead + Unpin + Send>(
         });
     }
     let subrect_geom_bytes = if compact { 4 } else { 8 };
-    let body_len = bpp + num_subrects * (bpp + subrect_geom_bytes);
+    let body_len = num_subrects
+        .checked_mul(bpp + subrect_geom_bytes)
+        .and_then(|n| n.checked_add(bpp))
+        .ok_or(RfbError::LimitExceeded {
+            context: if compact { "CoRRE.bytes" } else { "RRE.bytes" },
+            actual: usize::MAX,
+            limit: MAX_DECOMPRESSED_RECT_BYTES,
+        })?;
+    if body_len > MAX_DECOMPRESSED_RECT_BYTES {
+        return Err(RfbError::LimitExceeded {
+            context: if compact { "CoRRE.bytes" } else { "RRE.bytes" },
+            actual: body_len,
+            limit: MAX_DECOMPRESSED_RECT_BYTES,
+        });
+    }
     let mut out = Vec::with_capacity(4 + body_len);
     out.extend_from_slice(&hdr);
     out.resize(4 + body_len, 0);

@@ -170,23 +170,27 @@ impl AuthConfig {
         out
     }
 
-    /// Verifies a `(username, password)` pair against `self.users`.
+    /// Verifies a `(username, password)` pair against `self.users` without short-circuiting
+    /// on username mismatches, comparing both username and password in constant time.
     #[must_use]
     pub fn verify_user_pass(
         &self,
         username: &str,
         password: &str,
     ) -> Option<AuthenticatedPrincipal> {
+        let mut matched: Option<AuthenticatedPrincipal> = None;
         for user in &self.users {
-            if user.username == username && user.verify_password(password) {
-                return Some(AuthenticatedPrincipal {
+            let user_ok = ct_eq_bytes(user.username.as_bytes(), username.as_bytes());
+            let pass_ok = user.verify_password(password);
+            if user_ok && pass_ok && matched.is_none() {
+                matched = Some(AuthenticatedPrincipal {
                     username: user.username.clone(),
                     role: user.role,
                     permissions: user.permissions,
                 });
             }
         }
-        None
+        matched
     }
 
     /// Verifies a password-only login (`RA2Pass`) against `self.vnc_password`.
@@ -385,7 +389,22 @@ async fn perform_server_handshake_inner(
 
     // 2. SecurityType negotiation.
     let chosen = if negotiated_ver == RfbVersion::V3_3 {
-        let selected = offered[0];
+        // RFC 6143 §7.1.2: RFB 3.3 only supports VncAuth (2) and None (1); VeNCrypt/RA2 require >= 3.7.
+        let Some(selected) = offered
+            .iter()
+            .copied()
+            .find(|sec| matches!(sec, SecurityTypeId::VncAuth | SecurityTypeId::None))
+        else {
+            send_security_failure(
+                &mut stream,
+                negotiated_ver,
+                "RFB 3.3 requires VncAuth or None; upgrade to RFB 3.8 for TLS/RA256",
+            )
+            .await;
+            return Err(ServerError::Rejected(
+                "RFB 3.3 client cannot negotiate VeNCrypt or RA2".to_owned(),
+            ));
+        };
         let wire_u32 = u32::from(u8::from(selected));
         stream.write_and_flush(&wire_u32.to_be_bytes()).await?;
         selected
@@ -815,13 +834,15 @@ async fn negotiate_server_ra2(
         )));
     }
 
-    // 4. Read & RSA-decrypt ClientRandom
+    // 4. Read & RSA-decrypt ClientRandom.
+    // Mitigate Bleichenbacher PKCS#1 v1.5 padding/length oracles: if decryption fails or
+    // produces the wrong length, substitute a fresh random key of `variant.key_len()` and
+    // continue into AES-EAX + ClientHash verification so the peer sees an identical failure.
     let cli_rnd_len = match stream.read_u16_be().await {
         Ok(n) => usize::from(n),
         Err(e) => {
-            return Err(step_transport(format!(
-                "RA2 ClientRandom len read failed: {e}"
-            )));
+            tracing::debug!(target: "RfbServer", %e, "RA2 ClientRandom len read failed");
+            return Err(step_transport("RA2 authentication failed".to_owned()));
         }
     };
     let enc_cli = match stream
@@ -830,20 +851,20 @@ async fn negotiate_server_ra2(
     {
         Ok(b) => b,
         Err(e) => {
-            return Err(step_transport(format!("RA2 ClientRandom read failed: {e}")));
+            tracing::debug!(target: "RfbServer", %e, "RA2 ClientRandom read failed");
+            return Err(step_transport("RA2 authentication failed".to_owned()));
         }
     };
+    let mut fallback_random = Zeroizing::new(vec![0u8; variant.key_len()]);
+    rand::rng().fill_bytes(&mut fallback_random);
     let client_random = match identity.rsa_private_key.decrypt(Pkcs1v15Encrypt, &enc_cli) {
         Ok(pt) if pt.len() == variant.key_len() => Zeroizing::new(pt),
-        Ok(_) => {
-            return Err(step_transport(
-                "RA2 ClientRandom length mismatch".to_owned(),
-            ));
-        }
-        Err(e) => {
-            return Err(step_transport(format!(
-                "RA2 ClientRandom decrypt failed: {e}"
-            )));
+        Ok(_) | Err(_) => {
+            tracing::debug!(
+                target: "RfbServer",
+                "RA2 ClientRandom decrypt/length invalid; continuing with random fallback key"
+            );
+            fallback_random
         }
     };
 
@@ -853,34 +874,39 @@ async fn negotiate_server_ra2(
     let raw_io = match stream.into_inner_flushed().await {
         Ok(io) => io,
         Err(e) => {
-            return Err(step_transport(format!("RA2 stream unwrap failed: {e}")));
+            tracing::debug!(target: "RfbServer", %e, "RA2 stream unwrap failed");
+            return Err(step_transport("RA2 authentication failed".to_owned()));
         }
     };
     let mut eax = match AesEaxStream::new(raw_io, &client_key_bytes, &server_key_bytes) {
         Ok(s) => s,
         Err(e) => {
-            return Err(step_transport(format!("RA2 AES-EAX init failed: {e}")));
+            tracing::debug!(target: "RfbServer", %e, "RA2 AES-EAX init failed");
+            return Err(step_transport("RA2 authentication failed".to_owned()));
         }
     };
 
     // 5a. Send ServerHash = Hash(ServerPubWire || ClientPubWire) & verify ClientHash
     let srv_hash = variant.hash_parts(&[&identity.rsa_public_wire, &cli_pub_wire]);
     if let Err(e) = eax.write_all(&srv_hash).await {
-        return Err(step_transport(format!("RA2 ServerHash write failed: {e}")));
+        tracing::debug!(target: "RfbServer", %e, "RA2 ServerHash write failed");
+        return Err(step_transport("RA2 authentication failed".to_owned()));
     }
     if let Err(e) = eax.flush().await {
-        return Err(step_transport(format!("RA2 ServerHash flush failed: {e}")));
+        tracing::debug!(target: "RfbServer", %e, "RA2 ServerHash flush failed");
+        return Err(step_transport("RA2 authentication failed".to_owned()));
     }
     let expected_cli_hash = variant.hash_parts(&[&cli_pub_wire, &identity.rsa_public_wire]);
     let mut got_cli_hash = vec![0u8; variant.hash_len()];
     if let Err(e) = eax.read_exact(&mut got_cli_hash).await {
-        return Err(step_transport(format!("RA2 ClientHash read failed: {e}")));
+        tracing::debug!(target: "RfbServer", %e, "RA2 ClientHash read failed");
+        return Err(step_transport("RA2 authentication failed".to_owned()));
     }
     if !bool::from(got_cli_hash.ct_eq(&expected_cli_hash)) {
         return Err(step_failed(
             BufferedStream::new(BoxedStream::new(eax, "ra2-server")),
             1,
-            "RA2 ClientHash verification failed".to_owned(),
+            "RA2 authentication failed".to_owned(),
         ));
     }
 
@@ -935,7 +961,12 @@ async fn negotiate_server_ra2(
         _ => "RA2".to_owned(),
     };
 
-    finish_credential_check(wrapped, detail, true, "Invalid RA2 credentials", outcome)
+    finish_credential_check(wrapped, detail, true, "RA2 authentication failed", outcome)
+}
+
+/// Constant-time comparison of two byte slices (length equality checked without leaking content).
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
 /// Ensures `RfbError` is used in auth helper conversions.

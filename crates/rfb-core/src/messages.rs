@@ -790,15 +790,27 @@ impl ClientMessage {
         }
     }
 
-    /// Decodes a Client-to-Server message from `src` (useful for tests & future `rfb-server`).
+    /// Decodes a Client-to-Server message from `src` (useful for tests & `rfb-server`).
+    ///
+    /// Uses standard RFC 6143 6-byte `PointerEvent` framing (bit 7 of `button_mask` is NOT treated
+    /// as `ExtendedMouseButtons` unless negotiated via [`Self::decode_with_extended_pointer`]).
     pub fn decode(src: &mut impl Buf) -> Result<Self, RfbError> {
+        Self::decode_with_extended_pointer(src, false)
+    }
+
+    /// Decodes a Client-to-Server message from `src`, parsing 7-byte `ExtendedPointerEvent`
+    /// frames only when `extended_mouse_buttons` has been negotiated with the client.
+    pub fn decode_with_extended_pointer(
+        src: &mut impl Buf,
+        extended_mouse_buttons: bool,
+    ) -> Result<Self, RfbError> {
         ensure_remaining(src, 1)?;
         match src.get_u8() {
             0 => Self::decode_set_pixel_format(src),
             2 => Self::decode_set_encodings(src),
             3 => Self::decode_framebuffer_update_request(src),
             4 => Self::decode_key_event(src),
-            5 => Self::decode_pointer_event(src),
+            5 => Self::decode_pointer_event(src, extended_mouse_buttons),
             6 => Self::decode_client_cut_text(src),
             7 => {
                 let (op, param, size, payload) = decode_file_transfer(src)?;
@@ -872,12 +884,15 @@ impl ClientMessage {
         Ok(Self::KeyEvent { down, key })
     }
 
-    fn decode_pointer_event(src: &mut impl Buf) -> Result<Self, RfbError> {
+    fn decode_pointer_event(
+        src: &mut impl Buf,
+        extended_mouse_buttons: bool,
+    ) -> Result<Self, RfbError> {
         ensure_remaining(src, 5)?;
         let button_mask = src.get_u8();
         let x = src.get_u16();
         let y = src.get_u16();
-        if (button_mask & pointer_buttons::EXTENDED_FLAG) != 0 {
+        if extended_mouse_buttons && (button_mask & pointer_buttons::EXTENDED_FLAG) != 0 {
             ensure_remaining(src, 1)?;
             let extended_buttons = src.get_u8();
             Ok(Self::ExtendedPointerEvent {

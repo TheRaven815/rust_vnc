@@ -50,7 +50,9 @@ zune-jpeg.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd.workspace = true
 futures-util.workspace = true
+libc = "0.2"
 pipewire.workspace = true
+x11rb = { version = "0.13.2", features = ["shm", "xtest"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = [

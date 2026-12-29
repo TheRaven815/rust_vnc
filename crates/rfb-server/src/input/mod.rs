@@ -12,6 +12,8 @@ pub(crate) mod os_thread;
 pub mod unix;
 #[cfg(windows)]
 pub mod windows;
+#[cfg(target_os = "linux")]
+mod x11;
 
 use std::sync::{Arc, Mutex};
 

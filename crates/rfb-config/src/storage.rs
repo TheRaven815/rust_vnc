@@ -218,10 +218,12 @@ impl AppStore {
     }
 
     fn init_schema(&self) -> Result<(), ConfigError> {
-        let conn = self
+        const CURRENT_SCHEMA_VERSION: i64 = 1;
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -276,19 +278,39 @@ impl AppStore {
             );
             ",
         )?;
-        // Idempotent P4 schema upgrades for existing databases.
-        let _ = conn.execute(
-            "ALTER TABLE address_book ADD COLUMN quality TEXT NOT NULL DEFAULT 'Auto'",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE address_book ADD COLUMN scaling TEXT NOT NULL DEFAULT 'Fit'",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE address_book ADD COLUMN scope TEXT NOT NULL DEFAULT 'Local'",
-            [],
-        );
+
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < CURRENT_SCHEMA_VERSION {
+            let tx = conn.transaction()?;
+            let mut existing_cols: Vec<String> = Vec::new();
+            {
+                let mut stmt = tx.prepare("PRAGMA table_info(address_book)")?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                for col in rows {
+                    existing_cols.push(col?);
+                }
+            }
+            for (col, ddl) in [
+                (
+                    "quality",
+                    "ALTER TABLE address_book ADD COLUMN quality TEXT NOT NULL DEFAULT 'Auto'",
+                ),
+                (
+                    "scaling",
+                    "ALTER TABLE address_book ADD COLUMN scaling TEXT NOT NULL DEFAULT 'Fit'",
+                ),
+                (
+                    "scope",
+                    "ALTER TABLE address_book ADD COLUMN scope TEXT NOT NULL DEFAULT 'Local'",
+                ),
+            ] {
+                if !existing_cols.iter().any(|c| c.eq_ignore_ascii_case(col)) {
+                    tx.execute(ddl, [])?;
+                }
+            }
+            tx.execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION};"))?;
+            tx.commit()?;
+        }
         Ok(())
     }
 

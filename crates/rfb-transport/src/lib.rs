@@ -68,11 +68,18 @@ mod tests {
             ProxyConfig::System
         ));
 
-        let http = ProxyConfig::parse_setting("http://alice:pw@proxy.local:3128")?;
+        let http = ProxyConfig::parse_setting("http://alice:p%40w%21@proxy.local:3128")?;
         assert!(matches!(
             http,
-            ProxyConfig::HttpConnect { ref host, port: 3128, auth: Some(ref a) }
-                if host == "proxy.local" && a.username == "alice" && a.password.as_str() == "pw"
+            ProxyConfig::HttpConnect { ref host, port: 3128, auth: Some(ref a), tls: false }
+                if host == "proxy.local" && a.username == "alice" && a.password.as_str() == "p@w!"
+        ));
+
+        let https = ProxyConfig::parse_setting("https://proxy.local")?;
+        assert!(matches!(
+            https,
+            ProxyConfig::HttpConnect { ref host, port: 443, auth: None, tls: true }
+                if host == "proxy.local"
         ));
 
         let socks = ProxyConfig::parse_setting("socks5://127.0.0.1:1080")?;
@@ -158,6 +165,7 @@ mod tests {
                 username: "u".to_owned(),
                 password: Zeroizing::new("p".to_owned()),
             }),
+            tls: false,
         };
         let (stream, _) =
             connect_via_proxy("192.0.2.10", 5900, &TcpConfig::default(), &proxy).await?;

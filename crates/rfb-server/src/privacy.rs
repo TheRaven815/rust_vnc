@@ -184,17 +184,28 @@ pub fn load_privacy_jpeg_file_rgba(path: &Path) -> Result<(u16, u16, Vec<u8>), S
 
 /// Decodes raw JPEG bytes into `(width, height, rgba8)` for privacy screen blanking.
 pub fn decode_privacy_jpeg_rgba(jpeg_bytes: &[u8]) -> Result<(u16, u16, Vec<u8>), String> {
+    const MAX_PRIVACY_DIM: usize = 8192;
     if jpeg_bytes.len() > MAX_PRIVACY_JPEG_BYTES {
         return Err("Privacy curtain JPEG exceeds 16 MiB limit".to_owned());
     }
-    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
+    let options = DecoderOptions::default()
+        .set_max_width(MAX_PRIVACY_DIM)
+        .set_max_height(MAX_PRIVACY_DIM)
+        .jpeg_set_out_colorspace(ColorSpace::RGB);
     let mut jpg = ZuneJpeg::new_with_options(std::io::Cursor::new(jpeg_bytes), options);
+    jpg.decode_headers()
+        .map_err(|e| format!("invalid JPEG privacy curtain header: {e}"))?;
+    let (w, h) = jpg
+        .dimensions()
+        .ok_or_else(|| "JPEG header did not contain image dimensions".to_owned())?;
+    if w == 0 || h == 0 || w > MAX_PRIVACY_DIM || h > MAX_PRIVACY_DIM {
+        return Err(format!(
+            "JPEG privacy curtain dimensions {w}x{h} out of allowed bounds"
+        ));
+    }
     let pixels = jpg
         .decode()
         .map_err(|e| format!("invalid JPEG privacy curtain image: {e}"))?;
-    let (w, h) = jpg
-        .dimensions()
-        .ok_or_else(|| "JPEG decoder produced no image dimensions".to_owned())?;
     let width = u16::try_from(w).map_err(|_| "JPEG width exceeds u16".to_owned())?;
     let height = u16::try_from(h).map_err(|_| "JPEG height exceeds u16".to_owned())?;
     let pixel_count = w.saturating_mul(h);

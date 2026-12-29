@@ -59,15 +59,27 @@ impl fmt::Debug for VncConnectionFile {
 }
 
 impl VncConnectionFile {
-    /// Resolves the effective `host:port` connection target string.
+    /// Resolves the effective `host:port` connection target string, preserving IPv6 brackets
+    /// and separate `Port=` entries.
     #[must_use]
     pub fn effective_target(&self) -> String {
-        if self.host.contains(':') {
-            self.host.clone()
-        } else if let Some(port) = self.port {
-            format!("{}:{port}", self.host)
+        let host = self.host.trim();
+        let default_port = self.port.unwrap_or(branding::DEFAULT_RFB_PORT);
+        if host.starts_with('[') {
+            // Bracketed IPv6: `[addr]:port`, `[addr]::port`, or `[addr]`.
+            if host.contains("]:") {
+                host.to_owned()
+            } else {
+                format!("{host}:{default_port}")
+            }
+        } else if host.matches(':').count() > 1 {
+            // Bare IPv6 address (e.g. `::1` or `2001:db8::1`) with optional `Port=`.
+            format!("[{host}]:{default_port}")
+        } else if host.contains(':') {
+            // IPv4/hostname already carrying `:port` or `:display`.
+            host.to_owned()
         } else {
-            format!("{}:{}", self.host, branding::DEFAULT_RFB_PORT)
+            format!("{host}:{default_port}")
         }
     }
 }

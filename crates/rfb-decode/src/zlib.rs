@@ -8,8 +8,9 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 /// Upper bound on a single compressed rectangle payload (32 MiB).
 pub const MAX_COMPRESSED_RECT_BYTES: usize = 32 * 1024 * 1024;
 
-/// Upper bound on a single decompressed rectangle payload (64 MiB, guards against zip bombs).
-pub const MAX_DECOMPRESSED_RECT_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound on a single decompressed rectangle payload (160 MiB: accommodates full 8K
+/// 7680x4320 32-bit frames (~126.6 MiB) while still guarding against zip bombs).
+pub const MAX_DECOMPRESSED_RECT_BYTES: usize = 160 * 1024 * 1024;
 
 /// Decompresses `compressed` into `out` (reusing allocation) using a persistent `flate2::Decompress`
 /// context, enforcing a strict `max_output` decompression-bomb cap.

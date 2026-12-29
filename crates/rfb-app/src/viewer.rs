@@ -38,7 +38,7 @@ use rfb_hardening::HardeningReport;
 use rfb_ipc::logging::{MemoryLogBuffer, current_hostname};
 use rfb_ipc::{
     ConnectStage, CoreEvent, EventBus, SingleInstanceGuard, generate_windows_registration_reg,
-    parse_vnc_uri, start_primary_instance,
+    parse_file_uri, parse_vnc_uri, start_primary_instance,
 };
 use rfb_platform::{GrabError, GrabbedKey, SystemKeyGrab};
 use rfb_transport::{
@@ -74,7 +74,7 @@ use crate::dialogs::{
 use crate::file_manager::FileManagerState;
 use crate::i18n::{Locale, TextKey, t, tr};
 use crate::inbound_ui::{InboundServerState, render_inbound_approval_modal};
-use crate::input::{KeyboardState, extended_mouse_button_bit, mouse_button_bit, scroll_delta_bits};
+use crate::input::{KeyboardState, ScrollAccumulator, extended_mouse_button_bit, mouse_button_bit};
 use crate::recorder::RecorderConfig;
 use crate::session_state::{
     ChatMessage, MonitorSelection, PendingRedirect, ReconnectState, ScalingMode, SessionTab,
@@ -373,7 +373,7 @@ impl Default for LaunchOptions {
             scaling: ScalingMode::Fit,
             auto_connect: false,
             auto_listen: false,
-            listen_bind: format!("0.0.0.0:{}", branding::DEFAULT_REVERSE_PORT),
+            listen_bind: format!("127.0.0.1:{}", branding::DEFAULT_REVERSE_PORT),
             redirect_prefill_username: None,
             legacy_key_to_migrate: None,
             skip_credential_lookup: false,
@@ -594,10 +594,18 @@ fn apply_replaced_session_fields(
     tab.cancel = replacement.cancel;
     tab.task = Some(replacement.task);
     tab.screens.clear();
+    tab.extended_desktop_supported = false;
     tab.monitor_selection = MonitorSelection::All;
     tab.button_mask = 0;
     tab.extended_button_mask = 0;
+    tab.scroll.reset();
     let _ = tab.keyboard.release_all();
+    tab.led_state = 0;
+    tab.stats = None;
+    tab.audio.reset();
+    if let Some(rec) = tab.recorder.take() {
+        let _ = rec.stop();
+    }
     tab.closed_reason = None;
     tab.reconnect = None;
     tab.pending_redirect = None;
@@ -609,10 +617,57 @@ fn apply_replaced_session_fields(
     tab.server_cursor_pos = None;
     tab.remote_cursor_shape = None;
     tab.cursor_texture = None;
-    tab.file_manager.open = false;
-    tab.file_manager.remote_supported = false;
-    tab.file_manager.remote_entries.clear();
+    tab.file_manager.reset_remote_session();
     tab.connection_gen
+}
+
+/// Produces a safe Unicode filename stem for exporting a `.vnc` profile without turning all
+/// non-ASCII letters into `_` (which would cause names like "Şube" and "Çube" to collide).
+fn sanitize_vnc_export_stem(name: &str) -> String {
+    let stem: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = stem.trim_matches(|c| c == '.' || c == ' ').to_owned();
+    let stem = trimmed;
+    let upper = stem.to_ascii_uppercase();
+    let reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if stem.is_empty() || reserved {
+        format!("profile_{stem}")
+    } else {
+        stem
+    }
 }
 
 /// Active tab inside the Main Window.
@@ -1091,6 +1146,10 @@ enum UserEvent {
         result: VaultOpResult,
     },
     ReverseListening(String),
+    ReverseAccepted {
+        listen_port: u16,
+        inbound: rfb_transport::InboundConnection,
+    },
     ReverseStopped {
         attempt_id: u64,
         accepted: bool,
@@ -1188,7 +1247,7 @@ pub fn run_app_window(
     let auto_connect = options.auto_connect;
     let auto_listen = options.auto_listen;
 
-    let store = open_persistent_store();
+    let (store, store_fallback_warning) = open_persistent_store();
     let bookmarks = store.list_bookmarks().unwrap_or_default();
     let recents = store.list_recents(25).unwrap_or_default();
 
@@ -1205,7 +1264,18 @@ pub fn run_app_window(
         ab.direct_target.clone_from(&options.target);
     }
 
-    // Load persisted user preferences (language, theme, update check, default connection options)
+    // Load `config.toml` defaults first so SQLite user preferences override them cleanly.
+    let mut config_reg = ConfigRegistry::with_standard_defaults();
+    let vault_path = if let Ok(paths) = AppPaths::resolve_default() {
+        if let Ok(raw_toml) = std::fs::read_to_string(paths.config_toml_path()) {
+            let _ = config_reg.load_toml_str(&raw_toml, ConfigPriority::UserSetting, "config.toml");
+        }
+        paths.vault_path()
+    } else {
+        std::env::temp_dir().join("rustvnc-vault.json")
+    };
+
+    // Load persisted user preferences (language, theme, update check, thumbnails, default connection options)
     let saved_locale = store
         .get_setting("locale")
         .ok()
@@ -1226,9 +1296,43 @@ pub fn run_app_window(
         .map_or_else(startup_update_check_enabled, |s| {
             s == "1" || s.eq_ignore_ascii_case("true")
         });
+    let saved_save_thumbnails = store
+        .get_setting("save_thumbnails")
+        .ok()
+        .flatten()
+        .is_none_or(|s| s != "0" && !s.eq_ignore_ascii_case("false"));
 
     let mut quick_form = options;
     if !auto_connect && !auto_listen {
+        // 1. Apply `config.toml` enterprise/user defaults.
+        if let Some(enc) = config_reg
+            .get_str("Encryption")
+            .and_then(EncryptionLevel::parse)
+        {
+            quick_form.encryption = enc;
+        }
+        if let Some(enc) = config_reg.get_str("Encoding") {
+            quick_form.encoding = EncodingPreset::from_storage_str(enc);
+        }
+        if let Some(proxy_str) = config_reg.get_str("ProxyServer")
+            && !proxy_str.trim().is_empty()
+        {
+            proxy_str.clone_into(&mut quick_form.proxy_setting);
+        }
+        if let Some(sh) = config_reg.get_bool("Shared") {
+            quick_form.shared = sh;
+        }
+        if let Some(vo) = config_reg.get_bool("ViewOnly") {
+            quick_form.view_only = vo;
+        }
+        if let Some(port) = config_reg.get_i64("ListenPort")
+            && let Ok(p) = u16::try_from(port)
+            && p > 0
+        {
+            quick_form.listen_bind = format!("127.0.0.1:{p}");
+        }
+
+        // 2. Apply SQLite UI overrides when saved by the user.
         if let Ok(Some(enc)) = store.get_setting("default_encryption")
             && let Some(parsed) = EncryptionLevel::parse(&enc)
         {
@@ -1261,17 +1365,9 @@ pub fn run_app_window(
         }
     }
 
-    let mut config_reg = ConfigRegistry::with_standard_defaults();
-    let vault_path = if let Ok(paths) = AppPaths::resolve_default() {
-        if let Ok(raw_toml) = std::fs::read_to_string(paths.config_toml_path()) {
-            let _ = config_reg.load_toml_str(&raw_toml, ConfigPriority::UserSetting, "config.toml");
-        }
-        paths.vault_path()
-    } else {
-        std::env::temp_dir().join("rustvnc-vault.json")
-    };
     let credentials =
         CredentialManager::from_store(OsKeyringStore::default(), vault_path, &store, &config_reg);
+    let inbound_server = InboundServerState::load_from_store(&store);
 
     let mut app = ViewerApp {
         rt_handle: rt_handle.clone(),
@@ -1301,9 +1397,11 @@ pub fn run_app_window(
         mdns_scanning: false,
         update_checking: false,
         available_update: None,
+        staged_update: None,
         update_dialog: None,
         update_in_settings: false,
         startup_update_check: saved_startup_update,
+        save_thumbnails: saved_save_thumbnails,
         startup_update_check_done: false,
         pending_exit_for_update: false,
         settings_dialog: SettingsDialogState::default(),
@@ -1311,11 +1409,11 @@ pub fn run_app_window(
         placement_dirty_at: None,
         next_animation_frame_at: Instant::now(),
         address_book: ab,
-        inbound_server: InboundServerState::default(),
+        inbound_server,
         tray: None,
         quick_form,
         show_password: false,
-        last_error: None,
+        last_error: store_fallback_warning,
         info_note: None,
         connecting: Vec::new(),
         next_connect_attempt_id: 1,
@@ -1368,18 +1466,30 @@ fn start_single_instance_listener(
     Some(guard)
 }
 
-fn open_persistent_store() -> Arc<AppStore> {
-    if let Ok(paths) = AppPaths::resolve_default()
-        && paths.ensure_dirs().is_ok()
-        && let Ok(store) = AppStore::open(&paths.sqlite_db_path())
-    {
-        return Arc::new(store);
-    }
-    tracing::warn!(target: "Viewer", "Falling back to in-memory SQLite store");
-    Arc::new(
+fn open_persistent_store() -> (Arc<AppStore>, Option<String>) {
+    let err_detail = match AppPaths::resolve_default() {
+        Ok(paths) => match paths.ensure_dirs() {
+            Ok(()) => match AppStore::open(&paths.sqlite_db_path()) {
+                Ok(store) => return (Arc::new(store), None),
+                Err(err) => err.to_string(),
+            },
+            Err(err) => err.to_string(),
+        },
+        Err(err) => err.to_string(),
+    };
+    tracing::warn!(
+        target: "Viewer",
+        %err_detail,
+        "Falling back to in-memory SQLite store; changes will not persist across restarts"
+    );
+    let store = Arc::new(
         AppStore::open_in_memory()
             .unwrap_or_else(|err| panic!("in-memory SQLite initialization failed: {err}")),
-    )
+    );
+    let notice = format!(
+        "Database unavailable ({err_detail}); running with temporary in-memory storage (changes will not be saved)."
+    );
+    (store, Some(notice))
 }
 
 /// Grab of system shortcuts for the window that has the keyboard focus.
@@ -1470,9 +1580,11 @@ struct ViewerApp {
     mdns_scanning: bool,
     update_checking: bool,
     available_update: Option<AvailableUpdate>,
+    staged_update: Option<StagedUpdate>,
     update_dialog: Option<UpdateDialogState>,
     update_in_settings: bool,
     startup_update_check: bool,
+    save_thumbnails: bool,
     startup_update_check_done: bool,
     pending_exit_for_update: bool,
     settings_dialog: SettingsDialogState,
@@ -1528,7 +1640,7 @@ impl ViewerApp {
         let config_summary = reg.export_user_toml().unwrap_or_default();
 
         let mut log_bytes = Vec::new();
-        let _ = self.log_buf.replay_into(
+        let _ = self.log_buf.snapshot_into(
             &mut log_bytes,
             &current_hostname(),
             branding::APP_NAME,
@@ -1601,53 +1713,78 @@ impl ViewerApp {
         }
     }
 
-    fn persist_connection_defaults(&self) {
-        let q = &self.quick_form;
-        let _ = self
-            .store
-            .set_setting("default_encryption", &format!("{:?}", q.encryption));
-        let _ = self
-            .store
-            .set_setting("default_encoding", q.encoding.as_storage_str());
+    fn persist_setting(&mut self, key: &str, value: &str) {
+        if let Err(err) = self.store.set_setting(key, value) {
+            tracing::warn!(target: "Viewer", key, %err, "Failed to persist setting");
+            self.last_error = Some(format!(
+                "{} ({key}): {err}",
+                t(self.locale, "Ayar kaydedilemedi", "Failed to save setting")
+            ));
+        }
+    }
+
+    fn persist_connection_defaults(&mut self) {
+        let q = self.quick_form.clone();
         let quality_str = match q.quality_mode {
             QualityMode::High => "High",
             QualityMode::Medium => "Medium",
             QualityMode::Low => "Low",
             QualityMode::Auto | QualityMode::Custom => "Auto",
         };
-        let _ = self.store.set_setting("default_quality", quality_str);
-        let _ = self
-            .store
-            .set_setting("default_scaling", &q.scaling.to_bookmark_str());
-        let _ = self
-            .store
-            .set_setting("default_proxy", q.proxy_setting.trim());
-        let _ = self
-            .store
-            .set_setting("default_shared", if q.shared { "true" } else { "false" });
-        let _ = self.store.set_setting(
+        self.persist_setting("default_encryption", &format!("{:?}", q.encryption));
+        self.persist_setting("default_encoding", q.encoding.as_storage_str());
+        self.persist_setting("default_quality", quality_str);
+        self.persist_setting("default_scaling", &q.scaling.to_bookmark_str());
+        self.persist_setting("default_proxy", q.proxy_setting.trim());
+        self.persist_setting("default_shared", if q.shared { "true" } else { "false" });
+        self.persist_setting(
             "default_view_only",
             if q.view_only { "true" } else { "false" },
         );
     }
 
     fn export_uri_registration(&mut self) {
-        if let Ok(exe) = std::env::current_exe() {
-            let reg = generate_windows_registration_reg(&exe.display().to_string());
-            if let Ok(paths) = AppPaths::resolve_default() {
-                let _ = paths.ensure_dirs();
-                let reg_path = paths.config_dir.join("register_rustvnc.reg");
-                if std::fs::write(&reg_path, reg).is_ok() {
-                    self.info_note = Some(format!(
-                        "{}: {}",
-                        t(
-                            self.locale,
-                            "Kayıt dosyası oluşturuldu",
-                            "Registration file written"
-                        ),
-                        reg_path.display()
-                    ));
-                }
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(err) => {
+                self.last_error = Some(format!("Failed to locate executable: {err}"));
+                return;
+            }
+        };
+        let paths = match AppPaths::resolve_default() {
+            Ok(p) => p,
+            Err(err) => {
+                self.last_error = Some(format!("Failed to resolve config directory: {err}"));
+                return;
+            }
+        };
+        if let Err(err) = paths.ensure_dirs() {
+            self.last_error = Some(format!("Failed to create config directory: {err}"));
+            return;
+        }
+        let reg = generate_windows_registration_reg(&exe.display().to_string());
+        let reg_path = paths.config_dir.join("register_rustvnc.reg");
+        match std::fs::write(&reg_path, reg) {
+            Ok(()) => {
+                self.info_note = Some(format!(
+                    "{}: {}",
+                    t(
+                        self.locale,
+                        "Kayıt dosyası oluşturuldu",
+                        "Registration file written"
+                    ),
+                    reg_path.display()
+                ));
+            }
+            Err(err) => {
+                self.last_error = Some(format!(
+                    "{}: {err}",
+                    t(
+                        self.locale,
+                        "Kayıt dosyası yazılamadı",
+                        "Failed to write registration file"
+                    )
+                ));
             }
         }
     }
@@ -1943,6 +2080,28 @@ impl ViewerApp {
         self.start_connect(opts, None, false);
     }
 
+    fn sanitize_external_encryption(
+        &mut self,
+        requested: Option<EncryptionLevel>,
+        source_label: &str,
+    ) -> EncryptionLevel {
+        match requested {
+            Some(EncryptionLevel::AlwaysOff) => {
+                self.info_note = Some(format!(
+                    "{} ({source_label})",
+                    t(
+                        self.locale,
+                        "Uyarı: Harici profil/bağlantı şifrelemeyi kapatmak istedi (AlwaysOff); onaylı şifresiz geçişe (PreferOff) düşürüldü.",
+                        "Warning: External profile/URI requested unencrypted mode (AlwaysOff); downgraded to PreferOff so confirmation is required.",
+                    )
+                ));
+                EncryptionLevel::PreferOff
+            }
+            Some(other) => other,
+            None => EncryptionLevel::PreferOn,
+        }
+    }
+
     fn handle_external_target(&mut self, raw: &str) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -1950,14 +2109,12 @@ impl ViewerApp {
         }
         // 1. Check `rustvnc://` or `vnc://` URI
         if let Some(uri) = parse_vnc_uri(trimmed) {
+            let requested_enc = uri.encryption.as_deref().and_then(EncryptionLevel::parse);
+            let encryption = self.sanitize_external_encryption(requested_enc, "URI");
             let opts = LaunchOptions {
                 target: uri.target_string(),
                 username: uri.username.unwrap_or_default(),
-                encryption: uri
-                    .encryption
-                    .as_deref()
-                    .and_then(EncryptionLevel::parse)
-                    .unwrap_or(EncryptionLevel::PreferOn),
+                encryption,
                 view_only: uri.view_only.unwrap_or(false),
                 shared: uri.shared.unwrap_or(true),
                 ..LaunchOptions::default()
@@ -1965,23 +2122,21 @@ impl ViewerApp {
             self.start_connect(opts, None, false);
             return;
         }
-        // 2. Check `.vnc` profile file path
-        let path = PathBuf::from(trimmed);
+        // 2. Check `file://` URI (passed by Linux file managers via `%u`) or `.vnc` profile path
+        let path = parse_file_uri(trimmed).unwrap_or_else(|| PathBuf::from(trimmed));
         if path.exists()
             && let Ok(content) = std::fs::read_to_string(&path)
             && let Ok(vnc) = parse_vnc_file(&content)
         {
+            let requested_enc = vnc.encryption.as_deref().and_then(EncryptionLevel::parse);
+            let encryption = self.sanitize_external_encryption(requested_enc, ".vnc");
             let opts = LaunchOptions {
                 target: vnc.effective_target(),
                 username: vnc.username.unwrap_or_default(),
                 password: vnc
                     .password
                     .unwrap_or_else(|| Zeroizing::new(String::new())),
-                encryption: vnc
-                    .encryption
-                    .as_deref()
-                    .and_then(EncryptionLevel::parse)
-                    .unwrap_or(EncryptionLevel::PreferOn),
+                encryption,
                 view_only: vnc.view_only.unwrap_or(false),
                 shared: vnc.shared.unwrap_or(true),
                 ..LaunchOptions::default()
@@ -2089,7 +2244,7 @@ impl ViewerApp {
                 opts.username = u;
             }
             if let Some(enc) = uri.encryption.as_deref().and_then(EncryptionLevel::parse) {
-                opts.encryption = enc;
+                opts.encryption = self.sanitize_external_encryption(Some(enc), "URI");
             }
             if let Some(vo) = uri.view_only {
                 opts.view_only = vo;
@@ -2260,35 +2415,13 @@ impl ViewerApp {
             return;
         }
 
-        let attempt_id = self.alloc_connect_attempt_id();
+        let listener_attempt_id = self.alloc_connect_attempt_id();
         let cancel = CancellationToken::new();
         let cancel_bg = cancel.clone();
-        self.listening_cancel = Some(cancel.clone());
-        self.reverse_connect_attempt_id = Some(attempt_id);
-
-        let opts = self.quick_form.clone();
-        let mut cfg = SessionConfig::new("reverse-vnc");
-        cfg.username = (!opts.username.trim().is_empty()).then(|| opts.username.trim().to_owned());
-        cfg.password = (!opts.password.is_empty()).then(|| opts.password.clone());
-        cfg.security_policy = SecurityPolicy::new(opts.encryption);
-        cfg.verifier = SecVerifier::new(
-            Arc::new(SqliteTrustStore::new(Arc::clone(&self.store))),
-            Arc::new(GuiVerificationCallback {
-                proxy: self.proxy.clone(),
-                rt_handle: self.rt_handle.clone(),
-                attempt_id,
-                cancel,
-                timeout: SECURITY_PROMPT_TIMEOUT,
-            }),
-        );
-        cfg.shared = opts.shared;
-        cfg.view_only = opts.view_only;
-        cfg.encodings = opts.encoding.to_encoding_list();
-        cfg.output_order = OutputPixelOrder::Rgba8;
+        self.listening_cancel = Some(cancel);
+        self.reverse_connect_attempt_id = Some(listener_attempt_id);
 
         let proxy = self.proxy.clone();
-        let session_id = self.next_session_id;
-        self.next_session_id += 1;
         let bind_err_prefix = tr(self.locale, TextKey::ErrReverseBindFailed);
         let accept_err_prefix = tr(self.locale, TextKey::ErrReverseAcceptFailed);
 
@@ -2302,45 +2435,107 @@ impl ViewerApp {
                 Ok(l) => l,
                 Err(err) => {
                     let _ = proxy.send_event(UserEvent::ReverseStopped {
-                        attempt_id,
+                        attempt_id: listener_attempt_id,
                         accepted: false,
                         error: Some(format!("{bind_err_prefix} ({bind_addr}): {err}")),
                     });
                     return;
                 }
             };
-            let local_str = listener.local_addr().to_string();
-            let _ = proxy.send_event(UserEvent::ReverseListening(local_str));
+            let local_addr = listener.local_addr();
+            let _ = proxy.send_event(UserEvent::ReverseListening(local_addr.to_string()));
 
-            let accepted = listener.accept(&cancel_bg).await;
-
-            let inbound = match accepted {
-                Ok(conn) => conn,
-                Err(err) => {
-                    let error =
-                        (!cancel_bg.is_cancelled()).then(|| format!("{accept_err_prefix}: {err}"));
-                    let _ = proxy.send_event(UserEvent::ReverseStopped {
-                        attempt_id,
-                        accepted: false,
-                        error,
-                    });
-                    return;
+            // Stay listening and accept multiple inbound Reverse VNC connections until stopped.
+            loop {
+                match listener.accept(&cancel_bg).await {
+                    Ok(inbound) => {
+                        if proxy
+                            .send_event(UserEvent::ReverseAccepted {
+                                listen_port: local_addr.port(),
+                                inbound,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        if cancel_bg.is_cancelled() {
+                            let _ = proxy.send_event(UserEvent::ReverseStopped {
+                                attempt_id: listener_attempt_id,
+                                accepted: false,
+                                error: None,
+                            });
+                            break;
+                        }
+                        tracing::warn!(target: "ReverseVnc", %err, "{accept_err_prefix}; retrying");
+                        tokio::select! {
+                            () = cancel_bg.cancelled() => break,
+                            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                        }
+                    }
                 }
-            };
-            let _ = proxy.send_event(UserEvent::ReverseStopped {
+            }
+        });
+    }
+
+    fn handle_reverse_accepted(
+        &mut self,
+        listen_port: u16,
+        inbound: rfb_transport::InboundConnection,
+    ) {
+        let attempt_id = self.alloc_connect_attempt_id();
+        let session_id = self.next_session_id;
+        self.next_session_id += 1;
+
+        // Key TOFU identity by stable peer IP + listener port instead of the ephemeral client
+        // source port so subsequent reverse connections from the same host do not look new.
+        let stable_target = canonical_host_port(&inbound.peer_addr.ip().to_string(), listen_port);
+
+        let mut opts = self.quick_form.clone();
+        opts.target.clone_from(&stable_target);
+        let cancel = CancellationToken::new();
+        self.connecting.push(ConnectingTask {
+            attempt_id,
+            target: stable_target.clone(),
+            stage: ConnectStage::HandshakeVersion,
+            cancel: cancel.clone(),
+            replace_session_id: None,
+        });
+
+        let mut cfg = SessionConfig::new(stable_target);
+        cfg.username = (!opts.username.trim().is_empty()).then(|| opts.username.trim().to_owned());
+        cfg.password = (!opts.password.is_empty()).then(|| opts.password.clone());
+        cfg.security_policy = SecurityPolicy::new(opts.encryption);
+        cfg.verifier = SecVerifier::new(
+            Arc::new(SqliteTrustStore::new(Arc::clone(&self.store))),
+            Arc::new(GuiVerificationCallback {
+                proxy: self.proxy.clone(),
+                rt_handle: self.rt_handle.clone(),
                 attempt_id,
-                accepted: true,
-                error: None,
-            });
-            let mut opts_peer = opts;
-            opts_peer.target = inbound.peer_addr.to_string();
-            cfg.target = inbound.peer_addr.to_string();
-            match rfb_client::connect_with_stream(inbound.stream, cfg).await {
+                cancel: cancel.clone(),
+                timeout: SECURITY_PROMPT_TIMEOUT,
+            }),
+        );
+        cfg.shared = opts.shared;
+        cfg.view_only = opts.view_only;
+        cfg.encodings = opts.encoding.to_encoding_list();
+        cfg.output_order = OutputPixelOrder::Rgba8;
+
+        let proxy = self.proxy.clone();
+        self.rt_handle.spawn(async move {
+            let res = tokio::select! {
+                () = cancel.cancelled() => Err(rfb_core::RfbError::SecurityRejected {
+                    reason: "Connection cancelled".to_owned(),
+                }),
+                r = rfb_client::connect_with_stream(inbound.stream, cfg) => r,
+            };
+            match res {
                 Ok(handle) => {
                     let _ = proxy.send_event(UserEvent::ConnectSucceeded {
                         attempt_id,
                         session_id,
-                        opts: opts_peer,
+                        opts,
                         handle,
                         replace_session_id: None,
                     });
@@ -2349,7 +2544,7 @@ impl ViewerApp {
                     let _ = proxy.send_event(UserEvent::ConnectFailed {
                         attempt_id,
                         session_id,
-                        opts: opts_peer,
+                        opts,
                         reason: err.close_reason(),
                         detail: err.to_string(),
                         replace_session_id: None,
@@ -2667,6 +2862,7 @@ impl ViewerApp {
             stats: None,
             bell_until: None,
             keyboard: KeyboardState::new(),
+            scroll: ScrollAccumulator::default(),
             status_note: None,
             closed_reason: None,
             reconnect: None,
@@ -2837,8 +3033,9 @@ impl ViewerApp {
                 }
             }
 
-            // Capture desktop thumbnail into SQLite ~1.5s after connecting
-            if !s.thumbnail_saved
+            // Capture desktop thumbnail into SQLite ~1.5s after connecting (if enabled)
+            if self.save_thumbnails
+                && !s.thumbnail_saved
                 && s.closed_reason.is_none()
                 && s.connected_at.elapsed() >= Duration::from_millis(1500)
                 && let Some((w, h, rgba)) = s.framebuffer.snapshot_rgba()
@@ -2849,10 +3046,25 @@ impl ViewerApp {
                     encode_rgba_thumbnail_png(u32::from(w), u32::from(h), &rgba, 320, 180)
                     && let Ok((host, port)) = parse_target(&s.target, branding::DEFAULT_RFB_PORT)
                 {
-                    let _ = self.store.save_thumbnail_for_target(&host, port, &png);
-                    thumbnails_updated = true;
+                    if let Err(err) = self.store.save_thumbnail_for_target(&host, port, &png) {
+                        tracing::warn!(target: "Viewer", %err, "Failed to save session thumbnail");
+                    } else {
+                        thumbnails_updated = true;
+                    }
                 }
                 s.thumbnail_saved = true;
+            }
+
+            // Detect early recording stop (I/O error or 3.8 GiB RIFF/AVI cap) and inform user.
+            if let Some(reason) = s
+                .recorder
+                .as_ref()
+                .and_then(crate::recorder::ScreenRecorder::poll_finished_reason)
+            {
+                if let Some(rec) = s.recorder.take() {
+                    let _ = rec.stop();
+                }
+                s.status_note = Some(reason);
             }
 
             s.file_manager.pump_uploads(&s.input_tx);
@@ -3255,13 +3467,28 @@ impl ViewerApp {
         }
         if actions.open_update_modal {
             self.update_in_settings = false;
-            if let Some(update) = self.available_update.clone() {
+            if let (Some(update), Some(staged)) =
+                (self.available_update.clone(), self.staged_update.clone())
+            {
+                self.update_dialog = Some(UpdateDialogState::ReadyToInstall {
+                    update: Box::new(update),
+                    staged,
+                });
+            } else if let Some(update) = self.available_update.clone() {
                 self.update_dialog = Some(UpdateDialogState::Available(Box::new(update)));
             } else {
                 self.start_update_check(false);
             }
         }
+        if actions.inbound.save_settings
+            && let Err(err) = self.inbound_server.save_to_store(&self.store)
+        {
+            self.inbound_server.last_error = Some(err);
+        }
         if actions.inbound.start_server {
+            if let Err(err) = self.inbound_server.save_to_store(&self.store) {
+                self.inbound_server.last_error = Some(err);
+            }
             self.inbound_server.start(&self.rt_handle);
         }
         if actions.inbound.stop_server {
@@ -3343,36 +3570,76 @@ impl ViewerApp {
                 }
             }
         }
-        if let Some(bm) = actions.export_vnc_file
-            && let Ok(paths) = AppPaths::resolve_default()
-        {
-            let _ = paths.ensure_dirs();
-            let safe: String = bm
-                .friendly_name
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                .collect();
-            let file_path = paths.config_dir.join(format!("{safe}.vnc"));
-            let vnc = VncConnectionFile {
-                host: bm.host.clone(),
-                port: Some(bm.port),
-                friendly_name: Some(bm.friendly_name.clone()),
-                username: bm.username.clone(),
-                encryption: Some(bm.encryption.clone()),
-                view_only: Some(bm.view_only),
-                shared: Some(bm.shared),
-                ..VncConnectionFile::default()
-            };
-            if std::fs::write(&file_path, format_vnc_file(&vnc, false)).is_ok() {
-                self.info_note = Some(format!(
-                    "{}: {}",
-                    t(
-                        self.locale,
-                        ".vnc profili kaydedildi",
-                        ".vnc profile exported"
-                    ),
-                    file_path.display()
-                ));
+        if let Some(bm) = actions.export_vnc_file {
+            match AppPaths::resolve_default() {
+                Ok(paths) => {
+                    if let Err(err) = paths.ensure_dirs() {
+                        self.last_error = Some(format!(
+                            "{}: {err}",
+                            t(
+                                self.locale,
+                                ".vnc profil klasörü oluşturulamadı",
+                                "Failed to create .vnc profile directory"
+                            )
+                        ));
+                    } else {
+                        let base = sanitize_vnc_export_stem(&bm.friendly_name);
+                        let mut file_path = paths.config_dir.join(format!("{base}.vnc"));
+                        if file_path.exists() {
+                            for suffix in 2u32..10_000 {
+                                let candidate =
+                                    paths.config_dir.join(format!("{base}_{suffix}.vnc"));
+                                if !candidate.exists() {
+                                    file_path = candidate;
+                                    break;
+                                }
+                            }
+                        }
+                        let vnc = VncConnectionFile {
+                            host: bm.host.clone(),
+                            port: Some(bm.port),
+                            friendly_name: Some(bm.friendly_name.clone()),
+                            username: bm.username.clone(),
+                            encryption: Some(bm.encryption.clone()),
+                            view_only: Some(bm.view_only),
+                            shared: Some(bm.shared),
+                            ..VncConnectionFile::default()
+                        };
+                        match std::fs::write(&file_path, format_vnc_file(&vnc, false)) {
+                            Ok(()) => {
+                                self.info_note = Some(format!(
+                                    "{}: {}",
+                                    t(
+                                        self.locale,
+                                        ".vnc profili kaydedildi",
+                                        ".vnc profile exported"
+                                    ),
+                                    file_path.display()
+                                ));
+                            }
+                            Err(err) => {
+                                self.last_error = Some(format!(
+                                    "{}: {err}",
+                                    t(
+                                        self.locale,
+                                        ".vnc profili kaydedilemedi",
+                                        "Failed to export .vnc profile"
+                                    )
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.last_error = Some(format!(
+                        "{}: {err}",
+                        t(
+                            self.locale,
+                            "Ayar klasörü bulunamadı",
+                            "Could not resolve config directory"
+                        )
+                    ));
+                }
             }
         }
         if let Some(bm) = actions.connect_bookmark {
@@ -3591,7 +3858,7 @@ impl ViewerApp {
     fn apply_settings_actions(&mut self, actions: SettingsActions) {
         if let Some(new_loc) = actions.set_locale {
             self.locale = new_loc;
-            let _ = self.store.set_setting("locale", new_loc.code());
+            self.persist_setting("locale", new_loc.code());
             if let Some(id) = self.settings_window_id
                 && let Some(surf) = self.windows.get(&id)
             {
@@ -3601,17 +3868,20 @@ impl ViewerApp {
         }
         if let Some(new_theme) = actions.set_theme {
             self.theme_pref = new_theme;
-            let _ = self
-                .store
-                .set_setting("theme", self.theme_pref.as_storage_str());
+            let theme_val = self.theme_pref.as_storage_str();
+            self.persist_setting("theme", theme_val);
             self.apply_theme_to_all_windows();
         }
         if let Some(enabled) = actions.set_startup_update_check {
             self.startup_update_check = enabled;
-            let _ = self.store.set_setting(
+            self.persist_setting(
                 "startup_update_check",
                 if enabled { "true" } else { "false" },
             );
+        }
+        if let Some(enabled) = actions.set_save_thumbnails {
+            self.save_thumbnails = enabled;
+            self.persist_setting("save_thumbnails", if enabled { "true" } else { "false" });
         }
         if actions.connection_defaults_changed {
             self.persist_connection_defaults();
@@ -3906,6 +4176,7 @@ impl ViewerApp {
                     theme_pref: self.theme_pref,
                     palette: &palette,
                     startup_update_check: self.startup_update_check,
+                    save_thumbnails: self.save_thumbnails,
                     update_checking: self.update_checking,
                     update_available_version: self
                         .available_update
@@ -4391,8 +4662,7 @@ impl ViewerApp {
                     return;
                 }
                 if let Some((fx, fy)) = layout_viewport_to_framebuffer(pos, &layout, fb_w, fb_h) {
-                    let (v_bit, h_bit) = scroll_delta_bits(*delta);
-                    for bit in [v_bit, h_bit].into_iter().flatten() {
+                    for bit in s.scroll.push(*delta) {
                         let _ = s.input_tx.send(SessionInput::PointerEvent {
                             button_mask: s.button_mask | bit,
                             x: fx,
@@ -4892,6 +5162,12 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
             UserEvent::ReverseListening(addr) => {
                 self.listening_addr = Some(addr);
             }
+            UserEvent::ReverseAccepted {
+                listen_port,
+                inbound,
+            } => {
+                self.handle_reverse_accepted(listen_port, inbound);
+            }
             UserEvent::ReverseStopped {
                 attempt_id,
                 accepted,
@@ -4973,23 +5249,40 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
             }
             UserEvent::UpdateDownloadFinished(res) => match res {
                 Ok(staged) => {
-                    if let Some(update) = self.available_update.clone() {
-                        self.update_dialog = Some(UpdateDialogState::ReadyToInstall {
-                            update: Box::new(update),
-                            staged,
-                        });
+                    self.staged_update = Some(staged.clone());
+                    // Do not reopen the update modal if the user dismissed it while downloading.
+                    if self.update_dialog.is_some() {
+                        if let Some(update) = self.available_update.clone() {
+                            self.update_dialog = Some(UpdateDialogState::ReadyToInstall {
+                                update: Box::new(update),
+                                staged,
+                            });
+                        } else {
+                            self.update_dialog = None;
+                        }
                     } else {
-                        self.update_dialog = None;
+                        self.info_note = Some(
+                            t(
+                                self.locale,
+                                "Güncelleme indirildi ve doğrulandı; kurmak için güncelleme düğmesine tıklayın.",
+                                "Update downloaded and verified; click Update when ready to install.",
+                            )
+                            .to_owned(),
+                        );
                     }
                 }
                 Err(err) => {
-                    self.update_dialog = Some(UpdateDialogState::Error {
-                        message: err,
-                        release_url: self.available_update.as_ref().map_or_else(
-                            || branding::GITHUB_RELEASES_URL.to_owned(),
-                            |u| u.html_url.clone(),
-                        ),
-                    });
+                    if self.update_dialog.is_some() {
+                        self.update_dialog = Some(UpdateDialogState::Error {
+                            message: err,
+                            release_url: self.available_update.as_ref().map_or_else(
+                                || branding::GITHUB_RELEASES_URL.to_owned(),
+                                |u| u.html_url.clone(),
+                            ),
+                        });
+                    } else {
+                        self.last_error = Some(err);
+                    }
                 }
             },
             UserEvent::SystemKey(key) => {
@@ -5079,8 +5372,9 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                         SessionEvent::ExtendedDesktopResized {
                             width,
                             height,
+                            reason,
+                            status,
                             screens,
-                            ..
                         } => {
                             s.extended_desktop_supported = true;
                             if width > 0 && height > 0 {
@@ -5089,6 +5383,31 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                             }
                             if !screens.is_empty() {
                                 s.screens = screens;
+                            }
+                            if reason == 1 && status != 0 {
+                                let detail = match status {
+                                    1 => t(
+                                        self.locale,
+                                        "Çözünürlük değişikliği sunucu tarafından yasaklandı.",
+                                        "Resolution change was prohibited by the server.",
+                                    ),
+                                    2 => t(
+                                        self.locale,
+                                        "Sunucu çözünürlük değişikliği için yeterli kaynağa sahip değil.",
+                                        "Server is out of resources to change desktop size.",
+                                    ),
+                                    3 => t(
+                                        self.locale,
+                                        "Sunucu istenen ekran düzenini geçersiz saydı.",
+                                        "Server rejected the requested screen layout as invalid.",
+                                    ),
+                                    _ => t(
+                                        self.locale,
+                                        "Sunucu çözünürlük değişikliğini reddetti.",
+                                        "Server rejected the desktop resize request.",
+                                    ),
+                                };
+                                s.status_note = Some(format!("{detail} (status {status})"));
                             }
                         }
                         SessionEvent::LedStateChanged(bits) => {
@@ -5805,6 +6124,7 @@ mod icon_tests {
             stats: None,
             bell_until: None,
             keyboard: KeyboardState::new(),
+            scroll: ScrollAccumulator::default(),
             status_note: None,
             closed_reason: None,
             reconnect: None,
@@ -6185,6 +6505,7 @@ mod icon_tests {
                                 theme_pref: ThemePreference::Dark,
                                 palette: &palette,
                                 startup_update_check: true,
+                                save_thumbnails: true,
                                 update_checking: false,
                                 update_available_version: None,
                                 known_identities: &[],

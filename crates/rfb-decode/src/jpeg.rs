@@ -23,14 +23,18 @@ pub(crate) fn decode_jpeg_into_rect(
         return Ok(());
     }
 
-    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
+    let options = DecoderOptions::default()
+        .set_max_width(usize::from(rect.width))
+        .set_max_height(usize::from(rect.height))
+        .jpeg_set_out_colorspace(ColorSpace::RGB);
     let mut decoder = ZuneJpeg::new_with_options(std::io::Cursor::new(jpeg_bytes), options);
-    let pixels = decoder
-        .decode()
-        .map_err(|err| RfbError::ProtocolViolation(format!("JPEG decode failed: {err}")))?;
-
+    // Validate JPEG header dimensions BEFORE allocating or decoding pixel buffers so a small
+    // crafted JPEG claiming huge dimensions cannot cause an OOM allocation.
+    decoder
+        .decode_headers()
+        .map_err(|err| RfbError::ProtocolViolation(format!("JPEG header decode failed: {err}")))?;
     let (w, h) = decoder.dimensions().ok_or_else(|| {
-        RfbError::ProtocolViolation("JPEG decoder did not produce image dimensions".to_owned())
+        RfbError::ProtocolViolation("JPEG header did not contain image dimensions".to_owned())
     })?;
     if w != usize::from(rect.width) || h != usize::from(rect.height) {
         return Err(RfbError::ProtocolViolation(format!(
@@ -38,6 +42,10 @@ pub(crate) fn decode_jpeg_into_rect(
             rect.width, rect.height
         )));
     }
+
+    let pixels = decoder
+        .decode()
+        .map_err(|err| RfbError::ProtocolViolation(format!("JPEG decode failed: {err}")))?;
 
     let order = fb.output_order();
     let mut row_out = vec![0u8; w * 4];

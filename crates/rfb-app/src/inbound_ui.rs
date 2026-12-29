@@ -8,11 +8,13 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use rfb_config::AppStore;
 use rfb_server::{
     ApprovalDecision, AuthConfig, ChannelApprover, ConnectionApprover, PendingApproval,
     PrivacyConfig, RfbServer, Role, ServerConfig, ServerError, ServerEvent, ServerHandle,
     StaticApprover,
 };
+use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle as RuntimeHandle;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
@@ -133,7 +135,91 @@ impl Default for InboundServerState {
     }
 }
 
+/// Key in SQLite `app_settings` storing non-secret inbound VNC server preferences.
+const INBOUND_SETTINGS_KEY: &str = "inbound_server_config";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+struct PersistedInboundConfig {
+    bind_addr: String,
+    desktop_name: String,
+    max_viewers: usize,
+    enable_vencrypt_tls: bool,
+    enable_ra256: bool,
+    allow_vnc_auth: bool,
+    require_approval: bool,
+    default_role: Role,
+    blank_screen: bool,
+    lock_local_input: bool,
+    curtain_jpeg_path: String,
+}
+
 impl InboundServerState {
+    /// Restores persisted non-secret inbound server settings from `store`, falling back to
+    /// defaults if none have been saved yet.
+    #[must_use]
+    pub fn load_from_store(store: &AppStore) -> Self {
+        let mut state = Self::default();
+        let Ok(Some(raw)) = store.get_setting(INBOUND_SETTINGS_KEY) else {
+            return state;
+        };
+        if let Ok(cfg) = serde_json::from_str::<PersistedInboundConfig>(&raw) {
+            state.bind_addr = cfg.bind_addr;
+            state.desktop_name = cfg.desktop_name;
+            state.max_viewers = cfg.max_viewers.clamp(1, 32);
+            state.enable_vencrypt_tls = cfg.enable_vencrypt_tls;
+            state.enable_ra256 = cfg.enable_ra256;
+            state.allow_vnc_auth = cfg.allow_vnc_auth;
+            state.require_approval = cfg.require_approval;
+            state.default_role = cfg.default_role;
+            state.blank_screen = cfg.blank_screen;
+            state.lock_local_input = cfg.lock_local_input;
+            state.curtain_jpeg_path = cfg.curtain_jpeg_path;
+        }
+        state
+    }
+
+    /// Saves non-secret inbound server settings to `store` (passwords are never persisted in
+    /// plaintext).
+    pub fn save_to_store(&self, store: &AppStore) -> Result<(), String> {
+        let cfg = PersistedInboundConfig {
+            bind_addr: self.bind_addr.clone(),
+            desktop_name: self.desktop_name.clone(),
+            max_viewers: self.max_viewers.clamp(1, 32),
+            enable_vencrypt_tls: self.enable_vencrypt_tls,
+            enable_ra256: self.enable_ra256,
+            allow_vnc_auth: self.allow_vnc_auth,
+            require_approval: self.require_approval,
+            default_role: self.default_role,
+            blank_screen: self.blank_screen,
+            lock_local_input: self.lock_local_input,
+            curtain_jpeg_path: self.curtain_jpeg_path.clone(),
+        };
+        let json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
+        store
+            .set_setting(INBOUND_SETTINGS_KEY, &json)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Removes any pending `AllowConnection` approval requests whose 45-second channel has
+    /// timed out and closed on the server side.
+    pub fn prune_expired_approvals(&mut self) -> bool {
+        let mut removed = Vec::new();
+        self.pending_approvals.retain(|p| {
+            if p.respond.is_closed() {
+                removed.push(p.request.peer_display.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let changed = !removed.is_empty();
+        for peer in removed {
+            self.push_log(format!("Approval request from {peer} timed out"));
+        }
+        changed
+    }
+
     /// Returns `true` when the embedded inbound VNC server is actively listening.
     #[must_use]
     pub const fn is_running(&self) -> bool {
@@ -177,8 +263,9 @@ impl InboundServerState {
         }
         self.last_error = None;
 
-        let trimmed_pw = self.password.trim();
-        let allow_none = trimmed_pw.is_empty();
+        // Preserve leading/trailing whitespace in passwords verbatim; only an empty password
+        // selects unauthenticated local testing mode.
+        let allow_none = self.password.is_empty();
 
         let curtain_jpeg = {
             let p = self.curtain_jpeg_path.trim();
@@ -207,7 +294,7 @@ impl InboundServerState {
                 allow_x509_vnc: !allow_none,
                 allow_unencrypted_vnc_auth: self.allow_vnc_auth && !allow_none,
                 allow_none,
-                vnc_password: (!allow_none).then(|| Zeroizing::new(trimmed_pw.to_owned())),
+                vnc_password: (!allow_none).then(|| self.password.clone()),
                 default_role: self.default_role,
                 users: Vec::new(),
                 tls_subject_alt_names: vec![
@@ -301,6 +388,7 @@ impl InboundServerState {
     /// Returns `true` if any state changed (so the caller can request a redraw).
     pub fn poll(&mut self) -> bool {
         let mut changed = self.poll_startup();
+        changed |= self.prune_expired_approvals();
         if self
             .handle
             .as_ref()
@@ -413,6 +501,8 @@ pub struct InboundPanelActions {
     pub stop_server: bool,
     /// Apply live Privacy Mode toggles to the running server.
     pub apply_privacy: bool,
+    /// Persist edited inbound server settings to storage.
+    pub save_settings: bool,
 }
 
 /// Renders the "This Device / Inbound Server" workspace inside the Address Book central pane.
@@ -569,6 +659,7 @@ pub fn render_inbound_panel(
                 );
                 ui.add_space(8.0);
 
+                let mut cfg_changed = false;
                 ui.add_enabled_ui(editable, |ui| {
                     let field_width = (ui.available_width() - 148.0).clamp(140.0, 320.0);
                     egui::Grid::new("inbound_settings_grid")
@@ -576,18 +667,22 @@ pub fn render_inbound_panel(
                         .spacing([12.0, 8.0])
                         .show(ui, |ui| {
                             ui.label(t(locale, "Dinleme Adresi:", "Bind Address:"));
-                            ui.add_sized(
-                                [field_width, 30.0],
-                                egui::TextEdit::singleline(&mut state.bind_addr)
-                                    .font(egui::TextStyle::Monospace),
-                            );
+                            cfg_changed |= ui
+                                .add_sized(
+                                    [field_width, 30.0],
+                                    egui::TextEdit::singleline(&mut state.bind_addr)
+                                        .font(egui::TextStyle::Monospace),
+                                )
+                                .changed();
                             ui.end_row();
 
                             ui.label(t(locale, "Masaüstü Adı:", "Desktop Name:"));
-                            ui.add_sized(
-                                [field_width, 30.0],
-                                egui::TextEdit::singleline(&mut state.desktop_name),
-                            );
+                            cfg_changed |= ui
+                                .add_sized(
+                                    [field_width, 30.0],
+                                    egui::TextEdit::singleline(&mut state.desktop_name),
+                                )
+                                .changed();
                             ui.end_row();
 
                             ui.label(t(locale, "Erişim Parolası:", "Access Password:"));
@@ -627,25 +722,34 @@ pub fn render_inbound_panel(
                                 .clicked()
                             {
                                 state.default_role = role;
+                                cfg_changed = true;
                             }
                         }
                     });
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut state.enable_vencrypt_tls, "VeNCrypt TLS 1.3");
-                        ui.checkbox(&mut state.enable_ra256, "RA256 (RSA + AES-256-EAX)");
-                        ui.checkbox(
-                            &mut state.allow_vnc_auth,
-                            t(locale, "Legacy VncAuth", "Legacy VncAuth"),
-                        );
-                        ui.checkbox(
-                            &mut state.require_approval,
-                            t(
-                                locale,
-                                "Her bağlantıda onay iste (AllowConnection)",
-                                "Prompt before allowing each connection",
-                            ),
-                        );
+                        cfg_changed |= ui
+                            .checkbox(&mut state.enable_vencrypt_tls, "VeNCrypt TLS 1.3")
+                            .changed();
+                        cfg_changed |= ui
+                            .checkbox(&mut state.enable_ra256, "RA256 (RSA + AES-256-EAX)")
+                            .changed();
+                        cfg_changed |= ui
+                            .checkbox(
+                                &mut state.allow_vnc_auth,
+                                t(locale, "Legacy VncAuth", "Legacy VncAuth"),
+                            )
+                            .changed();
+                        cfg_changed |= ui
+                            .checkbox(
+                                &mut state.require_approval,
+                                t(
+                                    locale,
+                                    "Her bağlantıda onay iste (AllowConnection)",
+                                    "Prompt before allowing each connection",
+                                ),
+                            )
+                            .changed();
                     });
                 });
 
@@ -701,15 +805,23 @@ pub fn render_inbound_panel(
                             "Özel Karartma Görseli (.jpg/.jpeg):",
                             "Custom Blank Screen Image (.jpg/.jpeg):",
                         ));
-                        ui.add_sized(
-                            [280.0, 26.0],
-                            egui::TextEdit::singleline(&mut state.curtain_jpeg_path)
-                                .hint_text("C:\\path\\to\\privacy.jpg"),
-                        );
+                        cfg_changed |= ui
+                            .add_sized(
+                                [280.0, 26.0],
+                                egui::TextEdit::singleline(&mut state.curtain_jpeg_path)
+                                    .hint_text("C:\\path\\to\\privacy.jpg"),
+                            )
+                            .changed();
                     });
                 });
-                if priv_changed && state.is_running() {
-                    actions.apply_privacy = true;
+                if priv_changed {
+                    cfg_changed = true;
+                    if state.is_running() {
+                        actions.apply_privacy = true;
+                    }
+                }
+                if cfg_changed {
+                    actions.save_settings = true;
                 }
             });
 
@@ -791,6 +903,7 @@ pub fn render_inbound_approval_modal(
     locale: Locale,
     pal: &AppPalette,
 ) {
+    state.prune_expired_approvals();
     let Some(front) = state.pending_approvals.front() else {
         return;
     };

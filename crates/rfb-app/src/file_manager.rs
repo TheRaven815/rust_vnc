@@ -211,6 +211,23 @@ impl Default for FileManagerState {
 }
 
 impl FileManagerState {
+    /// Clears all remote session state and in-flight transfers (used on reconnect/redirect).
+    pub fn reset_remote_session(&mut self) {
+        self.open = false;
+        self.remote_supported = false;
+        self.remote_entries.clear();
+        self.selected_remote = None;
+        self.status_message = None;
+        self.pending_overwrite = None;
+        self.active_upload_id = None;
+        self.active_download_id = None;
+        self.download_files.clear();
+        self.upload_sources.clear();
+        self.listing_buffer.clear();
+        self.listing_in_progress = false;
+        self.needs_remote_refresh = false;
+    }
+
     /// Reloads the local filesystem pane from `self.local_dir`.
     pub fn refresh_local(&mut self) {
         let mut entries = Vec::new();

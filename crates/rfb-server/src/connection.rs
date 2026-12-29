@@ -24,7 +24,7 @@ use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{AuthConfig, ServerIdentity, perform_server_handshake};
-use crate::capture::CapturedFrame;
+use crate::capture::{CapturedCursor, CapturedFrame};
 use crate::encoder::ClientEncoderState;
 use crate::error::ServerError;
 use crate::file_transfer::ServerFileTransfer;
@@ -55,6 +55,9 @@ pub enum SidebandEvent {
     ExclusiveTakeover {
         /// Connection ID that requested exclusive access.
         owner_id: u64,
+        /// Role of the viewer requesting takeover (prevents lower-privilege roles from evicting
+        /// higher-privilege viewers).
+        owner_role: Role,
     },
 }
 
@@ -99,6 +102,9 @@ pub enum ServerEvent {
 /// A full snapshot with damage relative to the previous sequence number.
 pub type FrameUpdate = (u64, Arc<CapturedFrame>);
 
+/// A monotonically sequenced hardware cursor bitmap update.
+pub type CursorUpdate = (u64, Arc<CapturedCursor>);
+
 /// Shared context injected into each [`SConnection`] task.
 pub struct ConnectionContext {
     /// Unique connection identifier.
@@ -119,6 +125,8 @@ pub struct ConnectionContext {
     pub host_clipboard: Option<mpsc::Sender<String>>,
     /// Latest snapshot, or `None` while the source is suspended.
     pub frame_rx: watch::Receiver<Option<FrameUpdate>>,
+    /// Latest hardware cursor bitmap, if the capture backend provides cursor shapes separately.
+    pub cursor_rx: watch::Receiver<Option<CursorUpdate>>,
     /// Broadcast sideband events (clipboard/chat/exclusive takeover).
     pub sideband_tx: broadcast::Sender<SidebandEvent>,
     /// Allow `ClientInit.shared == false` to disconnect other viewers (`AlwaysShared` if `false`).
@@ -295,9 +303,13 @@ pub async fn run_server_connection(
     // `max_viewers` counts this connection from here on. Until now it kept its pending slot,
     // because without a password anyone can get past authentication and then stay idle.
     drop(ctx.pending_guard.take());
-    if !client_init.shared && ctx.disconnect_others_on_non_shared {
+    if !client_init.shared
+        && ctx.disconnect_others_on_non_shared
+        && can_request_exclusive(&principal)
+    {
         let _ = ctx.sideband_tx.send(SidebandEvent::ExclusiveTakeover {
             owner_id: ctx.connection_id,
+            owner_role: principal.role,
         });
     }
 
@@ -322,7 +334,7 @@ pub async fn run_server_connection(
     let mut desktop_size = (initial_frame.width, initial_frame.height);
     drop(initial_frame);
     let mut last_sent = None;
-    let mut xvp_announced = false;
+    let mut last_cursor_sent = None;
     let mut clipboard = ViewerClipboard::default();
     let mut file_transfer = ServerFileTransfer::new(ctx.connection_id, None);
     // Releases the keys and buttons this viewer holds, however the connection ends.
@@ -364,35 +376,57 @@ pub async fn run_server_connection(
                     (&latest_frame.move_rects, &latest_frame.dirty_rects)
                 };
 
+                let latest_cursor = if encoder.supports_cursor_with_alpha || encoder.supports_cursor
+                {
+                    ctx.cursor_rx
+                        .borrow_and_update()
+                        .clone()
+                        .filter(|(seq, _)| last_cursor_sent != Some(*seq))
+                } else {
+                    None
+                };
+
                 out_buf.clear();
-                let sent_rects = encoder.encode_framebuffer_update(
+                let sent_rects = encoder.encode_framebuffer_update_with_extras(
                     latest_frame.width,
                     latest_frame.height,
                     latest_frame.order,
                     &latest_frame.pixels,
                     moves,
                     dirties,
+                    Some(&ctx.desktop_name),
+                    latest_cursor.as_ref().map(|(_, c)| c.as_ref()),
                     &mut out_buf,
                 )?;
                 // An empty update is not sent, so the viewer's request stays open for it.
                 if sent_rects > 0 {
                     stream.write_and_flush(&out_buf).await?;
                     pending_fbur = None;
+                    if let Some((cursor_seq, _)) = latest_cursor {
+                        last_cursor_sent = Some(cursor_seq);
+                    }
                 }
                 last_sent = Some(sequence);
             }
         }
 
-        // Send XVP Init once if the viewer advertised Xvp and has Admin role.
-        if !xvp_announced && encoder.supports_xvp && principal.role == Role::Admin {
-            xvp_announced = true;
-            out_buf.clear();
-            ServerMessage::Xvp {
-                version: 1,
-                code: XvpCode::Init,
+        // Send a solicited cursor-only update if the hardware cursor changed while no pixels
+        // changed and the viewer has an open request (or continuous updates enabled).
+        if principal.permissions.view_screen
+            && (pending_fbur.is_some() || encoder.continuous_updates_enabled)
+            && (encoder.supports_cursor_with_alpha || encoder.supports_cursor)
+        {
+            let latest_cursor = ctx.cursor_rx.borrow_and_update().clone();
+            if let Some((cursor_seq, cursor)) = latest_cursor
+                && last_cursor_sent != Some(cursor_seq)
+            {
+                out_buf.clear();
+                if encoder.encode_cursor_update(&cursor, &mut out_buf) {
+                    stream.write_and_flush(&out_buf).await?;
+                    pending_fbur = None;
+                }
+                last_cursor_sent = Some(cursor_seq);
             }
-            .encode(&mut out_buf)?;
-            stream.write_and_flush(&out_buf).await?;
         }
 
         // Send one file download chunk per loop turn so screen updates and input stay responsive.
@@ -413,7 +447,10 @@ pub async fn run_server_connection(
             }
             sb = sideband_rx.recv() => {
                 match sb {
-                    Ok(SidebandEvent::ExclusiveTakeover { owner_id }) if owner_id != ctx.connection_id => {
+                    Ok(SidebandEvent::ExclusiveTakeover { owner_id, owner_role })
+                        if owner_id != ctx.connection_id
+                            && exclusive_takeover_disconnects(owner_role, principal.role) =>
+                    {
                         tracing::info!(target: "RfbServer", conn_id = ctx.connection_id, owner_id, "Disconnected due to exclusive non-shared viewer");
                         break;
                     }
@@ -441,11 +478,23 @@ pub async fn run_server_connection(
                     break;
                 }
             }
+            changed = ctx.cursor_rx.changed(), if principal.permissions.view_screen && (encoder.supports_cursor_with_alpha || encoder.supports_cursor) => {
+                if changed.is_err() {
+                    break;
+                }
+            }
             // Only race the first byte with frame notifications. Dropping a partial
             // read of a multi-byte input event would desynchronize the RFB stream.
             first = stream.read_u8() => {
                 let msg_res = match first {
-                    Ok(kind) => read_client_message(&mut stream, kind).await,
+                    Ok(kind) => {
+                        read_client_message(
+                            &mut stream,
+                            kind,
+                            encoder.extended_mouse_buttons_active(),
+                        )
+                        .await
+                    }
                     Err(err) => Err(ServerError::Rfb(err)),
                 };
                 match msg_res {
@@ -455,6 +504,7 @@ pub async fn run_server_connection(
                             &ctx,
                             &principal,
                             &input,
+                            desktop_size,
                             &mut encoder,
                             &mut clipboard,
                             &mut file_transfer,
@@ -546,12 +596,55 @@ fn inject_pointer(
     }
 }
 
+async fn send_desktop_size_prohibited(
+    stream: &mut BufferedStream,
+    (width, height): (u16, u16),
+) -> Result<(), ServerError> {
+    // RFB ExtendedDesktopSize (-308): x = 1 (change initiated by this client),
+    // y = 1 (administratively prohibited).
+    let mut out = BytesMut::with_capacity(36);
+    out.extend_from_slice(&[0, 0, 0, 1]);
+    RectHeader {
+        rect: Rect::new(1, 1, width, height),
+        encoding: EncodingId::Pseudo(PseudoEncoding::ExtendedDesktopSize),
+    }
+    .encode(&mut out);
+    out.extend_from_slice(&[1, 0, 0, 0]);
+    Screen {
+        id: 0,
+        x: 0,
+        y: 0,
+        width,
+        height,
+        flags: 0,
+    }
+    .encode(&mut out);
+    stream.write_and_flush(&out).await?;
+    Ok(())
+}
+
+/// Only viewers with interactive control (not `ViewOnly`) may request exclusive takeover.
+const fn can_request_exclusive(principal: &AuthenticatedPrincipal) -> bool {
+    matches!(principal.role, Role::Admin)
+        || (principal.permissions.keyevents && principal.permissions.pointerevents)
+}
+
+/// Prevents a lower-privilege viewer from kicking an `Admin` session on `shared=false`.
+const fn exclusive_takeover_disconnects(owner_role: Role, existing_role: Role) -> bool {
+    match owner_role {
+        Role::Admin => true,
+        Role::Standard | Role::InputOnly => !matches!(existing_role, Role::Admin),
+        Role::ViewOnly => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn handle_client_msg(
     msg: ClientMessage,
     ctx: &ConnectionContext,
     principal: &AuthenticatedPrincipal,
     input: &ViewerInput,
+    desktop_size: (u16, u16),
     encoder: &mut ClientEncoderState,
     clipboard: &mut ViewerClipboard,
     file_transfer: &mut ServerFileTransfer,
@@ -689,24 +782,29 @@ async fn handle_client_msg(
             }
         }
         ClientMessage::Xvp { code, .. } => {
-            // Only Admins may trigger XVP power actions; non-admins receive `XvpCode::Fail`.
+            // Host power actions are not implemented; never claim success.
+            tracing::debug!(
+                target: "RfbServer",
+                conn_id = ctx.connection_id,
+                ?code,
+                "Rejecting unsupported XVP power request"
+            );
             out_buf.clear();
-            let reply = if principal.role == Role::Admin {
-                tracing::warn!(target: "RfbServer", conn_id = ctx.connection_id, ?code, "Admin XVP power request received");
-                XvpCode::Init
-            } else {
-                XvpCode::Fail
-            };
             ServerMessage::Xvp {
                 version: 1,
-                code: reply,
+                code: XvpCode::Fail,
             }
             .encode(out_buf)?;
             stream.write_and_flush(out_buf).await?;
         }
-        ClientMessage::SetDesktopSize { .. }
-        | ClientMessage::QemuAudioEnable { .. }
-        | ClientMessage::QemuAudioSetFormat { .. } => {}
+        ClientMessage::SetDesktopSize { .. } => {
+            // Host display resize is not supported; reply with ExtendedDesktopSize status =
+            // Prohibited (1) so the viewer knows why the resolution did not change.
+            if encoder.supports_extended_desktop_size {
+                send_desktop_size_prohibited(stream, desktop_size).await?;
+            }
+        }
+        ClientMessage::QemuAudioEnable { .. } | ClientMessage::QemuAudioSetFormat { .. } => {}
     }
     Ok(())
 }
@@ -716,6 +814,7 @@ async fn handle_client_msg(
 async fn read_client_message(
     stream: &mut BufferedStream,
     msg_type: u8,
+    extended_mouse_buttons: bool,
 ) -> Result<ClientMessage, ServerError> {
     let mut raw = BytesMut::with_capacity(64);
     raw.put_u8(msg_type);
@@ -750,12 +849,12 @@ async fn read_client_message(
             stream.read_exact(&mut rest).await?;
             raw.extend_from_slice(&rest);
         }
-        // PointerEvent (5): 5 bytes (+1 if ExtendedMouseButtons flag set)
+        // PointerEvent (5): 5 bytes (+1 only when ExtendedMouseButtons was negotiated)
         5 => {
             let mut rest = [0u8; 5];
             stream.read_exact(&mut rest).await?;
             raw.extend_from_slice(&rest);
-            if (rest[0] & pointer_buttons::EXTENDED_FLAG) != 0 {
+            if extended_mouse_buttons && (rest[0] & pointer_buttons::EXTENDED_FLAG) != 0 {
                 let ext = stream.read_u8().await?;
                 raw.put_u8(ext);
             }
@@ -858,7 +957,7 @@ async fn read_client_message(
 
     let frozen = raw.freeze();
     let mut slice: &[u8] = &frozen;
-    let decoded = ClientMessage::decode(&mut slice)?;
+    let decoded = ClientMessage::decode_with_extended_pointer(&mut slice, extended_mouse_buttons)?;
     // Touch PixelFormat to keep import tidy.
     let _ = PixelFormat::WIRE_LEN;
     Ok(decoded)
@@ -929,6 +1028,7 @@ mod tests {
             input: Arc::new(InputHub::new(Box::new(NoopInputInjector))),
             host_clipboard: None,
             frame_rx,
+            cursor_rx: watch::channel(None).1,
             sideband_tx: broadcast::channel(1).0,
             disconnect_others_on_non_shared: false,
             server_cancel: CancellationToken::new(),

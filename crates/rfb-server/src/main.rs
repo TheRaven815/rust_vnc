@@ -110,6 +110,9 @@ enum Command {
         /// Use synthetic offscreen test framebuffer instead of OS screen capture.
         #[arg(long)]
         synthetic: bool,
+        /// Select a specific 0-based monitor index to share (default: primary display).
+        #[arg(long)]
+        monitor: Option<usize>,
     },
     /// [Experimental] Run as a Windows service. It cannot show or control the desktop of a
     /// signed-in user yet; use `run` for that.
@@ -464,6 +467,19 @@ fn main() -> ExitCode {
                 hardening.policies.len(),
                 hardening.platform
             );
+            if let Ok(capturer) = create_default_capturer() {
+                let monitors = capturer.monitors();
+                if !monitors.is_empty() {
+                    println!("Monitors       :");
+                    for (idx, m) in monitors.iter().enumerate() {
+                        let tag = if m.primary { " [primary]" } else { "" };
+                        println!(
+                            "  [{idx}] {} ({}x{} @ {},{}){tag}",
+                            m.name, m.width, m.height, m.x, m.y
+                        );
+                    }
+                }
+            }
             if let Ok(exe) = std::env::current_exe() {
                 println!("\nWindows Service Commands (elevated Command Prompt):");
                 println!("  {WINDOWS_SERVICE_LIMITATION}");
@@ -492,6 +508,11 @@ fn main() -> ExitCode {
             });
             println!("Broker listening on {endpoint} (session {sid})");
             let cancel = tokio_util::sync::CancellationToken::new();
+            let cancel_sig = cancel.clone();
+            rt.spawn(async move {
+                wait_for_shutdown_signal().await;
+                cancel_sig.cancel();
+            });
             let res = rt.block_on(run_broker_server(endpoint, tok, handler, cancel));
             match res {
                 Ok(()) => ExitCode::SUCCESS,
@@ -544,6 +565,7 @@ fn main() -> ExitCode {
             allow_vnc_auth,
             allow_none,
             synthetic,
+            monitor,
         } => {
             if privacy_mode && !cfg!(windows) {
                 eprintln!("Failed to start rustvnc-server: --privacy-mode only works on Windows");
@@ -585,6 +607,7 @@ fn main() -> ExitCode {
                 bind_addr: bind,
                 desktop_name: name,
                 max_viewers,
+                monitor_index: monitor,
                 auth,
                 privacy: PrivacyConfig {
                     blank_screen: privacy_mode,
@@ -638,10 +661,20 @@ fn main() -> ExitCode {
                     );
                 }
 
+                let shutdown_sig = wait_for_shutdown_signal();
+                tokio::pin!(shutdown_sig);
+
                 loop {
                     let ev = tokio::select! {
+                        () = &mut shutdown_sig => {
+                            println!("Shutdown signal received; stopping rustvnc-server...");
+                            break;
+                        }
                         () = handle.cancel.cancelled() => break,
-                        Some(ev) = handle.events_rx.recv() => ev,
+                        maybe_ev = handle.events_rx.recv() => match maybe_ev {
+                            Some(ev) => ev,
+                            None => break,
+                        },
                     };
                     match ev {
                         ServerEvent::ViewerConnected {
@@ -673,6 +706,28 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             })
         }
+    }
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = term {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 

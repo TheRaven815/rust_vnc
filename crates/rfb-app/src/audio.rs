@@ -9,8 +9,15 @@ use std::sync::{Arc, Mutex};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rfb_core::QemuAudioSampleFormat;
 
-/// Maximum buffered interleaved `f32` samples (~0.5 seconds at 48 kHz stereo).
-const MAX_RING_SAMPLES: usize = 48_000;
+/// Target steady-state audio jitter buffer duration in milliseconds.
+const TARGET_LATENCY_MS: usize = 80;
+
+/// Maximum buffered audio duration before oldest excess samples are trimmed back to
+/// [`TARGET_LATENCY_MS`] (prevents permanent ~0.5 s latency buildup after network bursts).
+const MAX_LATENCY_MS: usize = 140;
+
+/// Absolute upper bound on interleaved `f32` samples regardless of sample rate.
+const MAX_RING_SAMPLES: usize = 32_768;
 
 /// Thread-safe jitter buffer shared between the UI/RFB session thread and the real-time
 /// `cpal` OS audio output callback.
@@ -40,11 +47,35 @@ impl Default for SharedAudioRing {
 }
 
 impl SharedAudioRing {
+    fn max_samples(&self) -> usize {
+        let rate = usize::try_from(self.src_frequency.max(8_000)).unwrap_or(44_100);
+        let ch = usize::from(self.src_channels.max(1));
+        ((rate * ch * MAX_LATENCY_MS) / 1000).clamp(ch * 64, MAX_RING_SAMPLES)
+    }
+
+    fn target_samples(&self) -> usize {
+        let rate = usize::try_from(self.src_frequency.max(8_000)).unwrap_or(44_100);
+        let ch = usize::from(self.src_channels.max(1));
+        ((rate * ch * TARGET_LATENCY_MS) / 1000).clamp(ch * 32, MAX_RING_SAMPLES)
+    }
+
     fn push_sample(&mut self, sample: f32) {
-        if self.samples.len() >= MAX_RING_SAMPLES {
-            let _ = self.samples.pop_front();
-        }
         self.samples.push_back(sample);
+    }
+
+    /// Trims excess buffered samples in whole channel-frames so latency never accumulates
+    /// permanently and L/R channels stay aligned.
+    fn trim_latency(&mut self) {
+        let max = self.max_samples();
+        if self.samples.len() > max {
+            let ch = usize::from(self.src_channels.max(1));
+            let target = self.target_samples();
+            let excess = self.samples.len().saturating_sub(target);
+            let drop_samples = (excess / ch) * ch;
+            for _ in 0..drop_samples {
+                let _ = self.samples.pop_front();
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -130,6 +161,18 @@ struct OsAudioOutput {
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 struct OsAudioOutput {
     device_name: String,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+impl Drop for OsAudioOutput {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 impl std::fmt::Debug for OsAudioOutput {
@@ -240,6 +283,17 @@ impl AudioEngine {
         self.output_attempted = false;
     }
 
+    /// Resets session audio state on reconnect/redirect, stopping playback and draining the ring.
+    pub fn reset(&mut self) {
+        self.enabled = false;
+        self.peak_level = 0.0;
+        self.packets_received = 0;
+        self.stop_output();
+        if let Ok(mut r) = self.ring.lock() {
+            r.clear();
+        }
+    }
+
     /// Ingests an incoming `QEMU Audio` PCM packet, normalizing samples to `[-1.0, 1.0]`
     /// and feeding the live OS speaker stream.
     pub fn push_pcm(
@@ -314,6 +368,7 @@ impl AudioEngine {
                     }
                 }
             }
+            guard.trim_latency();
         }
 
         self.peak_level = (self.peak_level * 0.65).max(peak);
@@ -434,8 +489,106 @@ fn open_default_os_output(ring: Arc<Mutex<SharedAudioRing>>) -> Result<OsAudioOu
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn open_default_os_output(_ring: Arc<Mutex<SharedAudioRing>>) -> Result<OsAudioOutput, String> {
-    Err("OS audio playback is enabled on Windows/macOS (pure-Rust default build)".to_owned())
+fn open_default_os_output(ring: Arc<Mutex<SharedAudioRing>>) -> Result<OsAudioOutput, String> {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    const OUT_RATE: u32 = 48_000;
+    const OUT_CHANNELS: usize = 2;
+    const CHUNK_FRAMES: usize = 960; // 20 ms at 48 kHz
+
+    // Try PipeWire (`pw-cat`), PulseAudio (`paplay`), then ALSA (`aplay`) with zero C FFI.
+    let candidates: &[(&str, &[&str])] = &[
+        (
+            "pw-cat",
+            &[
+                "--playback",
+                "--raw",
+                "--rate=48000",
+                "--channels=2",
+                "--format=s16",
+                "-",
+            ],
+        ),
+        (
+            "paplay",
+            &["--raw", "--rate=48000", "--channels=2", "--format=s16le"],
+        ),
+        (
+            "aplay",
+            &["-q", "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2"],
+        ),
+    ];
+
+    let mut spawned = None;
+    let mut chosen_name = String::new();
+    for &(bin, args) in candidates {
+        if let Ok(child) = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            chosen_name = bin.to_owned();
+            spawned = Some(child);
+            break;
+        }
+    }
+
+    let mut child = spawned.ok_or_else(|| {
+        "no Linux audio playback command found (tried pw-cat, paplay, aplay)".to_owned()
+    })?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "failed to open Linux audio player stdin".to_owned())?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let worker = std::thread::Builder::new()
+        .name("rfb-linux-audio".to_owned())
+        .spawn(move || {
+            let mut pcm_bytes = vec![0u8; CHUNK_FRAMES * OUT_CHANNELS * 2];
+            while !stop_bg.load(Ordering::Relaxed) {
+                let mut has_audio = false;
+                if let Ok(mut guard) = ring.lock() {
+                    for frame in 0..CHUNK_FRAMES {
+                        let [l, r] = guard.next_resampled_stereo(OUT_RATE);
+                        if l != 0.0 || r != 0.0 {
+                            has_audio = true;
+                        }
+                        #[allow(clippy::cast_possible_truncation)]
+                        let li = (l.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
+                        #[allow(clippy::cast_possible_truncation)]
+                        let ri = (r.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
+                        let off = frame * 4;
+                        pcm_bytes[off..off + 2].copy_from_slice(&li.to_le_bytes());
+                        pcm_bytes[off + 2..off + 4].copy_from_slice(&ri.to_le_bytes());
+                    }
+                } else {
+                    pcm_bytes.fill(0);
+                }
+                if stdin.write_all(&pcm_bytes).is_err() {
+                    break;
+                }
+                if !has_audio {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+        })
+        .map_err(|e| format!("failed to spawn Linux audio playback thread: {e}"))?;
+
+    Ok(OsAudioOutput {
+        device_name: chosen_name,
+        stop,
+        worker: Some(worker),
+    })
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]

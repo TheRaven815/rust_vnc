@@ -9,6 +9,8 @@
 pub mod unix;
 #[cfg(windows)]
 pub mod windows;
+#[cfg(target_os = "linux")]
+mod x11;
 
 use rfb_core::{Rect, Screen};
 use rfb_framebuffer::OutputPixelOrder;
@@ -77,6 +79,21 @@ impl MonitorInfo {
     }
 }
 
+/// Host mouse cursor bitmap captured separately from the desktop image (e.g. Windows DXGI).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedCursor {
+    /// Cursor image width in pixels.
+    pub width: u16,
+    /// Cursor image height in pixels.
+    pub height: u16,
+    /// Hotspot X offset inside the cursor bitmap.
+    pub hotspot_x: u16,
+    /// Hotspot Y offset inside the cursor bitmap.
+    pub hotspot_y: u16,
+    /// Premultiplied RGBA8 pixel buffer (`width * height * 4` bytes).
+    pub rgba_premultiplied: Vec<u8>,
+}
+
 /// Single captured desktop frame with pixel data and damage metadata.
 #[derive(Debug, Clone)]
 pub struct CapturedFrame {
@@ -139,6 +156,12 @@ pub trait ScreenCapturer: Send {
     /// previous capture; returns `Ok(Some(frame))` when new damage or moves are available.
     /// When `force_full` is `true`, always returns a full-screen dirty frame.
     fn capture_frame(&mut self, force_full: bool) -> Result<Option<CapturedFrame>, ServerError>;
+
+    /// Returns the most recently updated hardware cursor shape if it changed since the previous
+    /// call. Backends that already embed the cursor in frames return `None`.
+    fn take_cursor_shape(&mut self) -> Option<CapturedCursor> {
+        None
+    }
 }
 
 /// Prepares this process for capturing the screen. Call once at startup, before any window opens.

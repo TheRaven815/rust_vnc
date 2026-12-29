@@ -64,22 +64,23 @@ pub fn redact_sensitive_text(input: &str) -> String {
 }
 
 fn redact_line(line: &str) -> String {
-    // 1. Scrub `scheme://user:pass@host` embedded URL credentials.
+    // 1. Scrub `scheme://user:pass@host` embedded URL credentials (all occurrences on line).
     let mut working = redact_url_credentials(line);
 
-    // 2. Scrub `Bearer <tok>` / `Basic <b64>` inline authorization tokens.
+    // 2. Scrub ALL `Bearer <tok>` / `Basic <b64>` inline authorization tokens on the line.
     for prefix in ["Bearer ", "bearer ", "Basic ", "basic "] {
-        if let Some(pos) = working.find(prefix) {
-            let start = pos + prefix.len();
+        let mut search_from = 0usize;
+        while let Some(rel) = working[search_from..].find(prefix) {
+            let start = search_from + rel + prefix.len();
             let end = working[start..]
                 .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
-                .map_or(working.len(), |rel| start + rel);
+                .map_or(working.len(), |r| start + r);
             working.replace_range(start..end, REDACTED_PLACEHOLDER);
+            search_from = start + REDACTED_PLACEHOLDER.len();
         }
     }
 
-    // 3. Scrub sensitive `key=value` / `key: value` assignments (INI, TOML, JSON, log kv).
-    let lower = working.to_ascii_lowercase();
+    // 3. Scrub ALL sensitive `key=value` / `key: value` assignments on the line (INI, TOML, JSON, log kv).
     let sensitive_keys = [
         "password",
         "passwd",
@@ -94,40 +95,89 @@ fn redact_line(line: &str) -> String {
         "private_key",
     ];
     for key in sensitive_keys {
-        if let Some(kpos) = lower.find(key) {
+        let mut search_from = 0usize;
+        loop {
+            let lower = working.to_ascii_lowercase();
+            let Some(rel) = lower[search_from..].find(key) else {
+                break;
+            };
+            let kpos = search_from + rel;
             let after_key = kpos + key.len();
-            // Skip optional quotes / whitespace between key and `=` or `:`.
-            let rest = &working[after_key..];
-            if let Some(sep_rel) = find_assignment_separator(rest) {
-                let val_start = after_key + sep_rel + 1;
-                let trimmed_ws = working[val_start..]
-                    .bytes()
-                    .take_while(|b| *b == b' ' || *b == b'\t')
-                    .count();
-                let start = val_start + trimmed_ws;
-                if start < working.len() {
-                    let is_quoted = working.as_bytes()[start] == b'"';
-                    let replacement = if is_quoted {
-                        format!("\"{REDACTED_PLACEHOLDER}\"")
-                    } else {
-                        REDACTED_PLACEHOLDER.to_owned()
-                    };
-                    let mut prefix_part = working[..start].to_owned();
-                    prefix_part.push_str(&replacement);
-                    // Preserve trailing comma/brace for JSON lines.
-                    let tail = working[start..].trim_end();
-                    if tail.ends_with(',') {
-                        prefix_part.push(',');
-                    } else if tail.ends_with('}') {
-                        prefix_part.push('}');
-                    }
-                    return prefix_part;
-                }
+            let Some(sep_rel) = find_assignment_separator(&working[after_key..]) else {
+                search_from = after_key;
+                continue;
+            };
+            let val_start = after_key + sep_rel + 1;
+            let trimmed_ws = working[val_start..]
+                .bytes()
+                .take_while(|b| *b == b' ' || *b == b'\t')
+                .count();
+            let start = val_start + trimmed_ws;
+            if start >= working.len() {
+                break;
             }
+            let bytes = working.as_bytes();
+            let (end, replacement) = if bytes[start] == b'"' || bytes[start] == b'\'' {
+                let quote = bytes[start];
+                let mut i = start + 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                let q = char::from(quote);
+                (i, format!("{q}{REDACTED_PLACEHOLDER}{q}"))
+            } else {
+                let end_rel = working[start..]
+                    .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '}' | ']'))
+                    .unwrap_or(working.len() - start);
+                (start + end_rel, REDACTED_PLACEHOLDER.to_owned())
+            };
+            working.replace_range(start..end, &replacement);
+            search_from = start + replacement.len();
         }
     }
 
     working
+}
+
+/// Scrubs PII (hostnames, friendly names, usernames, labels, scopes, IDs) from bookmark JSON
+/// while keeping non-identifying diagnostic properties (port, encryption, quality, scaling).
+fn redact_bookmarks_json(raw: &str) -> String {
+    const PII_FIELDS: &[&str] = &["id", "host", "friendly_name", "username", "labels", "scope"];
+    fn scrub_value(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    scrub_value(item);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for (k, field_val) in map.iter_mut() {
+                    if PII_FIELDS.iter().any(|p| p.eq_ignore_ascii_case(k)) {
+                        if !field_val.is_null() {
+                            *field_val = serde_json::Value::String(REDACTED_PLACEHOLDER.to_owned());
+                        }
+                    } else {
+                        scrub_value(field_val);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return redact_sensitive_text(raw);
+    };
+    scrub_value(&mut val);
+    let serialized = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "[]".to_owned());
+    redact_sensitive_text(&serialized)
 }
 
 fn find_assignment_separator(rest: &str) -> Option<usize> {
@@ -189,7 +239,7 @@ pub fn build_redacted_diagnostics_zip(
 
     let redacted_config = redact_sensitive_text(&input.config_summary);
     let redacted_logs = redact_sensitive_text(&input.logs_text);
-    let redacted_bookmarks = redact_sensitive_text(&input.bookmarks_json);
+    let redacted_bookmarks = redact_bookmarks_json(&input.bookmarks_json);
 
     let readme = "RustVNC Viewer Diagnostics Bundle\n\
         All detected passwords, tokens, authorization headers, and URL credentials have been automatically redacted.\n\
@@ -341,6 +391,24 @@ mod tests {
         assert!(!scrubbed.contains("eyJhbGciOiJIUzI1NiJ9"));
         assert!(!scrubbed.contains("sk-live-99999"));
         assert!(scrubbed.contains("http://***:[REDACTED]@proxy.corp:8080"));
+
+        // Multiple secrets on the same line must ALL be scrubbed.
+        let multi = "token=first_secret password=second_secret Bearer tok1 Bearer tok2";
+        let scrubbed_multi = redact_sensitive_text(multi);
+        assert!(!scrubbed_multi.contains("first_secret"));
+        assert!(!scrubbed_multi.contains("second_secret"));
+        assert!(!scrubbed_multi.contains("tok1"));
+        assert!(!scrubbed_multi.contains("tok2"));
+
+        // Bookmark PII fields (host, friendly_name, username, labels) must be scrubbed.
+        let bm = r#"[{"id":"1","host":"secret.internal","port":5900,"friendly_name":"CEO Laptop","username":"alice","labels":"prod","encryption":"PreferOn"}]"#;
+        let scrubbed_bm = redact_bookmarks_json(bm);
+        assert!(!scrubbed_bm.contains("secret.internal"));
+        assert!(!scrubbed_bm.contains("CEO Laptop"));
+        assert!(!scrubbed_bm.contains("alice"));
+        assert!(!scrubbed_bm.contains("prod"));
+        assert!(scrubbed_bm.contains("5900"));
+        assert!(scrubbed_bm.contains("PreferOn"));
     }
 
     #[test]

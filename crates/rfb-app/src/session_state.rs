@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 use crate::annotation::AnnotationState;
 use crate::audio::AudioEngine;
 use crate::file_manager::FileManagerState;
-use crate::input::{KeyboardState, TranslatedKey};
+use crate::input::{KeyboardState, ScrollAccumulator, TranslatedKey};
 use crate::recorder::{RecorderConfig, ScreenRecorder};
 use crate::viewer::{CursorMode, EncodingPreset};
 
@@ -500,6 +500,8 @@ pub struct SessionTab {
     pub bell_until: Option<Instant>,
     /// Per-session keyboard translation & held-key tracker (`NumLock`, `AltGr`, focus release).
     pub keyboard: KeyboardState,
+    /// Fractional scroll wheel accumulator for touchpads and multi-line scroll wheels.
+    pub scroll: ScrollAccumulator,
     /// Transient status note shown in info/toast bar.
     pub status_note: Option<String>,
     /// Terminal close reason if disconnected.
@@ -563,6 +565,7 @@ impl SessionTab {
 
     /// Releases every key and mouse button that is still pressed on the remote side.
     pub fn release_input(&mut self) {
+        self.scroll.reset();
         for tk in self.keyboard.release_all() {
             self.send_key(tk);
         }
@@ -606,14 +609,10 @@ impl SessionTab {
     }
 }
 
-/// Formats local current `HH:MM:SS` timestamp for chat messages.
+/// Formats local current `HH:MM:SS` timestamp for chat messages (falling back to UTC only if
+/// the OS local timezone offset is unavailable).
 #[must_use]
 pub fn current_hms_string() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let h = (secs / 3600) % 24;
-    let m = (secs / 60) % 60;
-    let s = secs % 60;
-    format!("{h:02}:{m:02}:{s:02}")
+    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    format!("{:02}:{:02}:{:02}", now.hour(), now.minute(), now.second())
 }

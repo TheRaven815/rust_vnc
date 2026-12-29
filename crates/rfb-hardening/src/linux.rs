@@ -346,7 +346,59 @@ fn apply_seccomp_denylist() -> PolicyOutcome {
         libc::SYS_bpf,
     ];
 
-    let mut prog = Vec::with_capacity(blocked_syscalls.len() + 3);
+    // Validate `seccomp_data.arch` (offset 4) so 32-bit compatibility syscalls (e.g. x86 int 0x80
+    // on x86_64) cannot bypass the syscall number denylist.
+    #[cfg(target_arch = "x86_64")]
+    const EXPECTED_AUDIT_ARCH: Option<u32> = Some(0xC000_003E);
+    #[cfg(target_arch = "aarch64")]
+    const EXPECTED_AUDIT_ARCH: Option<u32> = Some(0xC000_00B7);
+    #[cfg(target_arch = "x86")]
+    const EXPECTED_AUDIT_ARCH: Option<u32> = Some(0x4000_0003);
+    #[cfg(target_arch = "arm")]
+    const EXPECTED_AUDIT_ARCH: Option<u32> = Some(0x4000_0028);
+    #[cfg(target_arch = "riscv64")]
+    const EXPECTED_AUDIT_ARCH: Option<u32> = Some(0xC000_00F3);
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "arm",
+        target_arch = "riscv64"
+    )))]
+    const EXPECTED_AUDIT_ARCH: Option<u32> = None;
+
+    let Some(expected_arch) = EXPECTED_AUDIT_ARCH else {
+        return PolicyOutcome {
+            name: "linux.seccomp_bpf".to_owned(),
+            status: PolicyStatus::Unsupported,
+            detail: format!(
+                "Seccomp-BPF audit arch constant not defined for {}",
+                std::env::consts::ARCH
+            ),
+        };
+    };
+
+    let mut prog = Vec::with_capacity(blocked_syscalls.len() + 6);
+    // Load `seccomp_data.arch` (offset 4).
+    prog.push(SockFilter {
+        code: BPF_LD | BPF_W | BPF_ABS,
+        jt: 0,
+        jf: 0,
+        k: 4,
+    });
+    // If arch matches native target, jump over the foreign-arch EPERM return.
+    prog.push(SockFilter {
+        code: BPF_JMP | BPF_JEQ | BPF_K,
+        jt: 1,
+        jf: 0,
+        k: expected_arch,
+    });
+    prog.push(SockFilter {
+        code: BPF_RET | BPF_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ERRNO_EPERM,
+    });
     // Load `seccomp_data.nr` (offset 0).
     prog.push(SockFilter {
         code: BPF_LD | BPF_W | BPF_ABS,

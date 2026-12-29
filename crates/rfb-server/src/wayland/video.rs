@@ -1,6 +1,8 @@
 //! `PipeWire` runs on its own loop. Keep only the newest mapped frame; never block the
 //! compositor on RFB encoding or let an idle/slow viewer build up a video queue.
 
+#![allow(unsafe_code)]
+
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -172,9 +174,91 @@ impl Drop for Control {
     }
 }
 
+/// Cropping rectangle extracted from `SPA_META_VideoCrop`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CropRect {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+}
+
+/// Orientation extracted from `SPA_META_VideoTransform` (`spa_meta_transform_value`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum VideoTransform {
+    #[default]
+    None,
+    Rotate90,
+    Rotate180,
+    Rotate270,
+    Flipped,
+    Flipped90,
+    Flipped180,
+    Flipped270,
+}
+
+impl VideoTransform {
+    const fn from_spa(val: u32) -> Self {
+        match val {
+            1 => Self::Rotate90,
+            2 => Self::Rotate180,
+            3 => Self::Rotate270,
+            4 => Self::Flipped,
+            5 => Self::Flipped90,
+            6 => Self::Flipped180,
+            7 => Self::Flipped270,
+            _ => Self::None,
+        }
+    }
+}
+
+fn read_buffer_meta(buffer: &pw::buffer::Buffer) -> (Option<CropRect>, VideoTransform) {
+    // SAFETY: `buffer.as_raw()` returns a valid `pw_buffer` whose `buffer` points to `spa_buffer`
+    // for the lifetime of `buffer`.
+    unsafe {
+        let pw_buf = buffer.as_raw();
+        if pw_buf.is_null() {
+            return (None, VideoTransform::None);
+        }
+        let spa_buf = (*pw_buf).buffer;
+        if spa_buf.is_null() {
+            return (None, VideoTransform::None);
+        }
+        let mut crop = None;
+        let mut transform = VideoTransform::None;
+        let metas = std::slice::from_raw_parts((*spa_buf).metas, (*spa_buf).n_metas as usize);
+        for meta in metas {
+            if meta.data.is_null() {
+                continue;
+            }
+            if meta.type_ == spa::sys::SPA_META_VideoCrop
+                && (meta.size as usize) >= std::mem::size_of::<spa::sys::spa_meta_region>()
+            {
+                let reg = &*(meta.data.cast::<spa::sys::spa_meta_region>());
+                if reg.region.size.width > 0 && reg.region.size.height > 0 {
+                    crop = Some(CropRect {
+                        x: usize::try_from(reg.region.position.x.max(0)).unwrap_or(0),
+                        y: usize::try_from(reg.region.position.y.max(0)).unwrap_or(0),
+                        width: reg.region.size.width as usize,
+                        height: reg.region.size.height as usize,
+                    });
+                }
+            } else if meta.type_ == spa::sys::SPA_META_VideoTransform
+                && (meta.size as usize) >= std::mem::size_of::<spa::sys::spa_meta_videotransform>()
+            {
+                let tf = &*(meta.data.cast::<spa::sys::spa_meta_videotransform>());
+                transform = VideoTransform::from_spa(tf.transform);
+            }
+        }
+        (crop, transform)
+    }
+}
+
 fn read_frame(
     data: &mut spa::buffer::Data,
     info: &VideoInfoRaw,
+    crop: Option<CropRect>,
+    transform: VideoTransform,
     spare: &mut Vec<u8>,
 ) -> Result<Option<CapturedFrame>, &'static str> {
     let chunk = data.chunk();
@@ -190,11 +274,13 @@ fn read_frame(
         .data()
         .and_then(|raw| raw.get(offset..offset.checked_add(size)?))
         .ok_or("invalid or unmapped video buffer")?;
-    pack(
+    pack_transformed(
         info.format(),
         info.size(),
         stride,
         pixels,
+        crop,
+        transform,
         std::mem::take(spare),
     )
     .map(Some)
@@ -266,10 +352,11 @@ fn run(
             let Some(mut buffer) = stream.dequeue_buffer() else {
                 return;
             };
+            let (crop, transform) = read_buffer_meta(&buffer);
             let Some(data) = buffer.datas_mut().first_mut() else {
                 return;
             };
-            let frame = match read_frame(data, info, &mut spare) {
+            let frame = match read_frame(data, info, crop, transform, &mut spare) {
                 Ok(Some(frame)) => frame,
                 Ok(None) => return,
                 Err(err) => {
@@ -330,16 +417,37 @@ fn formats() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     .into_inner())
 }
 
+#[cfg(test)]
 fn pack(
     format: VideoFormat,
     size: spa::utils::Rectangle,
     stride: i32,
     src: &[u8],
+    pixels: Vec<u8>,
+) -> Option<CapturedFrame> {
+    pack_transformed(
+        format,
+        size,
+        stride,
+        src,
+        None,
+        VideoTransform::None,
+        pixels,
+    )
+}
+
+fn pack_transformed(
+    format: VideoFormat,
+    size: spa::utils::Rectangle,
+    stride: i32,
+    src: &[u8],
+    crop: Option<CropRect>,
+    transform: VideoTransform,
     mut pixels: Vec<u8>,
 ) -> Option<CapturedFrame> {
-    let width = u16::try_from(size.width).ok()?;
-    let height = u16::try_from(size.height).ok()?;
-    if !(1..=MAX_FRAMEBUFFER_DIM).contains(&width) || !(1..=MAX_FRAMEBUFFER_DIM).contains(&height) {
+    let full_w = usize::try_from(size.width).ok()?;
+    let full_h = usize::try_from(size.height).ok()?;
+    if full_w == 0 || full_h == 0 {
         return None;
     }
     let (order, bpp) = match format {
@@ -349,26 +457,69 @@ fn pack(
         VideoFormat::RGB => (OutputPixelOrder::Rgba8, 3),
         _ => return None,
     };
-    let row = usize::from(width) * bpp;
-    let rows = usize::from(height);
+    let full_row = full_w.checked_mul(bpp)?;
     let pitch = if stride == 0 {
-        row
+        full_row
     } else {
         stride.unsigned_abs() as usize
     };
-    if pitch < row || (rows - 1).checked_mul(pitch)?.checked_add(row)? > src.len() {
+    if pitch < full_row || (full_h - 1).checked_mul(pitch)?.checked_add(full_row)? > src.len() {
         return None;
     }
+
+    let (crop_x, crop_y, crop_w, crop_h) = match crop {
+        Some(c) if c.x < full_w && c.y < full_h => {
+            let cw = c.width.min(full_w - c.x);
+            let ch = c.height.min(full_h - c.y);
+            if cw > 0 && ch > 0 {
+                (c.x, c.y, cw, ch)
+            } else {
+                (0, 0, full_w, full_h)
+            }
+        }
+        _ => (0, 0, full_w, full_h),
+    };
+
+    let (out_w_usize, out_h_usize) = match transform {
+        VideoTransform::None
+        | VideoTransform::Rotate180
+        | VideoTransform::Flipped
+        | VideoTransform::Flipped180 => (crop_w, crop_h),
+        VideoTransform::Rotate90
+        | VideoTransform::Rotate270
+        | VideoTransform::Flipped90
+        | VideoTransform::Flipped270 => (crop_h, crop_w),
+    };
+    let width = u16::try_from(out_w_usize).ok()?;
+    let height = u16::try_from(out_h_usize).ok()?;
+    if !(1..=MAX_FRAMEBUFFER_DIM).contains(&width) || !(1..=MAX_FRAMEBUFFER_DIM).contains(&height) {
+        return None;
+    }
+
+    let out_bytes = out_w_usize.checked_mul(out_h_usize)?.checked_mul(4)?;
     pixels.clear();
-    pixels
-        .try_reserve_exact(usize::from(width) * 4 * rows)
-        .ok()?;
-    if bpp == 4 && pitch == row && stride >= 0 {
-        pixels.extend_from_slice(&src[..row * rows]);
-    } else {
-        for y in 0..rows {
-            let start = if stride < 0 { rows - 1 - y } else { y } * pitch;
-            let line = &src[start..start + row];
+    pixels.try_reserve_exact(out_bytes).ok()?;
+
+    if transform == VideoTransform::None
+        && crop_x == 0
+        && crop_y == 0
+        && crop_w == full_w
+        && crop_h == full_h
+        && bpp == 4
+        && pitch == full_row
+        && stride >= 0
+    {
+        pixels.extend_from_slice(&src[..full_row * full_h]);
+    } else if transform == VideoTransform::None {
+        for y in 0..crop_h {
+            let src_y = crop_y + y;
+            let row_idx = if stride < 0 {
+                full_h - 1 - src_y
+            } else {
+                src_y
+            };
+            let start = row_idx * pitch + crop_x * bpp;
+            let line = &src[start..start + crop_w * bpp];
             if bpp == 4 {
                 pixels.extend_from_slice(line);
             } else {
@@ -377,7 +528,39 @@ fn pack(
                 }
             }
         }
+    } else {
+        pixels.resize(out_bytes, 0);
+        for y in 0..crop_h {
+            let src_y = crop_y + y;
+            let row_idx = if stride < 0 {
+                full_h - 1 - src_y
+            } else {
+                src_y
+            };
+            let row_start = row_idx * pitch + crop_x * bpp;
+            for x in 0..crop_w {
+                let off = row_start + x * bpp;
+                let px = if bpp == 4 {
+                    [src[off], src[off + 1], src[off + 2], src[off + 3]]
+                } else {
+                    [src[off], src[off + 1], src[off + 2], 255]
+                };
+                let (dx, dy) = match transform {
+                    VideoTransform::None => (x, y),
+                    VideoTransform::Rotate90 => (crop_h - 1 - y, x),
+                    VideoTransform::Rotate180 => (crop_w - 1 - x, crop_h - 1 - y),
+                    VideoTransform::Rotate270 => (y, crop_w - 1 - x),
+                    VideoTransform::Flipped => (crop_w - 1 - x, y),
+                    VideoTransform::Flipped90 => (crop_h - 1 - y, crop_w - 1 - x),
+                    VideoTransform::Flipped180 => (x, crop_h - 1 - y),
+                    VideoTransform::Flipped270 => (y, x),
+                };
+                let dst_off = (dy * out_w_usize + dx) * 4;
+                pixels[dst_off..dst_off + 4].copy_from_slice(&px);
+            }
+        }
     }
+
     Some(CapturedFrame {
         width,
         height,

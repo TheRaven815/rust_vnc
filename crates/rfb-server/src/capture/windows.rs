@@ -26,6 +26,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
+    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
     IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -39,7 +41,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 use windows::core::{BOOL, Interface};
 
-use super::{CaptureBackendKind, CapturedFrame, MonitorInfo, ScreenCapturer};
+use super::{CaptureBackendKind, CapturedCursor, CapturedFrame, MonitorInfo, ScreenCapturer};
 use crate::encoder::{MoveRect, TileDiffer};
 use crate::error::ServerError;
 
@@ -107,6 +109,16 @@ pub fn enumerate_windows_monitors() -> Vec<MonitorInfo> {
             height: u16::try_from(h).unwrap_or(1080),
             primary: true,
         });
+    }
+    monitors.sort_by(|a, b| {
+        b.primary
+            .cmp(&a.primary)
+            .then_with(|| a.x.cmp(&b.x))
+            .then_with(|| a.y.cmp(&b.y))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    for (idx, mon) in monitors.iter_mut().enumerate() {
+        mon.id = u32::try_from(idx + 1).unwrap_or(u32::MAX);
     }
     monitors
 }
@@ -202,6 +214,7 @@ struct DxgiState {
     height: u16,
     origin: (i32, i32),
     connected_at: Instant,
+    pending_cursor: Option<CapturedCursor>,
 }
 
 impl DxgiState {
@@ -252,6 +265,7 @@ impl DxgiState {
                 height: monitor.height,
                 origin: (monitor.x, monitor.y),
                 connected_at: Instant::now(),
+                pending_cursor: None,
             })
         }
     }
@@ -304,12 +318,18 @@ impl DxgiState {
         let damage = match acquired {
             Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => None,
             Err(err) => return Err(err.to_string()),
-            // Zero means only the mouse pointer moved or changed; the image is the same.
+            // Zero means only the mouse pointer moved or changed; the desktop image is unchanged.
             Ok(()) if info.LastPresentTime == 0 && !first => {
+                if info.PointerShapeBufferSize > 0 {
+                    self.read_pointer_shape(info.PointerShapeBufferSize as usize);
+                }
                 self.release_frame();
                 None
             }
             Ok(()) => {
+                if info.PointerShapeBufferSize > 0 {
+                    self.read_pointer_shape(info.PointerShapeBufferSize as usize);
+                }
                 let damage = resource
                     .ok_or_else(|| "missing resource".to_owned())
                     .and_then(|resource| self.read_image(&resource))
@@ -335,6 +355,35 @@ impl DxgiState {
     fn release_frame(&self) {
         // SAFETY: Only called after `AcquireNextFrame` succeeded.
         let _ = unsafe { self.duplication.ReleaseFrame() };
+    }
+
+    fn read_pointer_shape(&mut self, buf_size: usize) {
+        const MAX_CURSOR_BUF: usize = 4 * 1024 * 1024;
+        if buf_size == 0 || buf_size > MAX_CURSOR_BUF {
+            return;
+        }
+        let mut raw = vec![0u8; buf_size];
+        let mut required = 0u32;
+        let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+        let Ok(cap) = u32::try_from(raw.len()) else {
+            return;
+        };
+        // SAFETY: `raw` has length `cap`; `required` and `shape_info` are valid out pointers.
+        let ok = unsafe {
+            self.duplication.GetFramePointerShape(
+                cap,
+                raw.as_mut_ptr().cast::<c_void>(),
+                &raw mut required,
+                &raw mut shape_info,
+            )
+        };
+        if ok.is_err() {
+            return;
+        }
+        let used = (required as usize).min(raw.len());
+        if let Some(cursor) = decode_dxgi_pointer_shape(&shape_info, &raw[..used]) {
+            self.pending_cursor = Some(cursor);
+        }
     }
 
     /// Copies the acquired desktop image to `frame_buf`, turned the way the monitor shows it.
@@ -768,6 +817,110 @@ impl ScreenCapturer for WindowsScreenCapturer {
         }
         self.capture_gdi(force_full)
     }
+
+    fn take_cursor_shape(&mut self) -> Option<CapturedCursor> {
+        self.dxgi.as_mut().and_then(|d| d.pending_cursor.take())
+    }
+}
+
+fn decode_dxgi_pointer_shape(
+    info: &DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    raw: &[u8],
+) -> Option<CapturedCursor> {
+    let width = u16::try_from(info.Width)
+        .ok()
+        .filter(|&w| w > 0 && w <= 512)?;
+    let pitch = usize::try_from(info.Pitch).ok()?;
+    let hotspot_x = u16::try_from(info.HotSpot.x.max(0))
+        .unwrap_or(0)
+        .min(width - 1);
+
+    let shape_type = info.Type;
+    if shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0.cast_unsigned() {
+        let height = u16::try_from(info.Height / 2)
+            .ok()
+            .filter(|&h| h > 0 && h <= 512)?;
+        let hotspot_y = u16::try_from(info.HotSpot.y.max(0))
+            .unwrap_or(0)
+            .min(height - 1);
+        let plane_bytes = pitch.checked_mul(usize::from(height))?;
+        if raw.len() < plane_bytes.checked_mul(2)? || pitch < usize::from(width).div_ceil(8) {
+            return None;
+        }
+        let and_plane = &raw[..plane_bytes];
+        let xor_plane = &raw[plane_bytes..plane_bytes * 2];
+        let mut rgba = vec![0u8; usize::from(width) * usize::from(height) * 4];
+        for y in 0..usize::from(height) {
+            for x in 0..usize::from(width) {
+                let bit = 7 - (x % 8);
+                let and_bit = (and_plane[y * pitch + x / 8] >> bit) & 1;
+                let xor_bit = (xor_plane[y * pitch + x / 8] >> bit) & 1;
+                let px = match (and_bit, xor_bit) {
+                    (0, 0) => [0, 0, 0, 255],
+                    (0 | 1, 1) => [255, 255, 255, 255],
+                    _ => [0, 0, 0, 0],
+                };
+                let off = (y * usize::from(width) + x) * 4;
+                rgba[off..off + 4].copy_from_slice(&px);
+            }
+        }
+        return Some(CapturedCursor {
+            width,
+            height,
+            hotspot_x,
+            hotspot_y,
+            rgba_premultiplied: rgba,
+        });
+    }
+
+    let is_color = shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0.cast_unsigned();
+    let is_masked = shape_type
+        == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR
+            .0
+            .cast_unsigned();
+    if !is_color && !is_masked {
+        return None;
+    }
+
+    let height = u16::try_from(info.Height)
+        .ok()
+        .filter(|&h| h > 0 && h <= 512)?;
+    let hotspot_y = u16::try_from(info.HotSpot.y.max(0))
+        .unwrap_or(0)
+        .min(height - 1);
+    let row_bytes = usize::from(width) * 4;
+    if pitch < row_bytes || raw.len() < pitch.checked_mul(usize::from(height))? {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(row_bytes * usize::from(height));
+    for y in 0..usize::from(height) {
+        let row = &raw[y * pitch..y * pitch + row_bytes];
+        for bgra in row.as_chunks::<4>().0 {
+            let [b, g, r, a] = *bgra;
+            if is_masked {
+                if a == 0 {
+                    rgba.extend_from_slice(&[r, g, b, 255]);
+                } else if r == 0 && g == 0 && b == 0 {
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    rgba.extend_from_slice(&[r, g, b, 255]);
+                }
+            } else {
+                // Clamp RGB <= alpha so GPU premultiplied blending stays valid.
+                let pr = r.min(a);
+                let pg = g.min(a);
+                let pb = b.min(a);
+                rgba.extend_from_slice(&[pr, pg, pb, a]);
+            }
+        }
+    }
+    Some(CapturedCursor {
+        width,
+        height,
+        hotspot_x,
+        hotspot_y,
+        rgba_premultiplied: rgba,
+    })
 }
 
 #[cfg(test)]

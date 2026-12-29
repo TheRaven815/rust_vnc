@@ -187,7 +187,43 @@ mod tests {
         assert_eq!(named_key_to_keysym(NamedKey::Delete), Some(0xFFFF));
         assert_eq!(named_key_to_keysym(NamedKey::Function(1)), Some(0xFFBE));
         assert_eq!(named_key_to_keysym(NamedKey::Function(12)), Some(0xFFC9));
-        assert_eq!(named_key_to_keysym(NamedKey::Function(13)), None);
+        assert_eq!(named_key_to_keysym(NamedKey::Function(13)), Some(0xFFCA));
+        assert_eq!(named_key_to_keysym(NamedKey::Function(24)), Some(0xFFD5));
+        assert_eq!(named_key_to_keysym(NamedKey::Function(25)), None);
+        assert_eq!(
+            named_key_to_keysym(NamedKey::AudioVolumeMute),
+            Some(keysym::sym::XF86_AUDIO_MUTE)
+        );
+        assert_eq!(
+            named_key_to_keysym(NamedKey::ZenkakuHankaku),
+            Some(keysym::sym::ZENKAKU_HANKAKU)
+        );
+    }
+
+    #[test]
+    fn pointer_event_bit7_only_decodes_extended_when_negotiated() -> Result<(), RfbError> {
+        let raw = [5u8, 0x80, 0x00, 0x10, 0x00, 0x20];
+        let mut s = &raw[..];
+        assert_eq!(
+            ClientMessage::decode(&mut s)?,
+            ClientMessage::PointerEvent {
+                button_mask: 0x80,
+                x: 16,
+                y: 32,
+            }
+        );
+        let raw_ext = [5u8, 0x81, 0x00, 0x10, 0x00, 0x20, 0x02];
+        let mut s2 = &raw_ext[..];
+        assert_eq!(
+            ClientMessage::decode_with_extended_pointer(&mut s2, true)?,
+            ClientMessage::ExtendedPointerEvent {
+                button_mask: 0x01,
+                extended_buttons: 0x02,
+                x: 16,
+                y: 32,
+            }
+        );
+        Ok(())
     }
 
     #[test]
@@ -334,7 +370,9 @@ mod tests {
             for msg in msgs {
                 let mut buf = BytesMut::new();
                 prop_assert!(msg.encode(&mut buf).is_ok());
-                let decoded = ClientMessage::decode(&mut buf.freeze());
+                let allow_ext = matches!(msg, ClientMessage::ExtendedPointerEvent { .. });
+                let decoded =
+                    ClientMessage::decode_with_extended_pointer(&mut buf.freeze(), allow_ext);
                 prop_assert_eq!(decoded.ok(), Some(msg));
             }
         }

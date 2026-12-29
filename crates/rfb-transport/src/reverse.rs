@@ -21,7 +21,7 @@ pub struct ReverseListenerConfig {
 impl Default for ReverseListenerConfig {
     fn default() -> Self {
         Self {
-            bind_addr: format!("0.0.0.0:{}", branding::DEFAULT_REVERSE_PORT),
+            bind_addr: format!("127.0.0.1:{}", branding::DEFAULT_REVERSE_PORT),
             tcp: TcpConfig::default(),
         }
     }

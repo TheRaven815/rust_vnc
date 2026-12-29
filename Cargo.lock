@@ -4536,6 +4536,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "libc",
  "pipewire",
  "rand 0.10.5",
  "rcgen",
@@ -4561,6 +4562,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "windows 0.101.0",
+ "x11rb",
  "zeroize",
  "zune-jpeg",
 ]
@@ -4574,11 +4576,14 @@ dependencies = [
  "mdns-sd",
  "rfb-core",
  "rfb-hardening",
+ "rustls",
  "socket2",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tracing",
+ "webpki-roots",
  "zeroize",
 ]
 

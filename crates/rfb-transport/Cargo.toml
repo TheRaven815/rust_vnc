@@ -19,9 +19,12 @@ bytes.workspace = true
 mdns-sd = { workspace = true, optional = true }
 rfb-core.workspace = true
 rfb-hardening.workspace = true
+rustls.workspace = true
 socket2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+webpki-roots.workspace = true
 zeroize.workspace = true

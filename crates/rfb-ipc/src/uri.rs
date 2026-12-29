@@ -1,5 +1,7 @@
 //! Custom URI scheme (`rustvnc://`) parser and OS file/URI association descriptors (P4.1.5).
 
+use std::path::PathBuf;
+
 use rfb_core::branding;
 
 /// Parsed connection launch parameters extracted from a `rustvnc://` (or `vnc://`) URI.
@@ -97,6 +99,40 @@ pub fn parse_vnc_uri(input: &str) -> Option<ParsedVncUri> {
         shared,
         quality,
     })
+}
+
+/// Parses a `file://` URI (as passed by desktop file managers via `%u`) into a local [`PathBuf`].
+///
+/// Handles `file:///path/to/file.vnc`, `file://localhost/path`, percent-encoded UTF-8 sequences
+/// (e.g. `%20`), and Windows drive URIs (`file:///C:/Users/...`).
+#[must_use]
+pub fn parse_file_uri(input: &str) -> Option<PathBuf> {
+    let trimmed = input.trim();
+    let rest = strip_prefix_ignore_case(trimmed, "file://")?;
+    let path_part = if let Some(after_local) = strip_prefix_ignore_case(rest, "localhost/") {
+        format!("/{after_local}")
+    } else if rest.starts_with('/') {
+        rest.to_owned()
+    } else {
+        return None;
+    };
+    let decoded = percent_decode(&path_part);
+    if decoded.is_empty() {
+        return None;
+    }
+    // On Windows, `file:///C:/foo` has a leading slash before the drive letter.
+    #[cfg(windows)]
+    {
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            return Some(PathBuf::from(&decoded[1..]));
+        }
+    }
+    Some(PathBuf::from(decoded))
 }
 
 /// `str::strip_prefix` that ignores ASCII case. `get` keeps multi-byte input from panicking.

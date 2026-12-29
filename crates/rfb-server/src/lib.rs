@@ -42,8 +42,8 @@ pub use broker::{
     generate_broker_token, run_broker_server, send_broker_request,
 };
 pub use capture::{
-    CaptureBackendKind, CapturedFrame, MonitorInfo, ScreenCapturer, SyntheticCapturer,
-    create_default_capturer, prepare_process,
+    CaptureBackendKind, CapturedCursor, CapturedFrame, MonitorInfo, ScreenCapturer,
+    SyntheticCapturer, create_default_capturer, prepare_process,
 };
 pub use cloud_inbound::{
     CloudInboundConfig, CodeConnectRegistry, CodeConnectTicket, InboundCloudAgent, PresenceState,

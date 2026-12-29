@@ -4,8 +4,8 @@ use rfb_core::{Rect, RfbError};
 use rfb_framebuffer::WritableFramebuffer;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-/// Defensive upper bound on RRE subrectangle count per rectangle.
-const MAX_RRE_SUBRECTS: usize = 1_000_000;
+/// Defensive upper bound on RRE/CoRRE subrectangle count per rectangle (shared with framer).
+pub(crate) const MAX_RRE_SUBRECTS: usize = 1_000_000;
 
 /// Decodes `RRE (2)` rectangles: background fill followed by `N` solid-colour subrectangles.
 #[derive(Debug, Default, Clone, Copy)]

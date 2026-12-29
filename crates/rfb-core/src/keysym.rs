@@ -131,6 +131,44 @@ pub mod sym {
     pub const F11: u32 = 0xFFC8;
     /// F12 (`0xFFC9`).
     pub const F12: u32 = 0xFFC9;
+    /// F13 (`0xFFCA`).
+    pub const F13: u32 = 0xFFCA;
+    /// F24 (`0xFFD5`).
+    pub const F24: u32 = 0xFFD5;
+
+    // Japanese / CJK IME keys
+    /// Kanji (`0xFF21`).
+    pub const KANJI: u32 = 0xFF21;
+    /// Muhenkan / `NonConvert` (`0xFF22`).
+    pub const MUHENKAN: u32 = 0xFF22;
+    /// Henkan / Convert (`0xFF23`).
+    pub const HENKAN: u32 = 0xFF23;
+    /// Hiragana/Katakana (`0xFF27`).
+    pub const HIRAGANA_KATAKANA: u32 = 0xFF27;
+    /// Zenkaku/Hankaku (`0xFF2A`).
+    pub const ZENKAKU_HANKAKU: u32 = 0xFF2A;
+    /// Kana Lock (`0xFF2D`).
+    pub const KANA_LOCK: u32 = 0xFF2D;
+    /// Eisu toggle (`0xFF30`).
+    pub const EISU_TOGGLE: u32 = 0xFF30;
+
+    // XF86 Media keys
+    /// Volume Down (`0x1008FF11`).
+    pub const XF86_AUDIO_LOWER_VOLUME: u32 = 0x1008_FF11;
+    /// Volume Mute (`0x1008FF12`).
+    pub const XF86_AUDIO_MUTE: u32 = 0x1008_FF12;
+    /// Volume Up (`0x1008FF13`).
+    pub const XF86_AUDIO_RAISE_VOLUME: u32 = 0x1008_FF13;
+    /// Media Play/Pause (`0x1008FF14`).
+    pub const XF86_AUDIO_PLAY: u32 = 0x1008_FF14;
+    /// Media Stop (`0x1008FF15`).
+    pub const XF86_AUDIO_STOP: u32 = 0x1008_FF15;
+    /// Media Previous Track (`0x1008FF16`).
+    pub const XF86_AUDIO_PREV: u32 = 0x1008_FF16;
+    /// Media Next Track (`0x1008FF17`).
+    pub const XF86_AUDIO_NEXT: u32 = 0x1008_FF17;
+    /// Media Pause (`0x1008FF31`).
+    pub const XF86_AUDIO_PAUSE: u32 = 0x1008_FF31;
 
     // Modifiers
     /// Left Shift (`0xFFE1`).
@@ -227,7 +265,7 @@ pub enum NamedKey {
     SuperLeft,
     /// Right Super / Windows / Command.
     SuperRight,
-    /// Function key `F1`..`F12`.
+    /// Function key `F1`..`F24`.
     Function(u8),
     /// Numpad Enter.
     NumpadEnter,
@@ -243,6 +281,34 @@ pub enum NamedKey {
     NumpadDivide,
     /// Numpad `.`.
     NumpadDecimal,
+    /// Audio volume down.
+    AudioVolumeDown,
+    /// Audio volume up.
+    AudioVolumeUp,
+    /// Audio volume mute.
+    AudioVolumeMute,
+    /// Media play/pause.
+    MediaPlayPause,
+    /// Media pause.
+    MediaPause,
+    /// Media stop.
+    MediaStop,
+    /// Media previous track.
+    MediaTrackPrevious,
+    /// Media next track.
+    MediaTrackNext,
+    /// Japanese Henkan / Convert.
+    Convert,
+    /// Japanese Muhenkan / `NonConvert`.
+    NonConvert,
+    /// Japanese Kana mode / Hiragana-Katakana.
+    KanaMode,
+    /// Japanese Kanji mode.
+    KanjiMode,
+    /// Japanese Zenkaku/Hankaku.
+    ZenkakuHankaku,
+    /// Japanese Eisu.
+    Eisu,
 }
 
 /// Converts a [`NamedKey`] into its corresponding X11 `KeySym`.
@@ -280,7 +346,7 @@ pub const fn named_key_to_keysym(key: NamedKey) -> Option<u32> {
         NamedKey::AltGraph => Some(sym::ISO_LEVEL3_SHIFT),
         NamedKey::SuperLeft => Some(sym::SUPER_L),
         NamedKey::SuperRight => Some(sym::SUPER_R),
-        NamedKey::Function(n) if n >= 1 && n <= 12 => Some(sym::F1 + (n as u32 - 1)),
+        NamedKey::Function(n) if n >= 1 && n <= 24 => Some(sym::F1 + (n as u32 - 1)),
         NamedKey::NumpadEnter => Some(sym::KP_ENTER),
         NamedKey::NumpadDigit(d) if d <= 9 => Some(sym::KP_0 + d as u32),
         NamedKey::Function(_) | NamedKey::NumpadDigit(_) => None,
@@ -289,6 +355,20 @@ pub const fn named_key_to_keysym(key: NamedKey) -> Option<u32> {
         NamedKey::NumpadMultiply => Some(sym::KP_MULTIPLY),
         NamedKey::NumpadDivide => Some(sym::KP_DIVIDE),
         NamedKey::NumpadDecimal => Some(sym::KP_DECIMAL),
+        NamedKey::AudioVolumeDown => Some(sym::XF86_AUDIO_LOWER_VOLUME),
+        NamedKey::AudioVolumeUp => Some(sym::XF86_AUDIO_RAISE_VOLUME),
+        NamedKey::AudioVolumeMute => Some(sym::XF86_AUDIO_MUTE),
+        NamedKey::MediaPlayPause => Some(sym::XF86_AUDIO_PLAY),
+        NamedKey::MediaPause => Some(sym::XF86_AUDIO_PAUSE),
+        NamedKey::MediaStop => Some(sym::XF86_AUDIO_STOP),
+        NamedKey::MediaTrackPrevious => Some(sym::XF86_AUDIO_PREV),
+        NamedKey::MediaTrackNext => Some(sym::XF86_AUDIO_NEXT),
+        NamedKey::Convert => Some(sym::HENKAN),
+        NamedKey::NonConvert => Some(sym::MUHENKAN),
+        NamedKey::KanaMode => Some(sym::HIRAGANA_KATAKANA),
+        NamedKey::KanjiMode => Some(sym::KANJI),
+        NamedKey::ZenkakuHankaku => Some(sym::ZENKAKU_HANKAKU),
+        NamedKey::Eisu => Some(sym::EISU_TOGGLE),
     }
 }
 

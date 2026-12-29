@@ -19,10 +19,10 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{AuthConfig, ServerIdentity};
-use crate::capture::{CaptureBackendKind, ScreenCapturer, create_default_capturer};
+use crate::capture::{ScreenCapturer, create_default_capturer};
 use crate::cloud_inbound::CodeConnectRegistry;
 use crate::connection::{
-    ConnectionContext, FrameUpdate, ServerEvent, SidebandEvent, run_server_connection,
+    ConnectionContext, CursorUpdate, FrameUpdate, ServerEvent, SidebandEvent, run_server_connection,
 };
 use crate::error::ServerError;
 use crate::host_clipboard::{self, HostClipboard, OsClipboard};
@@ -48,6 +48,8 @@ pub struct ServerConfig {
     pub disconnect_others_on_non_shared: bool,
     /// Target screen capture polling interval (default ~33 ms / ~30 FPS, 16 ms for 60 FPS).
     pub capture_interval: Duration,
+    /// Optional 0-based display index to share (default `None` = primary/platform default).
+    pub monitor_index: Option<usize>,
     /// Server authentication & transport encryption policy (`VeNCrypt` TLS 1.3 + RA256 default).
     pub auth: AuthConfig,
     /// Privacy Mode settings (physical monitor blanking + local input lock).
@@ -91,6 +93,7 @@ impl Default for ServerConfig {
             max_viewers: 4,
             disconnect_others_on_non_shared: true,
             capture_interval: Duration::from_millis(25),
+            monitor_index: None,
             auth: AuthConfig::default(),
             privacy: PrivacyConfig::default(),
             rsa_bits: 2048,
@@ -174,6 +177,7 @@ struct ServerRuntime {
     input: Arc<InputHub>,
     host_clipboard: Option<std_mpsc::Sender<String>>,
     frame_rx: watch::Receiver<Option<FrameUpdate>>,
+    cursor_rx: watch::Receiver<Option<CursorUpdate>>,
     sideband_tx: broadcast::Sender<SidebandEvent>,
     events_tx: mpsc::Sender<ServerEvent>,
     privacy: Arc<PrivacyController>,
@@ -225,6 +229,7 @@ impl ServerRuntime {
                 input: Arc::clone(&rt.input),
                 host_clipboard: rt.host_clipboard.clone(),
                 frame_rx: rt.frame_rx.clone(),
+                cursor_rx: rt.cursor_rx.clone(),
                 sideband_tx: rt.sideband_tx.clone(),
                 disconnect_others_on_non_shared: rt.config.disconnect_others_on_non_shared,
                 server_cancel: rt.cancel.clone(),
@@ -328,6 +333,7 @@ impl CaptureErrors {
 fn spawn_capture_pump(
     mut capturer: Box<dyn ScreenCapturer>,
     frame_tx: watch::Sender<Option<FrameUpdate>>,
+    cursor_tx: watch::Sender<Option<CursorUpdate>>,
     viewers: Arc<AtomicUsize>,
     interval: Duration,
     cancel: CancellationToken,
@@ -336,24 +342,28 @@ fn spawn_capture_pump(
         .name("rfb-server-capture".to_owned())
         .spawn(move || {
             let _guard = cancel.clone().drop_guard();
-            let suspend = capturer.backend_kind() == CaptureBackendKind::LinuxPipeWire;
             let mut active = true;
+            let mut force_next = false;
             let mut sequence = 0u64;
+            let mut cursor_seq = 0u64;
             let mut errors = CaptureErrors::default();
             while !cancel.is_cancelled() {
                 let needed = viewers.load(Ordering::Relaxed) > 0;
                 if active != needed {
-                    if suspend && !needed {
-                        // Never serve an old desktop snapshot to a later viewer.
+                    if needed {
+                        force_next = true;
+                    } else {
+                        // Never serve a pre-idle desktop snapshot to a later viewer on any backend.
                         let _ = frame_tx.send(None);
                     }
                     capturer.set_active(needed);
                     active = needed;
                 }
                 if active {
-                    match capturer.capture_frame(false) {
+                    match capturer.capture_frame(force_next) {
                         Ok(Some(frame)) => {
                             errors.recovered();
+                            force_next = false;
                             sequence = sequence.wrapping_add(1);
                             if frame_tx.send(Some((sequence, Arc::new(frame)))).is_err() {
                                 break;
@@ -364,6 +374,10 @@ fn spawn_capture_pump(
                             errors.report(&err, Instant::now());
                             std::thread::sleep(CaptureErrors::PAUSE);
                         }
+                    }
+                    if let Some(cursor) = capturer.take_cursor_shape() {
+                        cursor_seq = cursor_seq.wrapping_add(1);
+                        let _ = cursor_tx.send(Some((cursor_seq, Arc::new(cursor))));
                     }
                 }
                 std::thread::sleep(interval);
@@ -453,11 +467,17 @@ impl RfbServer {
         .map_err(|err| ServerError::Tls(err.to_string()))??;
         let identity = Arc::new(identity);
 
+        if config.monitor_index.is_some() {
+            capturer.select_monitor(config.monitor_index)?;
+        }
+
         // Capture initial frame so `ServerInit` always has valid geometry.
         let initial_frame = capturer.capture_frame(true)?.ok_or_else(|| {
             ServerError::Capture("initial screen capture returned empty frame".into())
         })?;
+        let initial_cursor = capturer.take_cursor_shape().map(|c| (0u64, Arc::new(c)));
         let (frame_tx, frame_rx) = watch::channel(Some((0u64, Arc::new(initial_frame))));
+        let (cursor_tx, cursor_rx) = watch::channel(initial_cursor);
 
         let listener = TcpListener::bind(&config.bind_addr).await?;
         let local_addr = listener.local_addr()?;
@@ -477,6 +497,7 @@ impl RfbServer {
         spawn_capture_pump(
             capturer,
             frame_tx,
+            cursor_tx,
             Arc::clone(&active_viewers),
             config.capture_interval,
             cancel.clone(),
@@ -506,6 +527,7 @@ impl RfbServer {
             input: Arc::new(InputHub::new(injector)),
             host_clipboard,
             frame_rx,
+            cursor_rx,
             sideband_tx,
             events_tx,
             privacy: Arc::clone(&privacy),
@@ -561,7 +583,11 @@ fn spawn_accept_loop(
                             );
                         }
                         Err(err) => {
-                            tracing::warn!(target: "RfbServer", %err, "TCP accept error");
+                            tracing::warn!(target: "RfbServer", %err, "TCP accept error; backing off");
+                            tokio::select! {
+                                () = cancel.cancelled() => break,
+                                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                            }
                         }
                     }
                 }

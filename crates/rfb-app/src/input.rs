@@ -503,12 +503,33 @@ pub const fn physical_key_to_xt_scancode(physical: PhysicalKey) -> Option<u32> {
         KeyCode::IntlBackslash => 0x56,
         KeyCode::F11 => 0x57,
         KeyCode::F12 => 0x58,
+        // F13..F24 (standard QEMU/RFB AT Set 1 extended scancodes)
+        KeyCode::F13 => 0x64,
+        KeyCode::F14 => 0x65,
+        KeyCode::F15 => 0x66,
+        KeyCode::F16 => 0x67,
+        KeyCode::F17 => 0x68,
+        KeyCode::F18 => 0x69,
+        KeyCode::F19 => 0x6A,
+        KeyCode::F20 => 0x6B,
+        KeyCode::F21 => 0x6C,
+        KeyCode::F22 => 0x6D,
+        KeyCode::F23 => 0x6E,
+        KeyCode::F24 => 0x76,
+        // Japanese / international physical keys (Set 1)
+        KeyCode::KanaMode => 0x70,
+        KeyCode::IntlRo => 0x73,
+        KeyCode::Convert => 0x79,
+        KeyCode::NonConvert => 0x7B,
+        KeyCode::IntlYen => 0x7D,
         // 0xE0-prefixed extended XT scancodes encoded as `0x80 | code`
         KeyCode::NumpadEnter => 0x9C,
         KeyCode::ControlRight => 0x9D,
         KeyCode::NumpadDivide => 0xB5,
         KeyCode::PrintScreen => 0xB7,
         KeyCode::AltRight => 0xB8,
+        // QEMU RFB extended Pause/Break scancode
+        KeyCode::Pause => 0xC6,
         KeyCode::Home => 0xC7,
         KeyCode::ArrowUp => 0xC8,
         KeyCode::PageUp => 0xC9,
@@ -522,9 +543,97 @@ pub const fn physical_key_to_xt_scancode(physical: PhysicalKey) -> Option<u32> {
         KeyCode::SuperLeft => 0xDB,
         KeyCode::SuperRight => 0xDC,
         KeyCode::ContextMenu => 0xDD,
+        // Media keys (0xE0-prefixed Set 1 -> 0x80 | code)
+        KeyCode::MediaTrackPrevious => 0x90,
+        KeyCode::MediaTrackNext => 0x99,
+        KeyCode::AudioVolumeMute => 0xA0,
+        KeyCode::MediaPlayPause => 0xA2,
+        KeyCode::MediaStop => 0xA4,
+        KeyCode::AudioVolumeDown => 0xAE,
+        KeyCode::AudioVolumeUp => 0xB0,
         _ => return None,
     };
     Some(sc)
+}
+
+/// Fractional scroll wheel accumulator converting smooth touchpad `PixelDelta` and
+/// multi-line `LineDelta` events into proportional discrete RFB wheel button pulses.
+#[derive(Debug, Default, Clone)]
+pub struct ScrollAccumulator {
+    accum_x: f32,
+    accum_y: f32,
+}
+
+impl ScrollAccumulator {
+    /// Touchpad pixels equivalent to one discrete RFB wheel notch.
+    const PIXELS_PER_STEP: f32 = 40.0;
+    /// Maximum discrete wheel steps emitted from a single event (prevents event storms).
+    const MAX_STEPS_PER_EVENT: usize = 12;
+
+    /// Resets accumulated fractional remainder (call on focus loss or reconnect).
+    pub const fn reset(&mut self) {
+        self.accum_x = 0.0;
+        self.accum_y = 0.0;
+    }
+
+    /// Consumes a `winit::event::MouseScrollDelta` and returns the ordered list of RFB wheel
+    /// button bit pulses to send (`WHEEL_UP`, `WHEEL_DOWN`, `WHEEL_LEFT`, `WHEEL_RIGHT`).
+    pub fn push(&mut self, delta: MouseScrollDelta) -> Vec<u8> {
+        let (dx, dy) = match delta {
+            MouseScrollDelta::LineDelta(x, y) => (x, y),
+            MouseScrollDelta::PixelDelta(pos) =>
+            {
+                #[allow(clippy::cast_possible_truncation)]
+                (
+                    (pos.x as f32) / Self::PIXELS_PER_STEP,
+                    (pos.y as f32) / Self::PIXELS_PER_STEP,
+                )
+            }
+        };
+
+        // Reset residual remainder if scroll direction reversed so response stays crisp.
+        if (dx > 0.0 && self.accum_x < 0.0) || (dx < 0.0 && self.accum_x > 0.0) {
+            self.accum_x = 0.0;
+        }
+        if (dy > 0.0 && self.accum_y < 0.0) || (dy < 0.0 && self.accum_y > 0.0) {
+            self.accum_y = 0.0;
+        }
+
+        self.accum_x += dx;
+        self.accum_y += dy;
+
+        let mut pulses = Vec::new();
+
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let v_steps = (self.accum_y.abs().floor() as usize).min(Self::MAX_STEPS_PER_EVENT);
+        if v_steps > 0 {
+            let v_steps_f = f32::from(u8::try_from(v_steps).unwrap_or(u8::MAX));
+            let bit = if self.accum_y > 0.0 {
+                self.accum_y -= v_steps_f;
+                pointer_buttons::WHEEL_UP
+            } else {
+                self.accum_y += v_steps_f;
+                pointer_buttons::WHEEL_DOWN
+            };
+            pulses.extend(std::iter::repeat_n(bit, v_steps));
+        }
+
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let h_steps = (self.accum_x.abs().floor() as usize).min(Self::MAX_STEPS_PER_EVENT);
+        if h_steps > 0 {
+            let h_steps_f = f32::from(u8::try_from(h_steps).unwrap_or(u8::MAX));
+            let bit = if self.accum_x < 0.0 {
+                self.accum_x += h_steps_f;
+                pointer_buttons::WHEEL_LEFT
+            } else {
+                self.accum_x -= h_steps_f;
+                pointer_buttons::WHEEL_RIGHT
+            };
+            pulses.extend(std::iter::repeat_n(bit, h_steps));
+        }
+
+        pulses
+    }
 }
 
 /// Converts a `winit::event::MouseScrollDelta` into `(vertical_bit, horizontal_bit)` pulses.
@@ -532,6 +641,7 @@ pub const fn physical_key_to_xt_scancode(physical: PhysicalKey) -> Option<u32> {
 /// RFB encodes mouse wheel steps as momentary button presses (bit 3=up, 4=down, 5=left, 6=right)
 /// immediately followed by a release.
 #[must_use]
+#[allow(dead_code)]
 pub fn scroll_delta_bits(delta: MouseScrollDelta) -> (Option<u8>, Option<u8>) {
     let (dx, dy) = match delta {
         MouseScrollDelta::LineDelta(x, y) => (x, y),
@@ -754,6 +864,37 @@ const fn map_winit_named(named: WinitNamedKey, location: KeyLocation) -> Option<
         WinitNamedKey::F10 => Some(NamedKey::Function(10)),
         WinitNamedKey::F11 => Some(NamedKey::Function(11)),
         WinitNamedKey::F12 => Some(NamedKey::Function(12)),
+        WinitNamedKey::F13 => Some(NamedKey::Function(13)),
+        WinitNamedKey::F14 => Some(NamedKey::Function(14)),
+        WinitNamedKey::F15 => Some(NamedKey::Function(15)),
+        WinitNamedKey::F16 => Some(NamedKey::Function(16)),
+        WinitNamedKey::F17 => Some(NamedKey::Function(17)),
+        WinitNamedKey::F18 => Some(NamedKey::Function(18)),
+        WinitNamedKey::F19 => Some(NamedKey::Function(19)),
+        WinitNamedKey::F20 => Some(NamedKey::Function(20)),
+        WinitNamedKey::F21 => Some(NamedKey::Function(21)),
+        WinitNamedKey::F22 => Some(NamedKey::Function(22)),
+        WinitNamedKey::F23 => Some(NamedKey::Function(23)),
+        WinitNamedKey::F24 => Some(NamedKey::Function(24)),
+        WinitNamedKey::AudioVolumeDown => Some(NamedKey::AudioVolumeDown),
+        WinitNamedKey::AudioVolumeUp => Some(NamedKey::AudioVolumeUp),
+        WinitNamedKey::AudioVolumeMute => Some(NamedKey::AudioVolumeMute),
+        WinitNamedKey::MediaPlayPause | WinitNamedKey::MediaPlay => Some(NamedKey::MediaPlayPause),
+        WinitNamedKey::MediaPause => Some(NamedKey::MediaPause),
+        WinitNamedKey::MediaStop => Some(NamedKey::MediaStop),
+        WinitNamedKey::MediaTrackPrevious => Some(NamedKey::MediaTrackPrevious),
+        WinitNamedKey::MediaTrackNext => Some(NamedKey::MediaTrackNext),
+        WinitNamedKey::Convert => Some(NamedKey::Convert),
+        WinitNamedKey::NonConvert => Some(NamedKey::NonConvert),
+        WinitNamedKey::KanaMode
+        | WinitNamedKey::Hiragana
+        | WinitNamedKey::Katakana
+        | WinitNamedKey::HiraganaKatakana => Some(NamedKey::KanaMode),
+        WinitNamedKey::KanjiMode => Some(NamedKey::KanjiMode),
+        WinitNamedKey::ZenkakuHankaku | WinitNamedKey::Hankaku | WinitNamedKey::Zenkaku => {
+            Some(NamedKey::ZenkakuHankaku)
+        }
+        WinitNamedKey::Eisu => Some(NamedKey::Eisu),
         _ => None,
     }
 }

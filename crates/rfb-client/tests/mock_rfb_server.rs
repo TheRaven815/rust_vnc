@@ -139,7 +139,8 @@ async fn read_client_msg<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Resul
             )));
         }
     }
-    ClientMessage::decode(&mut raw.freeze()).map_err(|e| std::io::Error::other(e.to_string()))
+    ClientMessage::decode_with_extended_pointer(&mut raw.freeze(), true)
+        .map_err(|e| std::io::Error::other(e.to_string()))
 }
 
 async fn run_mock_rfb38_server(

@@ -3,10 +3,13 @@
 
 use std::fmt::{self, Write as _};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rfb_core::RfbError;
+use rustls::pki_types::ServerName;
+use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
 
 use crate::buffered::BufferedStream;
@@ -42,7 +45,7 @@ pub enum ProxyConfig {
     Direct,
     /// Auto-detect from system environment (`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`).
     System,
-    /// Explicit HTTP `CONNECT` proxy server.
+    /// Explicit HTTP(S) `CONNECT` proxy server.
     HttpConnect {
         /// Proxy hostname or IP.
         host: String,
@@ -50,6 +53,8 @@ pub enum ProxyConfig {
         port: u16,
         /// Optional HTTP Basic authentication credentials.
         auth: Option<ProxyAuth>,
+        /// Connect to the proxy over TLS (`https://` proxy URL).
+        tls: bool,
     },
     /// Explicit `SOCKS5` proxy server (RFC 1928 / RFC 1929).
     Socks5 {
@@ -87,8 +92,8 @@ impl ProxyConfig {
             let (u, p) = userinfo.split_once(':').unwrap_or((userinfo, ""));
             (
                 Some(ProxyAuth {
-                    username: u.to_owned(),
-                    password: Zeroizing::new(p.to_owned()),
+                    username: percent_decode(u),
+                    password: Zeroizing::new(percent_decode(p)),
                 }),
                 hp,
             )
@@ -97,8 +102,10 @@ impl ProxyConfig {
         };
 
         let host_port = host_port.trim_end_matches('/');
-        let default_port = match scheme.to_ascii_lowercase().as_str() {
-            "http" | "https" => 8080,
+        let scheme_lower = scheme.to_ascii_lowercase();
+        let default_port = match scheme_lower.as_str() {
+            "http" => 8080,
+            "https" => 443,
             "socks5" | "socks5h" => 1080,
             other => {
                 return Err(RfbError::ProtocolViolation(format!(
@@ -108,8 +115,19 @@ impl ProxyConfig {
         };
 
         let (host, port) = parse_proxy_host_port(host_port, default_port)?;
-        match scheme.to_ascii_lowercase().as_str() {
-            "http" | "https" => Ok(Self::HttpConnect { host, port, auth }),
+        match scheme_lower.as_str() {
+            "http" => Ok(Self::HttpConnect {
+                host,
+                port,
+                auth,
+                tls: false,
+            }),
+            "https" => Ok(Self::HttpConnect {
+                host,
+                port,
+                auth,
+                tls: true,
+            }),
             "socks5" | "socks5h" => Ok(Self::Socks5 { host, port, auth }),
             _ => unreachable!("scheme validated above"),
         }
@@ -122,6 +140,48 @@ impl ProxyConfig {
             Self::System => detect_system_proxy(target_host),
             other => other.clone(),
         }
+    }
+
+    /// Async-safe version of [`Self::resolve_for_target`] that offloads blocking OS WPAD/PAC
+    /// lookups to Tokio's blocking thread pool.
+    pub async fn resolve_for_target_async(&self, target_host: &str) -> Self {
+        match self {
+            Self::System => {
+                let host = target_host.to_owned();
+                tokio::task::spawn_blocking(move || detect_system_proxy(&host))
+                    .await
+                    .unwrap_or(Self::Direct)
+            }
+            other => other.clone(),
+        }
+    }
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -225,12 +285,19 @@ pub fn parse_winhttp_proxy_list(raw: &str) -> Option<ProxyConfig> {
             continue;
         }
 
-        // PAC directive syntax: "PROXY host:port" / "SOCKS5 host:port" / "SOCKS host:port"
+        // PAC directive syntax: "PROXY host:port" / "HTTPS host:port" / "SOCKS5 host:port"
+        if let Some(rest) = entry
+            .strip_prefix("HTTPS ")
+            .or_else(|| entry.strip_prefix("https "))
+        {
+            if let Ok(cfg) = ProxyConfig::parse_setting(&format!("https://{}", rest.trim())) {
+                secure_proxy.get_or_insert(cfg);
+            }
+            continue;
+        }
         if let Some(rest) = entry
             .strip_prefix("PROXY ")
             .or_else(|| entry.strip_prefix("proxy "))
-            .or_else(|| entry.strip_prefix("HTTPS "))
-            .or_else(|| entry.strip_prefix("https "))
         {
             if let Ok(cfg) = ProxyConfig::parse_setting(&format!("http://{}", rest.trim())) {
                 secure_proxy.get_or_insert(cfg);
@@ -365,15 +432,21 @@ pub async fn connect_via_proxy(
     tcp_cfg: &TcpConfig,
     proxy_cfg: &ProxyConfig,
 ) -> Result<(BoxedStream, SocketAddr), RfbError> {
-    match proxy_cfg.resolve_for_target(target_host) {
+    match proxy_cfg.resolve_for_target_async(target_host).await {
         ProxyConfig::Direct | ProxyConfig::System => {
             connect_tcp(target_host, target_port, tcp_cfg).await
         }
-        ProxyConfig::HttpConnect { host, port, auth } => {
+        ProxyConfig::HttpConnect {
+            host,
+            port,
+            auth,
+            tls,
+        } => {
             connect_http_proxy(
                 &host,
                 port,
                 auth.as_ref(),
+                tls,
                 target_host,
                 target_port,
                 tcp_cfg,
@@ -398,12 +471,38 @@ async fn connect_http_proxy(
     proxy_host: &str,
     proxy_port: u16,
     auth: Option<&ProxyAuth>,
+    use_tls: bool,
     target_host: &str,
     target_port: u16,
     tcp_cfg: &TcpConfig,
 ) -> Result<(BoxedStream, SocketAddr), RfbError> {
     let (raw_stream, proxy_addr) = connect_tcp(proxy_host, proxy_port, tcp_cfg).await?;
-    let mut stream = BufferedStream::new(raw_stream)
+    let transport_stream = if use_tls {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| RfbError::ProtocolViolation(format!("proxy TLS init failed: {e}")))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let server_name = ServerName::try_from(proxy_host.to_owned()).map_err(|_| {
+            RfbError::ProtocolViolation(format!("invalid HTTPS proxy host '{proxy_host}'"))
+        })?;
+        let connector = TlsConnector::from(Arc::new(tls_cfg));
+        let tls = tokio::time::timeout(
+            tcp_cfg.connect_timeout,
+            connector.connect(server_name, raw_stream),
+        )
+        .await
+        .map_err(|_| RfbError::Timeout)?
+        .map_err(RfbError::Io)?;
+        BoxedStream::new(tls, "https-proxy-tls")
+    } else {
+        raw_stream
+    };
+    let mut stream = BufferedStream::new(transport_stream)
         .with_timeouts(Some(tcp_cfg.connect_timeout), Some(tcp_cfg.connect_timeout));
 
     let authority = if target_host.contains(':') && !target_host.starts_with('[') {

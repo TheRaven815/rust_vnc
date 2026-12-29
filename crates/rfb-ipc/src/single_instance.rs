@@ -5,14 +5,18 @@
 //! double-clicking a `.vnc` file or clicking a `rustvnc://` link, it authenticates over
 //! loopback, forwards the target payload to the already-running desktop window, and exits.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
+
+/// Maximum bytes read for a single incoming single-instance wakeup line.
+const MAX_IPC_LINE_BYTES: u64 = 16_384;
 
 /// On-disk descriptor pointing secondary instances to the active primary instance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,11 +33,13 @@ struct WakeupEnvelope {
     target: String,
 }
 
-/// Running primary-instance IPC listener handle (removes descriptor file on drop).
+/// Running primary-instance IPC listener handle (removes descriptor file on drop only if it
+/// still belongs to this instance).
 #[derive(Debug)]
 pub struct SingleInstanceGuard {
     descriptor_path: PathBuf,
     port: u16,
+    token: String,
 }
 
 impl SingleInstanceGuard {
@@ -46,8 +52,65 @@ impl SingleInstanceGuard {
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.descriptor_path);
+        // Never remove a descriptor written by a different live primary instance.
+        if let Ok(raw) = std::fs::read_to_string(&self.descriptor_path)
+            && let Ok(desc) = serde_json::from_str::<InstanceDescriptor>(&raw)
+            && constant_time_str_eq(&desc.token, &self.token)
+        {
+            let _ = std::fs::remove_file(&self.descriptor_path);
+        }
     }
+}
+
+async fn is_primary_alive(descriptor_path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(descriptor_path) else {
+        return false;
+    };
+    let Ok(desc) = serde_json::from_str::<InstanceDescriptor>(&raw) else {
+        return false;
+    };
+    let addr = format!("127.0.0.1:{}", desc.port);
+    matches!(
+        tokio::time::timeout(Duration::from_millis(250), TcpStream::connect(&addr)).await,
+        Ok(Ok(_))
+    )
+}
+
+fn write_descriptor_private(path: &Path, json: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(json.as_bytes())?;
+        f.flush()
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)?;
+        f.write_all(json.as_bytes())?;
+        f.flush()
+    }
+}
+
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// Attempts to forward `target` (e.g., `rustvnc://...` or path to `.vnc`) to an already-running
@@ -98,6 +161,13 @@ pub async fn start_primary_instance(
     if let Some(parent) = descriptor_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    // Do not clobber an already-running primary instance's descriptor.
+    if is_primary_alive(&descriptor_path).await {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "a primary RustVNC instance is already listening",
+        ));
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
 
@@ -112,9 +182,10 @@ pub async fn start_primary_instance(
     };
     let json = serde_json::to_string(&desc)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(&descriptor_path, json)?;
+    write_descriptor_private(&descriptor_path, &json)?;
 
     let (tx, rx) = mpsc::channel::<String>(32);
+    let guard_token = token.clone();
     tokio::spawn(async move {
         loop {
             let Ok((stream, _peer)) = listener.accept().await else {
@@ -132,31 +203,37 @@ pub async fn start_primary_instance(
         SingleInstanceGuard {
             descriptor_path,
             port,
+            token: guard_token,
         },
         rx,
     ))
 }
 
-async fn handle_wakeup_client(stream: TcpStream, expected_token: &str, tx: &mpsc::Sender<String>) {
-    let mut reader = BufReader::new(stream);
+async fn handle_wakeup_client(
+    mut stream: TcpStream,
+    expected_token: &str,
+    tx: &mpsc::Sender<String>,
+) {
+    let mut reader = BufReader::new((&mut stream).take(MAX_IPC_LINE_BYTES + 1));
     let mut line = String::new();
     let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await
     else {
         return;
     };
-    if n == 0 || line.len() > 16_384 {
+    let max_len = usize::try_from(MAX_IPC_LINE_BYTES).unwrap_or(16_384);
+    if n == 0 || line.len() > max_len {
         return;
     }
     let Ok(env) = serde_json::from_str::<WakeupEnvelope>(line.trim()) else {
         return;
     };
-    if env.token != expected_token {
+    if !constant_time_str_eq(&env.token, expected_token) {
         return;
     }
+    drop(reader);
     if tx.send(env.target).await.is_ok() {
-        let mut inner = reader.into_inner();
-        let _ = inner.write_all(b"OK\n").await;
-        let _ = inner.flush().await;
+        let _ = stream.write_all(b"OK\n").await;
+        let _ = stream.flush().await;
     }
 }
 
@@ -176,6 +253,10 @@ mod tests {
         // Start primary
         let (guard, mut rx) = start_primary_instance(desc.clone()).await?;
         assert!(guard.port() > 0);
+
+        // Secondary refuses to overwrite live primary descriptor
+        let dup = start_primary_instance(desc.clone()).await;
+        assert!(dup.is_err());
 
         // Secondary forwards URI
         assert!(try_forward_to_primary(&desc, "rustvnc://192.0.2.10:5900").await?);

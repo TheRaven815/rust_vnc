@@ -126,42 +126,127 @@ fn parse_vnc_port_or_display(s: &str) -> Result<u16, RfbError> {
     }
 }
 
-/// Connects to `host:port` using dual-stack DNS resolution with `TCP_NODELAY`,
-/// TCP keepalive, and timeout enforcement.
+/// Interleaves IPv6 and IPv4 addresses per RFC 8305 (Happy Eyeballs) so a blackholed address
+/// family never blocks the alternate family for a full connect timeout.
+fn interleave_dual_stack(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut v6 = Vec::new();
+    let mut v4 = Vec::new();
+    for addr in addrs {
+        if addr.is_ipv6() {
+            v6.push(addr);
+        } else {
+            v4.push(addr);
+        }
+    }
+    let mut out = Vec::with_capacity(v6.len() + v4.len());
+    let (mut i6, mut i4) = (v6.into_iter(), v4.into_iter());
+    loop {
+        let a = i6.next();
+        let b = i4.next();
+        if a.is_none() && b.is_none() {
+            break;
+        }
+        if let Some(addr) = a {
+            out.push(addr);
+        }
+        if let Some(addr) = b {
+            out.push(addr);
+        }
+    }
+    out
+}
+
+/// Connects to `host:port` using RFC 8305 Happy Eyeballs (staggered parallel IPv6/IPv4 attempts)
+/// with `TCP_NODELAY`, TCP keepalive, and timeout enforcement.
 pub async fn connect_tcp(
     host: &str,
     port: u16,
     config: &TcpConfig,
 ) -> Result<(BoxedStream, SocketAddr), RfbError> {
-    let addrs: Vec<SocketAddr> = timeout(config.connect_timeout, lookup_host((host, port)))
+    const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+
+    let raw_addrs: Vec<SocketAddr> = timeout(config.connect_timeout, lookup_host((host, port)))
         .await
         .map_err(|_| RfbError::Timeout)?
         .map_err(RfbError::Io)?
         .collect();
 
-    if addrs.is_empty() {
+    if raw_addrs.is_empty() {
         return Err(RfbError::Io(std::io::Error::new(
             std::io::ErrorKind::AddrNotAvailable,
             format!("DNS lookup for {host}:{port} returned no addresses"),
         )));
     }
 
+    let addrs = interleave_dual_stack(raw_addrs);
+    if addrs.len() == 1 {
+        let addr = addrs[0];
+        let stream = timeout(config.connect_timeout, TcpStream::connect(addr))
+            .await
+            .map_err(|_| RfbError::Timeout)?
+            .map_err(RfbError::Io)?;
+        configure_socket(&stream, config)?;
+        tracing::info!(target: "TcpTransport", %addr, nodelay = config.nodelay, "TCP connected");
+        return Ok((BoxedStream::new(stream, "tcp"), addr));
+    }
+
+    let mut join_set = tokio::task::JoinSet::new();
+    let mut next_idx = 0usize;
     let mut last_err = None;
-    for addr in addrs {
-        tracing::debug!(target: "TcpTransport", %addr, "Attempting TCP connection");
-        match timeout(config.connect_timeout, TcpStream::connect(addr)).await {
-            Ok(Ok(stream)) => {
+    let per_attempt_timeout = config.connect_timeout;
+
+    // Launch the first attempt immediately, then stagger subsequent attempts by 250ms
+    // (or immediately when an in-flight attempt fails).
+    let spawn_next = |set: &mut tokio::task::JoinSet<(SocketAddr, Result<TcpStream, RfbError>)>,
+                      idx: &mut usize| {
+        if let Some(&addr) = addrs.get(*idx) {
+            *idx += 1;
+            tracing::debug!(target: "TcpTransport", %addr, "Attempting TCP connection");
+            set.spawn(async move {
+                let res = match timeout(per_attempt_timeout, TcpStream::connect(addr)).await {
+                    Ok(Ok(stream)) => Ok(stream),
+                    Ok(Err(err)) => Err(RfbError::Io(err)),
+                    Err(_) => Err(RfbError::Timeout),
+                };
+                (addr, res)
+            });
+            true
+        } else {
+            false
+        }
+    };
+
+    spawn_next(&mut join_set, &mut next_idx);
+
+    while !join_set.is_empty() {
+        if next_idx < addrs.len() {
+            tokio::select! {
+                res = join_set.join_next() => {
+                    if let Some(Ok((addr, Ok(stream)))) = res {
+                        join_set.abort_all();
+                        configure_socket(&stream, config)?;
+                        tracing::info!(target: "TcpTransport", %addr, nodelay = config.nodelay, "TCP connected");
+                        return Ok((BoxedStream::new(stream, "tcp"), addr));
+                    } else if let Some(Ok((addr, Err(err)))) = res {
+                        tracing::debug!(target: "TcpTransport", %addr, %err, "TCP connect attempt failed");
+                        last_err = Some(err);
+                        // Immediately launch the next address without waiting for the stagger delay.
+                        spawn_next(&mut join_set, &mut next_idx);
+                    }
+                }
+                () = tokio::time::sleep(HAPPY_EYEBALLS_DELAY) => {
+                    spawn_next(&mut join_set, &mut next_idx);
+                }
+            }
+        } else if let Some(res) = join_set.join_next().await {
+            if let Ok((addr, Ok(stream))) = res {
+                join_set.abort_all();
                 configure_socket(&stream, config)?;
                 tracing::info!(target: "TcpTransport", %addr, nodelay = config.nodelay, "TCP connected");
                 return Ok((BoxedStream::new(stream, "tcp"), addr));
-            }
-            Ok(Err(err)) => {
+            } else if let Ok((addr, Err(err))) = res {
                 tracing::debug!(target: "TcpTransport", %addr, %err, "TCP connect attempt failed");
-                last_err = Some(RfbError::Io(err));
-            }
-            Err(_) => {
-                tracing::debug!(target: "TcpTransport", %addr, "TCP connect attempt timed out");
-                last_err = Some(RfbError::Timeout);
+                last_err = Some(err);
             }
         }
     }

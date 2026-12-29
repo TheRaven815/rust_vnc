@@ -40,7 +40,7 @@ use rfb_core::branding;
 use rfb_crypto::EncryptionLevel;
 use rfb_hardening::{HardeningConfig, HardeningReport, apply_process_hardening};
 use rfb_ipc::logging::{MemoryLogBuffer, current_hostname, init_logging};
-use rfb_ipc::{parse_vnc_uri, try_forward_to_primary};
+use rfb_ipc::{parse_file_uri, parse_vnc_uri, try_forward_to_primary};
 use rfb_platform::ParentConsole;
 use viewer::{EncodingPreset, LaunchOptions};
 use zeroize::Zeroizing;
@@ -182,10 +182,10 @@ enum Command {
         #[arg(long, value_enum, default_value_t = EncodingArg::Auto)]
         encoding: EncodingArg,
     },
-    /// Listen for an incoming Reverse VNC server connection (default `0.0.0.0:5500`).
+    /// Listen for an incoming Reverse VNC server connection (default `127.0.0.1:5500`).
     Listen {
         /// Local bind address (`host:port`).
-        #[arg(long, default_value = "0.0.0.0:5500")]
+        #[arg(long, default_value = "127.0.0.1:5500")]
         bind: String,
         /// Optional username if the remote server requests `RA2`/`VeNCrypt` auth.
         #[arg(short = 'u', long, env = "VNC_USERNAME")]
@@ -625,7 +625,7 @@ fn run_info(log_buf: &MemoryLogBuffer, hardening_report: &HardeningReport) -> Ex
         println!("Vault path : {}", paths.vault_path().display());
     }
     let mut stdout = std::io::stdout().lock();
-    let _ = log_buf.replay_into(
+    let _ = log_buf.snapshot_into(
         &mut stdout,
         &current_hostname(),
         branding::APP_NAME,
@@ -685,7 +685,7 @@ fn run_diagnostics(
     let config_summary = reg.export_user_toml().unwrap_or_default();
 
     let mut log_bytes = Vec::new();
-    let _ = log_buf.replay_into(
+    let _ = log_buf.snapshot_into(
         &mut log_bytes,
         &current_hostname(),
         branding::APP_NAME,
@@ -940,7 +940,7 @@ fn run_open(
             opts.username = u;
         }
         if let Some(enc) = uri.encryption.as_deref().and_then(EncryptionLevel::parse) {
-            opts.encryption = enc;
+            opts.encryption = sanitize_cli_external_encryption(enc, "URI");
         }
         if let Some(vo) = uri.view_only {
             opts.view_only = vo;
@@ -949,7 +949,7 @@ fn run_open(
             opts.shared = sh;
         }
     } else {
-        let path = PathBuf::from(target);
+        let path = parse_file_uri(target).unwrap_or_else(|| PathBuf::from(target));
         if path.exists() {
             if let Err(err) = apply_vnc_file(&path, &mut opts) {
                 eprintln!("Failed to load .vnc file '{target}': {err}");
@@ -987,7 +987,7 @@ fn apply_vnc_file(path: &std::path::Path, opts: &mut LaunchOptions) -> Result<()
     if let Some(enc_str) = vnc.encryption.as_deref()
         && let Some(parsed) = EncryptionLevel::parse(enc_str)
     {
-        opts.encryption = parsed;
+        opts.encryption = sanitize_cli_external_encryption(parsed, ".vnc file");
     }
     if let Some(vo) = vnc.view_only {
         opts.view_only = vo;
@@ -996,6 +996,17 @@ fn apply_vnc_file(path: &std::path::Path, opts: &mut LaunchOptions) -> Result<()
         opts.shared = sh;
     }
     Ok(())
+}
+
+fn sanitize_cli_external_encryption(requested: EncryptionLevel, source: &str) -> EncryptionLevel {
+    if requested == EncryptionLevel::AlwaysOff {
+        eprintln!(
+            "WARNING: {source} requested Encryption=AlwaysOff; downgrading to PreferOff so interactive confirmation is required."
+        );
+        EncryptionLevel::PreferOff
+    } else {
+        requested
+    }
 }
 
 fn run_discover(timeout_secs: u64) -> ExitCode {

@@ -127,6 +127,19 @@ impl MemoryLogBuffer {
         guard.dropped_count
     }
 
+    /// Writes a non-destructive snapshot of all currently buffered entries into `writer`
+    /// without draining the ring buffer, so subsequent diagnostics exports still include them.
+    pub fn snapshot_into<W: io::Write>(
+        &self,
+        writer: &mut W,
+        host: &str,
+        process: &str,
+        pid: u32,
+    ) -> io::Result<usize> {
+        let entries = self.snapshot();
+        write_entries_into(&entries, writer, host, process, pid)
+    }
+
     /// Replays all buffered entries into `writer` using the `RealVNC`-compatible line format,
     /// draining the buffer afterward.
     pub fn replay_into<W: io::Write>(
@@ -137,39 +150,7 @@ impl MemoryLogBuffer {
         pid: u32,
     ) -> io::Result<usize> {
         let entries = self.drain_entries();
-        if entries.is_empty() {
-            return Ok(0);
-        }
-
-        let start_marker = LogEntry {
-            timestamp: OffsetDateTime::now_utc(),
-            level: Level::INFO,
-            target: "LogDestMem".to_owned(),
-            message: "Start replaying stored messages".to_owned(),
-        };
-        writeln!(
-            writer,
-            "{}",
-            format_log_entry(&start_marker, host, process, pid)
-        )?;
-
-        let count = entries.len();
-        for entry in &entries {
-            writeln!(writer, "{}", format_log_entry(entry, host, process, pid))?;
-        }
-
-        let end_marker = LogEntry {
-            timestamp: OffsetDateTime::now_utc(),
-            level: Level::INFO,
-            target: "LogDestMem".to_owned(),
-            message: "Finished replaying stored messages".to_owned(),
-        };
-        writeln!(
-            writer,
-            "{}",
-            format_log_entry(&end_marker, host, process, pid)
-        )?;
-        Ok(count)
+        write_entries_into(&entries, writer, host, process, pid)
     }
 
     /// Creates a [`tracing_subscriber::Layer`] that forwards all tracing events into this buffer.
@@ -179,6 +160,48 @@ impl MemoryLogBuffer {
             buffer: self.clone(),
         }
     }
+}
+
+fn write_entries_into<W: io::Write>(
+    entries: &[LogEntry],
+    writer: &mut W,
+    host: &str,
+    process: &str,
+    pid: u32,
+) -> io::Result<usize> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+
+    let start_marker = LogEntry {
+        timestamp: OffsetDateTime::now_utc(),
+        level: Level::INFO,
+        target: "LogDestMem".to_owned(),
+        message: "Start replaying stored messages".to_owned(),
+    };
+    writeln!(
+        writer,
+        "{}",
+        format_log_entry(&start_marker, host, process, pid)
+    )?;
+
+    let count = entries.len();
+    for entry in entries {
+        writeln!(writer, "{}", format_log_entry(entry, host, process, pid))?;
+    }
+
+    let end_marker = LogEntry {
+        timestamp: OffsetDateTime::now_utc(),
+        level: Level::INFO,
+        target: "LogDestMem".to_owned(),
+        message: "Finished replaying stored messages".to_owned(),
+    };
+    writeln!(
+        writer,
+        "{}",
+        format_log_entry(&end_marker, host, process, pid)
+    )?;
+    Ok(count)
 }
 
 /// A [`tracing_subscriber::Layer`] capturing structured events into a [`MemoryLogBuffer`].
