@@ -1105,7 +1105,7 @@ fn render_vault_header_and_timeout(
         }
         if ps.vault_busy {
             ui.add(egui::Spinner::new().size(14.0).color(pal.accent));
-            description(ui, pal, t(loc, "Anahtar türetiliyor…", "Deriving key…"));
+            description(ui, pal, t(loc, "İşleniyor…", "Working…"));
         }
     });
     ui.add_space(6.0);

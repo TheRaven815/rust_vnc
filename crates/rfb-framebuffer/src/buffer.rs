@@ -6,6 +6,10 @@ use crate::color::{ColorConverter, ColourMap, OutputPixelOrder};
 use crate::region::Region;
 
 /// Target framebuffer interface consumed by RFB decoders (`rfb-decode`).
+///
+/// Decoders draw one rectangle from the server in many small steps. The functions that write
+/// pixels therefore do not track damage; call [`Self::mark_dirty`] once for the whole rectangle.
+/// Only [`Self::copy_rect`], which is always a complete rectangle, does that itself.
 pub trait WritableFramebuffer: Send {
     /// Current framebuffer width in pixels.
     fn width(&self) -> u16;
@@ -32,7 +36,7 @@ pub trait WritableFramebuffer: Send {
     fn fill_rect(&mut self, rect: Rect, pixel: [u8; 4]) -> Result<(), RfbError>;
 
     /// Copies a rectangle of `(width, height)` from `(src_x, src_y)` to `(dst_x, dst_y)`
-    /// using overlap-safe `memmove` semantics.
+    /// using overlap-safe `memmove` semantics, and marks the destination as damaged.
     fn copy_rect(
         &mut self,
         src_x: u16,
@@ -219,7 +223,6 @@ impl WritableFramebuffer for FullFramePixelBuffer {
             self.converter
                 .convert_row(src_slice, dst_slice, &self.colour_map);
         }
-        self.dirty.add_rect(rect);
         Ok(())
     }
 
@@ -244,7 +247,6 @@ impl WritableFramebuffer for FullFramePixelBuffer {
             self.pixels
                 .copy_within(first_start..first_start + row_bytes, dst_start);
         }
-        self.dirty.add_rect(rect);
         Ok(())
     }
 

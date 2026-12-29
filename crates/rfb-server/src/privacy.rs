@@ -14,6 +14,7 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::capture::CapturedFrame;
+use crate::encoder::JpegTiles;
 use crate::rbac::ClientPermissions;
 
 /// Maximum accepted custom JPEG privacy curtain file size (16 MiB).
@@ -140,9 +141,10 @@ impl BlankablePixelBuffer {
                 height,
                 origin: (0, 0),
                 order,
-                pixels,
+                pixels: pixels.into(),
                 move_rects: Vec::new(),
                 dirty_rects: vec![Rect::new(0, 0, width, height)],
+                jpeg_tiles: JpegTiles::default(),
             };
         }
 
@@ -155,9 +157,10 @@ impl BlankablePixelBuffer {
             height,
             origin: (0, 0),
             order,
-            pixels,
+            pixels: pixels.into(),
             move_rects: Vec::new(),
             dirty_rects: vec![Rect::new(0, 0, width, height)],
+            jpeg_tiles: JpegTiles::default(),
         }
     }
 }

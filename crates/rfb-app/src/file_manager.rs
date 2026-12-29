@@ -3,8 +3,9 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 use rfb_client::{QueueSender, SessionInput};
 use rfb_core::file_transfer::{
@@ -12,25 +13,12 @@ use rfb_core::file_transfer::{
 };
 use rfb_core::{FT_ERROR_SIZE, FileTransferOp, RemoteFileEntry, ft_param};
 
-/// Chunk size for file upload packets (`64 KiB`).
-const UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
+pub use crate::disk::LocalFileEntry;
+use crate::disk::{DownloadWriter, UploadReader, UploadStep, list_directory};
 
 /// Uploads stop queueing while this many session inputs are waiting, so that they neither fill
 /// the memory nor delay keyboard and pointer input.
 const MAX_QUEUED_INPUTS: usize = 4;
-
-/// Local directory entry displayed in the left pane of the File Manager.
-#[derive(Debug, Clone)]
-pub struct LocalFileEntry {
-    /// Filename.
-    pub name: String,
-    /// Full path on local disk.
-    pub path: PathBuf,
-    /// `true` if directory.
-    pub is_dir: bool,
-    /// Size in bytes.
-    pub size: u64,
-}
 
 /// Direction of an active or completed file transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,21 +67,15 @@ pub struct TransferItem {
     pub status: TransferStatus,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UploadStage {
-    /// Waiting to send `rfbFileTransferOffer`.
-    PendingOffer,
-    /// `rfbFileTransferOffer` sent; waiting for `rfbFileAcceptHeader`.
-    AwaitingAccept,
-    /// Accepted by server; streaming `rfbFilePacket` chunks.
-    Streaming,
-}
-
-/// Source of an upload that still has packets to send.
+/// An upload that still has packets to send.
 #[derive(Debug)]
-struct UploadSource {
-    file: File,
-    stage: UploadStage,
+enum UploadSource {
+    /// Waiting to send `rfbFileTransferOffer`.
+    PendingOffer(File),
+    /// `rfbFileTransferOffer` sent; waiting for `rfbFileAcceptHeader`.
+    AwaitingAccept(File),
+    /// Accepted by server; streaming `rfbFilePacket` chunks.
+    Streaming(UploadReader),
 }
 
 impl TransferItem {
@@ -172,17 +154,18 @@ pub struct FileManagerState {
     next_transfer_id: u32,
     active_upload_id: Option<u32>,
     active_download_id: Option<u32>,
-    download_files: HashMap<u32, File>,
+    download_files: HashMap<u32, DownloadWriter>,
     upload_sources: HashMap<u32, UploadSource>,
     listing_buffer: Vec<RemoteFileEntry>,
     listing_in_progress: bool,
     needs_remote_refresh: bool,
+    local_listing: Option<Receiver<Vec<LocalFileEntry>>>,
 }
 
 impl Default for FileManagerState {
     fn default() -> Self {
         let local_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let mut s = Self {
+        Self {
             open: false,
             enabled: true,
             remote_supported: false,
@@ -204,9 +187,8 @@ impl Default for FileManagerState {
             listing_buffer: Vec::new(),
             listing_in_progress: false,
             needs_remote_refresh: false,
-        };
-        s.refresh_local();
-        s
+            local_listing: None,
+        }
     }
 }
 
@@ -228,32 +210,48 @@ impl FileManagerState {
         self.needs_remote_refresh = false;
     }
 
-    /// Reloads the local filesystem pane from `self.local_dir`.
+    /// Reloads the local filesystem pane from `self.local_dir`. [`Self::poll_disk`] shows the
+    /// result.
     pub fn refresh_local(&mut self) {
-        let mut entries = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(&self.local_dir) {
-            for item in rd.flatten() {
-                let path = item.path();
-                let name = item.file_name().to_string_lossy().into_owned();
-                let meta = item.metadata().ok();
-                let is_dir = meta.as_ref().is_some_and(std::fs::Metadata::is_dir);
-                let size = meta.map_or(0, |m| m.len());
-                entries.push(LocalFileEntry {
-                    name,
-                    path,
-                    is_dir,
-                    size,
-                });
+        match list_directory(self.local_dir.clone()) {
+            Ok(listing) => self.local_listing = Some(listing),
+            Err(err) => self.status_message = Some(err.to_string()),
+        }
+    }
+
+    /// Whether a result of the local disk is about to arrive.
+    #[must_use]
+    pub fn is_waiting_for_disk(&self) -> bool {
+        self.local_listing.is_some() || !self.download_files.is_empty()
+    }
+
+    /// Takes over finished work of the local disk. Returns `true` if something changed.
+    pub fn poll_disk(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(listing) = &self.local_listing {
+            match listing.try_recv() {
+                Ok(entries) => {
+                    self.local_entries = entries;
+                    self.local_listing = None;
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.local_listing = None,
             }
         }
-        entries.sort_by(|a, b| {
-            b.is_dir.cmp(&a.is_dir).then_with(|| {
-                a.name
-                    .to_ascii_lowercase()
-                    .cmp(&b.name.to_ascii_lowercase())
-            })
-        });
-        self.local_entries = entries;
+        if let Some(id) = self.active_download_id
+            && let Some(result) = self
+                .download_files
+                .get(&id)
+                .and_then(DownloadWriter::result)
+        {
+            changed = true;
+            match result {
+                Ok(()) => self.complete_download(id),
+                Err(err) => self.fail_download(id, err),
+            }
+        }
+        changed
     }
 
     /// Builds an `UltraVNC` `rfbDirContentRequest` (`rfbRDirContent`) packet for `self.remote_dir`.
@@ -335,13 +333,8 @@ impl FileManagerState {
         let id = self.next_transfer_id;
         self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
 
-        self.upload_sources.insert(
-            id,
-            UploadSource {
-                file,
-                stage: UploadStage::PendingOffer,
-            },
-        );
+        self.upload_sources
+            .insert(id, UploadSource::PendingOffer(file));
         self.transfers.push(TransferItem {
             id,
             name,
@@ -366,7 +359,7 @@ impl FileManagerState {
             let streaming = self
                 .upload_sources
                 .get(&id)
-                .is_some_and(|s| s.stage == UploadStage::Streaming);
+                .is_some_and(|s| matches!(s, UploadSource::Streaming(_)));
             return active && streaming;
         }
         self.transfers
@@ -410,73 +403,54 @@ impl FileManagerState {
         if item.status != TransferStatus::Active {
             return None;
         }
-        let source = self.upload_sources.get_mut(&id)?;
-        match source.stage {
-            UploadStage::PendingOffer => {
-                source.stage = UploadStage::AwaitingAccept;
-                let size_u32 = u32::try_from(item.total_bytes).unwrap_or(0);
-                Some(SessionInput::SendFileTransfer {
+        let step = match self.upload_sources.remove(&id)? {
+            UploadSource::PendingOffer(file) => {
+                self.upload_sources
+                    .insert(id, UploadSource::AwaitingAccept(file));
+                return Some(SessionInput::SendFileTransfer {
                     op: FileTransferOp::FileTransferOffer,
                     param: 0,
-                    size: size_u32,
+                    size: u32::try_from(item.total_bytes).unwrap_or(0),
                     payload: item.remote_path.as_bytes().to_vec(),
-                })
+                });
             }
-            UploadStage::AwaitingAccept => None,
-            UploadStage::Streaming => {
-                let remaining = item.total_bytes.saturating_sub(item.bytes_done);
-                if remaining == 0 {
-                    // Verify file size did not change before sending EOF.
-                    let actual_len = source.file.metadata().map(|m| m.len());
-                    match actual_len {
-                        Ok(len) if len == item.total_bytes => {
-                            item.status = TransferStatus::AwaitingConfirmation;
-                            self.upload_sources.remove(&id);
-                            return Some(SessionInput::SendFileTransfer {
-                                op: FileTransferOp::EndOfFile,
-                                param: 0,
-                                size: 0,
-                                payload: Vec::new(),
-                            });
-                        }
-                        Ok(_) => {
-                            item.status = TransferStatus::Failed(
-                                "the local file changed during the upload".to_owned(),
-                            );
-                            self.upload_sources.remove(&id);
-                            self.active_upload_id = None;
-                            return Some(abort_packet("local file changed"));
-                        }
-                        Err(err) => {
-                            item.status = TransferStatus::Failed(err.to_string());
-                            self.upload_sources.remove(&id);
-                            self.active_upload_id = None;
-                            return Some(abort_packet("local read error"));
-                        }
-                    }
+            waiting @ UploadSource::AwaitingAccept(_) => {
+                self.upload_sources.insert(id, waiting);
+                return None;
+            }
+            UploadSource::Streaming(reader) => {
+                let step = reader.next();
+                if matches!(step, UploadStep::Wait | UploadStep::Chunk(_)) {
+                    self.upload_sources
+                        .insert(id, UploadSource::Streaming(reader));
                 }
-
-                let len = usize::try_from(remaining)
-                    .map_or(UPLOAD_CHUNK_BYTES, |r| r.min(UPLOAD_CHUNK_BYTES));
-                let mut payload = vec![0u8; len];
-                if let Err(err) = source.file.read_exact(&mut payload) {
-                    let reason = if err.kind() == ErrorKind::UnexpectedEof {
-                        "the local file changed during the upload".to_owned()
-                    } else {
-                        err.to_string()
-                    };
-                    item.status = TransferStatus::Failed(reason);
-                    self.upload_sources.remove(&id);
-                    self.active_upload_id = None;
-                    return Some(abort_packet("local file read failed"));
-                }
-                item.bytes_done = item.bytes_done.saturating_add(len as u64);
+                step
+            }
+        };
+        match step {
+            UploadStep::Wait => None,
+            UploadStep::Chunk(payload) => {
+                item.bytes_done = item.bytes_done.saturating_add(payload.len() as u64);
                 Some(SessionInput::SendFileTransfer {
                     op: FileTransferOp::FilePacket,
                     param: 0,
                     size: 0,
                     payload,
                 })
+            }
+            UploadStep::End => {
+                item.status = TransferStatus::AwaitingConfirmation;
+                Some(SessionInput::SendFileTransfer {
+                    op: FileTransferOp::EndOfFile,
+                    param: 0,
+                    size: 0,
+                    payload: Vec::new(),
+                })
+            }
+            UploadStep::Failed(reason) => {
+                item.status = TransferStatus::Failed(reason);
+                self.active_upload_id = None;
+                Some(abort_packet("local file read failed"))
             }
         }
     }
@@ -560,6 +534,7 @@ impl FileManagerState {
             }
             Err(e) => return Err(format!("failed to open local file: {e}")),
         };
+        let file = DownloadWriter::start(file).map_err(|e| e.to_string())?;
         let PendingDownload {
             name,
             local_path,
@@ -662,13 +637,11 @@ impl FileManagerState {
                         return;
                     }
                 };
-                if let Some(file) = self.download_files.get_mut(&id) {
-                    if let Err(err) = file.write_all(&decoded) {
-                        self.fail_download(id, err.to_string());
-                        return;
-                    }
+                if let Some(file) = self.download_files.get(&id) {
+                    let len = decoded.len() as u64;
+                    file.write(decoded.into_owned());
                     if let Some(item) = self.transfers.iter_mut().find(|t| t.id == id) {
-                        item.bytes_done = item.bytes_done.saturating_add(decoded.len() as u64);
+                        item.bytes_done = item.bytes_done.saturating_add(len);
                     }
                 }
             }
@@ -687,45 +660,35 @@ impl FileManagerState {
                     return;
                 }
                 let resume_offset = u64::from(size);
-                if let Some(source) = self.upload_sources.get_mut(&id) {
-                    if resume_offset > 0
-                        && let Err(err) = source.file.seek(SeekFrom::Start(resume_offset))
-                    {
-                        if let Some(item) = self.transfers.iter_mut().find(|t| t.id == id) {
-                            item.status = TransferStatus::Failed(err.to_string());
-                        }
-                        self.upload_sources.remove(&id);
-                        self.active_upload_id = None;
-                        return;
-                    }
-                    source.stage = UploadStage::Streaming;
-                    if let Some(item) = self.transfers.iter_mut().find(|t| t.id == id) {
-                        item.bytes_done = resume_offset.min(item.total_bytes);
-                    }
-                }
-            }
-            FileTransferOp::EndOfFile => {
-                if let Some(dl_id) = self.active_download_id.take() {
-                    let flush_res = self
-                        .download_files
-                        .remove(&dl_id)
-                        .map_or(Ok(()), |mut f| f.flush());
-                    if let Some(item) = self.transfers.iter_mut().find(|t| t.id == dl_id) {
-                        match flush_res {
-                            Ok(()) if item.bytes_done == item.total_bytes => {
-                                item.status = TransferStatus::Completed;
-                                self.refresh_local();
-                            }
-                            Ok(()) => {
-                                item.status = TransferStatus::Failed(format!(
-                                    "incomplete download ({} of {} bytes)",
-                                    item.bytes_done, item.total_bytes
-                                ));
+                let Some(item) = self.transfers.iter_mut().find(|t| t.id == id) else {
+                    return;
+                };
+                match self.upload_sources.remove(&id) {
+                    Some(UploadSource::PendingOffer(file) | UploadSource::AwaitingAccept(file)) => {
+                        match UploadReader::start(file, resume_offset, item.total_bytes) {
+                            Ok(reader) => {
+                                item.bytes_done = resume_offset.min(item.total_bytes);
+                                self.upload_sources
+                                    .insert(id, UploadSource::Streaming(reader));
                             }
                             Err(err) => {
                                 item.status = TransferStatus::Failed(err.to_string());
+                                self.active_upload_id = None;
                             }
                         }
+                    }
+                    // Accepted already.
+                    Some(streaming) => {
+                        self.upload_sources.insert(id, streaming);
+                    }
+                    None => {}
+                }
+            }
+            FileTransferOp::EndOfFile => {
+                if let Some(dl_id) = self.active_download_id {
+                    // `poll_disk` completes the transfer once everything is stored.
+                    if let Some(file) = self.download_files.get_mut(&dl_id) {
+                        file.finish();
                     }
                 } else if let Some(up_id) = self.active_upload_id
                     && let Some(item) = self.transfers.iter_mut().find(|t| t.id == up_id)
@@ -771,6 +734,23 @@ impl FileManagerState {
             | FileTransferOp::SessionStart
             | FileTransferOp::SessionEnd
             | FileTransferOp::ProtocolVersion => {}
+        }
+    }
+
+    /// Everything that was received for download `id` is stored.
+    fn complete_download(&mut self, id: u32) {
+        self.active_download_id = None;
+        self.download_files.remove(&id);
+        if let Some(item) = self.transfers.iter_mut().find(|t| t.id == id) {
+            if item.bytes_done == item.total_bytes {
+                item.status = TransferStatus::Completed;
+                self.refresh_local();
+            } else {
+                item.status = TransferStatus::Failed(format!(
+                    "incomplete download ({} of {} bytes)",
+                    item.bytes_done, item.total_bytes
+                ));
+            }
         }
     }
 
@@ -890,9 +870,24 @@ pub fn parent_remote(dir: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use rfb_core::file_transfer::encode_win32_find_data;
 
     use super::*;
+    use crate::disk::UPLOAD_CHUNK_BYTES;
+
+    /// Repeats `step` until it returns a value, as the window does while the disk works.
+    fn wait_for<T>(mut step: impl FnMut() -> Option<T>) -> T {
+        let limit = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(value) = step() {
+                return value;
+            }
+            assert!(Instant::now() < limit, "the disk thread did not answer");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     fn entry(name: &str) -> RemoteFileEntry {
         RemoteFileEntry {
@@ -1036,10 +1031,9 @@ mod tests {
         fm.on_server_packet(FileTransferOp::FileAcceptHeader, 0, 0, &[]);
 
         let mut received = Vec::new();
-        let mut got_eof = false;
-        for _ in 0..30 {
+        wait_for(|| {
             fm.pump_uploads(&tx);
-            fm.pump_uploads(&tx);
+            assert!(tx.waiting() <= MAX_QUEUED_INPUTS);
             match rx.try_recv() {
                 Ok(SessionInput::SendFileTransfer {
                     op: FileTransferOp::FilePacket,
@@ -1049,18 +1043,16 @@ mod tests {
                 }) => {
                     assert_eq!(size, 0);
                     received.extend_from_slice(&payload);
+                    None
                 }
                 Ok(SessionInput::SendFileTransfer {
                     op: FileTransferOp::EndOfFile,
                     ..
-                }) => {
-                    got_eof = true;
-                }
+                }) => Some(()),
                 Ok(other) => panic!("unexpected packet: {other:?}"),
-                Err(_) => break,
+                Err(_) => None,
             }
-        }
-        assert!(got_eof);
+        });
         assert_eq!(received, content, "the upload must arrive complete");
         assert_eq!(fm.transfers[0].status, TransferStatus::AwaitingConfirmation);
         assert!(!fm.has_active_uploads());
@@ -1083,6 +1075,10 @@ mod tests {
         let _ = rx.try_recv(); // drain FileTransferOffer
         fm.on_server_packet(FileTransferOp::FileAcceptHeader, 0, 0, &[]);
 
+        wait_for(|| {
+            fm.pump_uploads(&tx);
+            (tx.waiting() >= MAX_QUEUED_INPUTS).then_some(())
+        });
         for _ in 0..10 {
             fm.pump_uploads(&tx);
         }
@@ -1106,10 +1102,12 @@ mod tests {
             let (tx, mut rx) = rfb_client::queue();
             fm.pump_uploads(&tx);
             let _ = rx.try_recv(); // offer
-            fm.on_server_packet(FileTransferOp::FileAcceptHeader, 0, 0, &[]);
             std::fs::write(&path, vec![2; new_len])?;
-            fm.pump_uploads(&tx);
-            assert!(matches!(fm.transfers[0].status, TransferStatus::Failed(_)));
+            fm.on_server_packet(FileTransferOp::FileAcceptHeader, 0, 0, &[]);
+            wait_for(|| {
+                fm.pump_uploads(&tx);
+                matches!(fm.transfers[0].status, TransferStatus::Failed(_)).then_some(())
+            });
             let mut saw_abort = false;
             while let Ok(SessionInput::SendFileTransfer { op, .. }) = rx.try_recv() {
                 if op == FileTransferOp::AbortFileTransfer {
@@ -1182,11 +1180,19 @@ mod tests {
         fm.on_server_packet(FileTransferOp::FileHeader, 0, 3, b"/a.txt");
         fm.on_server_packet(FileTransferOp::FilePacket, 0, 0, b"new");
         fm.on_server_packet(FileTransferOp::EndOfFile, 0, 0, &[]);
+        assert!(fm.is_waiting_for_disk());
+        wait_for(|| {
+            fm.poll_disk();
+            (!fm.is_waiting_for_disk()).then_some(())
+        });
         assert_eq!(fm.transfers[0].status, TransferStatus::Completed);
         assert_eq!(
             std::fs::read_to_string(dir.join("a.txt")).ok(),
             Some("new".to_owned())
         );
+        // The local pane was read again (`local_dir` is `root` now).
+        let names: Vec<_> = fm.local_entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["downloads", "outside.txt"]);
 
         fm.local_dir.clone_from(&dir);
         assert!(matches!(

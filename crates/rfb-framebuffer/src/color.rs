@@ -22,6 +22,15 @@ impl OutputPixelOrder {
         }
     }
 
+    /// Converts a row of 3-byte `[r, g, b]` pixels to 32-bit pixels in `dst`.
+    pub fn pack_rgb_row(self, rgb: &[u8], dst: &mut [u8]) {
+        let sources = match self {
+            Self::Bgra8 => [2, 1, 0],
+            Self::Rgba8 => [0, 1, 2],
+        };
+        expand_3byte_row(rgb, dst, sources);
+    }
+
     /// Returns the native [`PixelFormat`] that avoids channel swizzling for this order.
     #[must_use]
     pub const fn native_rfb_format(self) -> PixelFormat {
@@ -29,6 +38,22 @@ impl OutputPixelOrder {
             Self::Bgra8 => PixelFormat::bgra8888(),
             Self::Rgba8 => PixelFormat::rgba8888(),
         }
+    }
+}
+
+/// Converts a row of 3-byte pixels to opaque 32-bit pixels in `dst`. `sources` tells which byte
+/// of a pixel becomes each of the first three output bytes.
+pub fn expand_3byte_row(src: &[u8], dst: &mut [u8], sources: [usize; 3]) {
+    let pixels = src
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0);
+    // Constant positions let the compiler convert several pixels at once.
+    match sources {
+        [0, 1, 2] => pixels.for_each(|(s, d)| *d = [s[0], s[1], s[2], 0xFF]),
+        [2, 1, 0] => pixels.for_each(|(s, d)| *d = [s[2], s[1], s[0], 0xFF]),
+        [a, b, c] => pixels.for_each(|(s, d)| *d = [s[a], s[b], s[c], 0xFF]),
     }
 }
 
@@ -253,6 +278,13 @@ impl ColorConverter {
                     let r = LUT_5BIT[usize::from((v >> 11) & 0x1F)];
                     let g = LUT_6BIT[usize::from((v >> 5) & 0x3F)];
                     let b = LUT_5BIT[usize::from(v & 0x1F)];
+                    *d = order.pack_rgb(r, g, b);
+                }
+            }
+            FastPath::Generic if bpp == 1 && !self.src_format.true_colour => {
+                let order = self.dst_order;
+                for (&index, d) in src.iter().zip(dst.as_chunks_mut::<4>().0) {
+                    let [r, g, b] = colour_map.lookup_rgb(usize::from(index));
                     *d = order.pack_rgb(r, g, b);
                 }
             }

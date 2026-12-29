@@ -14,7 +14,7 @@ use x11rb::protocol::xproto::{ConnectionExt, ImageFormat, Visualtype};
 use x11rb::rust_connection::RustConnection;
 
 use crate::capture::{CaptureBackendKind, CapturedFrame, MonitorInfo, ScreenCapturer};
-use crate::encoder::TileDiffer;
+use crate::encoder::{JpegTiles, TileDiffer};
 use crate::error::ServerError;
 
 struct ShmSegment {
@@ -322,9 +322,10 @@ impl ScreenCapturer for X11Capturer {
             height: h,
             origin: (0, 0),
             order: OutputPixelOrder::Rgba8,
-            pixels: self.buf.clone(),
+            pixels: self.buf.clone().into(),
             move_rects: Vec::new(),
             dirty_rects,
+            jpeg_tiles: JpegTiles::default(),
         }))
     }
 }

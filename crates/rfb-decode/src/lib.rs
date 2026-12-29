@@ -487,6 +487,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rectangles_of_many_parts_are_damaged_once() -> Result<(), RfbError> {
+        let mut disp = Dispatcher::new();
+        let mut fb =
+            FullFramePixelBuffer::new(8, 8, PixelFormat::rgba8888(), OutputPixelOrder::Rgba8)?;
+        let colour = [1, 2, 3, 0];
+        // Background and two smaller rectangles, with 16-bit and with 8-bit positions.
+        let mut rre = vec![0, 0, 0, 2];
+        let mut corre = rre.clone();
+        rre.extend(colour);
+        corre.extend(colour);
+        for at in [0, 2] {
+            rre.extend(colour);
+            rre.extend([0, at, 0, at, 0, 1, 0, 1]);
+            corre.extend(colour);
+            corre.extend([at, at, 1, 1]);
+        }
+        let packed = zlib_compress_sync(
+            &mut Compress::new(Compression::new(6), true),
+            &colour.repeat(16),
+        );
+        let mut zlib = vec![0, 0, 0, u8::try_from(packed.len()).unwrap_or(0)];
+        zlib.extend(packed);
+        let mut tight_fill = vec![0x80];
+        tight_fill.extend(&colour[..3]);
+
+        let rect = Rect::new(3, 2, 4, 4);
+        for (encoding, data) in [
+            (Encoding::Rre, rre),
+            (Encoding::CoRre, corre),
+            (Encoding::Zlib, zlib),
+            (Encoding::Tight, tight_fill),
+        ] {
+            let _ = fb.take_dirty_region();
+            let encoding = EncodingId::Encoding(encoding);
+            disp.dispatch(RectHeader { rect, encoding }, &mut &data[..], &mut fb)
+                .await?;
+            assert_eq!(fb.dirty_region().rects(), &[rect], "{encoding:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn golden_hextile_decoder_covers_all_subencoding_modes() -> Result<(), RfbError> {
         let mut fb =
             FullFramePixelBuffer::new(18, 2, PixelFormat::rgba8888(), OutputPixelOrder::Rgba8)?;

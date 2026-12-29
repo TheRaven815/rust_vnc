@@ -86,7 +86,7 @@ egui-winit = { version = "0.38", default-features = false, features = ["links"] 
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 futures-util = "0.3"
 hex = "0.4"
-jpeg-encoder = "0.7"
+jpeg-encoder = { version = "0.7", features = ["simd"] }
 keyring = "4.2"
 md-5 = "0.11"
 mdns-sd = "0.22"
@@ -111,6 +111,11 @@ webpki-roots = "1"
 wgpu = "30"
 winit = "0.30"
 zune-jpeg = "0.5"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
 
 # Optimize pure-Rust cryptographic primitives and hot-path RFB pixel/compression codecs
 # even in debug builds so RSA-2048/Argon2id and 1080p Tight/ZRLE/JPEG decoding run at full speed.

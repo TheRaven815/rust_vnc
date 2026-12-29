@@ -179,9 +179,9 @@ impl InboundServerState {
         state
     }
 
-    /// Saves non-secret inbound server settings to `store` (passwords are never persisted in
-    /// plaintext).
-    pub fn save_to_store(&self, store: &AppStore) -> Result<(), String> {
+    /// Returns a job that saves the current non-secret inbound server settings (passwords are
+    /// never persisted in plaintext).
+    pub fn save_settings(&self) -> impl FnOnce(&AppStore) -> Result<(), String> + Send + use<> {
         let cfg = PersistedInboundConfig {
             bind_addr: self.bind_addr.clone(),
             desktop_name: self.desktop_name.clone(),
@@ -195,10 +195,12 @@ impl InboundServerState {
             lock_local_input: self.lock_local_input,
             curtain_jpeg_path: self.curtain_jpeg_path.clone(),
         };
-        let json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
-        store
-            .set_setting(INBOUND_SETTINGS_KEY, &json)
-            .map_err(|e| e.to_string())
+        move |store| {
+            let json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
+            store
+                .set_setting(INBOUND_SETTINGS_KEY, &json)
+                .map_err(|e| e.to_string())
+        }
     }
 
     /// Removes any pending `AllowConnection` approval requests whose 45-second channel has

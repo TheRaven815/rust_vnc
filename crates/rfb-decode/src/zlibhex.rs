@@ -1,10 +1,12 @@
 //! `ZlibHex (8)` decoder: 16×16 Hextile tiles augmented with two persistent `zlib` streams
 //! (`ZlibRaw = 0x20` for compressed raw tiles and `Zlib = 0x40` for compressed subrects).
 
-use flate2::{Decompress, FlushDecompress, Status};
+use flate2::Decompress;
 use rfb_core::{Rect, RfbError};
 use rfb_framebuffer::WritableFramebuffer;
 use tokio::io::{AsyncRead, AsyncReadExt};
+
+use crate::zlib::{inflate_bounded, inflate_exact};
 
 const SUBENCODING_RAW: u8 = 1 << 0;
 const SUBENCODING_BG_SPECIFIED: u8 = 1 << 1;
@@ -100,8 +102,8 @@ impl ZlibHexDecoder {
                     inflate_exact(
                         &mut self.raw_stream,
                         &self.compressed_buf,
-                        expected,
                         &mut self.inflated_buf,
+                        expected,
                     )?;
                     fb.write_raw_rect(tile_rect, &self.inflated_buf[..expected])?;
                 } else if (flags & SUBENCODING_RAW) != 0 {
@@ -135,8 +137,9 @@ impl ZlibHexDecoder {
                         inflate_bounded(
                             &mut self.encoded_stream,
                             &self.compressed_buf,
-                            MAX_TILE_ZLIB_BYTES,
                             &mut self.inflated_buf,
+                            MAX_TILE_ZLIB_BYTES,
+                            MAX_TILE_ZLIB_BYTES,
                         )?;
                         let coloured = (flags & SUBENCODING_SUBRECTS_COLOURED) != 0;
                         decode_subrects_slice(
@@ -233,62 +236,6 @@ fn decode_subrects_slice(
             });
         }
         fb.fill_rect(Rect::new(tile_rect.x + sx, tile_rect.y + sy, sw, sh), color)?;
-    }
-    Ok(())
-}
-
-fn inflate_exact(
-    stream: &mut Decompress,
-    input: &[u8],
-    expected_len: usize,
-    out: &mut Vec<u8>,
-) -> Result<(), RfbError> {
-    inflate_bounded(stream, input, expected_len, out)?;
-    if out.len() != expected_len {
-        return Err(RfbError::ProtocolViolation(format!(
-            "ZlibHex ZlibRaw inflated {} bytes, expected {expected_len}",
-            out.len()
-        )));
-    }
-    Ok(())
-}
-
-fn inflate_bounded(
-    stream: &mut Decompress,
-    input: &[u8],
-    max_output: usize,
-    out: &mut Vec<u8>,
-) -> Result<(), RfbError> {
-    out.clear();
-    let mut in_offset = 0usize;
-    let mut chunk = [0u8; 512];
-
-    loop {
-        let before_in = stream.total_in();
-        let before_out = stream.total_out();
-        let status = stream
-            .decompress(&input[in_offset..], &mut chunk, FlushDecompress::Sync)
-            .map_err(|err| RfbError::ProtocolViolation(format!("ZlibHex inflate failed: {err}")))?;
-        let consumed = usize::try_from(stream.total_in() - before_in).unwrap_or(0);
-        let produced = usize::try_from(stream.total_out() - before_out).unwrap_or(0);
-        in_offset += consumed;
-
-        if out.len().saturating_add(produced) > max_output {
-            return Err(RfbError::DecompressionLimitExceeded { limit: max_output });
-        }
-        out.extend_from_slice(&chunk[..produced]);
-
-        match status {
-            Status::Ok => {
-                if in_offset >= input.len() && produced == 0 {
-                    break;
-                }
-                if consumed == 0 && produced == 0 {
-                    break;
-                }
-            }
-            Status::BufError | Status::StreamEnd => break,
-        }
     }
     Ok(())
 }

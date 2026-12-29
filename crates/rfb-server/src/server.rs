@@ -330,6 +330,29 @@ impl CaptureErrors {
     }
 }
 
+/// Keeps a steady capture rate, no matter how long each capture takes.
+#[derive(Debug)]
+struct Pacer {
+    interval: Duration,
+    /// When the current capture should have started.
+    due: Instant,
+}
+
+impl Pacer {
+    const fn new(interval: Duration, now: Instant) -> Self {
+        Self { interval, due: now }
+    }
+
+    /// Time to wait before the next capture.
+    fn pause(&mut self, now: Instant) -> Duration {
+        self.due += self.interval;
+        // If capturing takes longer than the interval, go on without catching up, but do not
+        // occupy a processor core all the time.
+        self.due = self.due.max(now + self.interval / 8);
+        self.due - now
+    }
+}
+
 fn spawn_capture_pump(
     mut capturer: Box<dyn ScreenCapturer>,
     frame_tx: watch::Sender<Option<FrameUpdate>>,
@@ -347,6 +370,7 @@ fn spawn_capture_pump(
             let mut sequence = 0u64;
             let mut cursor_seq = 0u64;
             let mut errors = CaptureErrors::default();
+            let mut pacer = Pacer::new(interval, Instant::now());
             while !cancel.is_cancelled() {
                 let needed = viewers.load(Ordering::Relaxed) > 0;
                 if active != needed {
@@ -380,7 +404,7 @@ fn spawn_capture_pump(
                         let _ = cursor_tx.send(Some((cursor_seq, Arc::new(cursor))));
                     }
                 }
-                std::thread::sleep(interval);
+                std::thread::sleep(pacer.pause(Instant::now()));
             }
         })?;
     Ok(())
@@ -599,6 +623,23 @@ fn spawn_accept_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_time_does_not_lower_the_frame_rate() {
+        let ms = Duration::from_millis;
+        let mut now = Instant::now();
+        let mut pacer = Pacer::new(ms(24), now);
+        for busy in [0, 10, 20] {
+            now += ms(busy);
+            assert_eq!(pacer.pause(now), ms(24 - busy));
+            now += ms(24 - busy);
+        }
+        // Too slow: only a short rest, and no burst of captures afterwards.
+        now += ms(100);
+        assert_eq!(pacer.pause(now), ms(3));
+        now += ms(3);
+        assert_eq!(pacer.pause(now), ms(24));
+    }
 
     #[test]
     fn lasting_capture_errors_are_not_logged_on_every_tick() {

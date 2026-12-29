@@ -7,7 +7,7 @@ pub mod color;
 pub mod region;
 
 pub use buffer::{FullFramePixelBuffer, WritableFramebuffer};
-pub use color::{ColorConverter, ColourMap, OutputPixelOrder};
+pub use color::{ColorConverter, ColourMap, OutputPixelOrder, expand_3byte_row};
 pub use region::Region;
 
 #[cfg(test)]
@@ -89,6 +89,32 @@ mod tests {
         assert_eq!(fb.pixel_at(0, 0), Some([0xEF, 0xCD, 0xAB, 0xFF]));
         assert_eq!(fb.pixel_at(1, 0), Some([0xEF, 0xCD, 0xAB, 0xFF]));
         Ok(())
+    }
+
+    #[test]
+    fn drawing_steps_leave_damage_tracking_to_the_decoder() -> Result<(), RfbError> {
+        let pf = PixelFormat::rgba8888();
+        let mut fb = FullFramePixelBuffer::new(4, 4, pf, OutputPixelOrder::Rgba8)?;
+        let _ = fb.take_dirty_region();
+        fb.fill_rect(Rect::new(0, 0, 2, 2), [1, 2, 3, 255])?;
+        fb.write_raw_rect(Rect::new(0, 0, 1, 1), &[1, 2, 3, 0])?;
+        fb.write_converted_row(0, 0, &[1, 2, 3, 255])?;
+        assert!(fb.dirty_region().is_empty());
+        fb.mark_dirty(Rect::new(0, 0, 2, 2));
+        assert_eq!(fb.take_dirty_region().rects(), &[Rect::new(0, 0, 2, 2)]);
+        Ok(())
+    }
+
+    #[test]
+    fn three_byte_rows_are_expanded_in_any_channel_order() {
+        let rgb = [1, 2, 3, 4, 5, 6];
+        let mut out = [0; 8];
+        OutputPixelOrder::Rgba8.pack_rgb_row(&rgb, &mut out);
+        assert_eq!(out, [1, 2, 3, 255, 4, 5, 6, 255]);
+        OutputPixelOrder::Bgra8.pack_rgb_row(&rgb, &mut out);
+        assert_eq!(out, [3, 2, 1, 255, 6, 5, 4, 255]);
+        expand_3byte_row(&rgb, &mut out, [1, 2, 0]);
+        assert_eq!(out, [2, 3, 1, 255, 5, 6, 4, 255]);
     }
 
     #[test]

@@ -7,14 +7,17 @@
 mod address_book;
 mod annotation;
 mod audio;
+mod background;
 mod clipboard;
 mod desktop;
 mod dialogs;
+mod disk;
 mod file_manager;
 mod i18n;
 mod inbound_ui;
 mod input;
 mod recorder;
+mod screen_copy;
 mod session_state;
 mod session_ui;
 mod settings_ui;

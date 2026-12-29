@@ -5,14 +5,25 @@
 //! encoding priority, persistent `flate2::Compress` streams (`ZRLE` and `Tight`), compression
 //! level, `ContinuousUpdates`, and pseudo-encoding capabilities.
 
-use crate::capture::CapturedCursor;
-use bytes::{BufMut, BytesMut};
-use flate2::{Compress, Compression, FlushCompress, Status};
+mod hextile;
+mod palette;
+mod pixels;
+mod tight;
+mod zrle;
+
+use bytes::BufMut;
+use flate2::{Compress, Compression, FlushCompress};
 use rfb_core::{
     Encoding, EncodingId, PixelFormat, PseudoEncoding, Rect, RectHeader, RfbError, ServerMessage,
     fence_flags,
 };
 use rfb_framebuffer::OutputPixelOrder;
+
+use crate::capture::{CapturedCursor, CapturedFrame};
+use palette::Palette;
+use pixels::{FrameView, Layout, Packer};
+pub use tight::JpegTiles;
+use tight::TightEncoder;
 
 /// Hardware/OS screen region move reported by DXGI Desktop Duplication (maps to RFB `CopyRect`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +63,7 @@ impl TileDiffer {
     }
 
     /// Compares `current` (`width * height * 4` bytes) against the previous frame and returns
-    /// horizontally-merged 64x64 dirty rectangles. Updates the internal reference buffer.
+    /// merged 64x64 dirty rectangles. Updates the internal reference buffer.
     #[must_use]
     pub fn diff(&mut self, width: u16, height: u16, current: &[u8]) -> Vec<Rect> {
         const TILE: u16 = 64;
@@ -102,18 +113,31 @@ impl TileDiffer {
                         run_start_x = Some(tx);
                     }
                 } else if let Some(sx) = run_start_x.take() {
-                    dirty.push(Rect::new(sx, ty, tx - sx, th));
+                    push_merged(&mut dirty, Rect::new(sx, ty, tx - sx, th));
                 }
 
                 tx = tx.saturating_add(TILE);
             }
             if let Some(sx) = run_start_x.take() {
-                dirty.push(Rect::new(sx, ty, width - sx, th));
+                push_merged(&mut dirty, Rect::new(sx, ty, width - sx, th));
             }
             ty = ty.saturating_add(TILE);
         }
 
         dirty
+    }
+}
+
+/// Adds `rect`, extending the rectangle right above it if both have the same columns.
+pub(crate) fn push_merged(rects: &mut Vec<Rect>, rect: Rect) {
+    let above = rects
+        .iter_mut()
+        .rev()
+        .take(64)
+        .find(|r| (r.x, r.width) == (rect.x, rect.width) && r.bottom() == u32::from(rect.y));
+    match above {
+        Some(above) => above.height += rect.height,
+        None => rects.push(rect),
     }
 }
 
@@ -126,8 +150,8 @@ pub struct ClientEncoderState {
     pub preferred_encodings: Vec<Encoding>,
     /// Negotiated Tight/Zlib compression level (`0..=9`).
     pub compress_level: u8,
-    /// Negotiated Tight JPEG quality level (`0..=9`).
-    pub jpeg_quality: u8,
+    /// Tight JPEG quality level (`0..=9`). Without one the viewer only gets lossless pixels.
+    pub jpeg_quality: Option<u8>,
     /// Viewer supports `CopyRect (1)`.
     pub supports_copyrect: bool,
     /// Viewer supports `LastRect (-224)`.
@@ -142,8 +166,6 @@ pub struct ClientEncoderState {
     pub supports_fence: bool,
     /// Viewer supports `ContinuousUpdates (-313)`.
     pub supports_continuous_updates: bool,
-    /// `ContinuousUpdates` currently enabled by client `EnableContinuousUpdates (150)`.
-    pub continuous_updates_enabled: bool,
     /// Viewer supports `QEMU Extended Key Event (-258)`.
     pub supports_qemu_extended_keys: bool,
     /// Viewer supports `ExtendedMouseButtons (-316)`.
@@ -170,12 +192,7 @@ pub struct ClientEncoderState {
     extended_mouse_buttons_announced: bool,
     /// `DesktopName` pseudo-rectangle already sent.
     desktop_name_announced: bool,
-    /// Persistent `ZRLE` zlib compressor for this viewer.
-    zrle_comp: Compress,
-    /// Persistent `Tight` zlib compressor streams (`0..4`) for this viewer.
-    tight_comps: [Compress; 4],
-    /// Reusable scratch buffer for tile/row serialization.
-    scratch: Vec<u8>,
+    pixels: PixelEncoder,
 }
 
 impl std::fmt::Debug for ClientEncoderState {
@@ -185,10 +202,6 @@ impl std::fmt::Debug for ClientEncoderState {
             .field("preferred_encodings", &self.preferred_encodings)
             .field("compress_level", &self.compress_level)
             .field("jpeg_quality", &self.jpeg_quality)
-            .field(
-                "continuous_updates_enabled",
-                &self.continuous_updates_enabled,
-            )
             .finish_non_exhaustive()
     }
 }
@@ -197,12 +210,11 @@ impl ClientEncoderState {
     /// Creates a new per-client encoder initialized with `initial_pf`.
     #[must_use]
     pub fn new(initial_pf: PixelFormat) -> Self {
-        let lvl = Compression::new(2);
         Self {
             pixel_format: initial_pf,
             preferred_encodings: vec![Encoding::Raw],
             compress_level: 2,
-            jpeg_quality: 7,
+            jpeg_quality: None,
             supports_copyrect: false,
             supports_last_rect: false,
             supports_desktop_name: false,
@@ -210,7 +222,6 @@ impl ClientEncoderState {
             supports_extended_desktop_size: false,
             supports_fence: false,
             supports_continuous_updates: false,
-            continuous_updates_enabled: false,
             supports_qemu_extended_keys: false,
             supports_extended_mouse_buttons: false,
             supports_cursor_with_alpha: false,
@@ -224,14 +235,7 @@ impl ClientEncoderState {
             qemu_extended_keys_announced: false,
             extended_mouse_buttons_announced: false,
             desktop_name_announced: false,
-            zrle_comp: Compress::new(lvl, true),
-            tight_comps: [
-                Compress::new(lvl, true),
-                Compress::new(lvl, true),
-                Compress::new(lvl, true),
-                Compress::new(lvl, true),
-            ],
-            scratch: Vec::with_capacity(64 * 1024),
+            pixels: PixelEncoder::new(initial_pf, Compression::new(2)),
         }
     }
 
@@ -240,6 +244,7 @@ impl ClientEncoderState {
     pub fn apply_set_encodings(&mut self, list: &[EncodingId]) {
         self.preferred_encodings.clear();
         self.supports_copyrect = false;
+        self.jpeg_quality = None;
 
         for &id in list {
             match id {
@@ -295,19 +300,10 @@ impl ClientEncoderState {
                         let clamped = u8::try_from(raw + 256).unwrap_or(2);
                         if clamped != self.compress_level {
                             self.compress_level = clamped;
-                            // The viewer keeps inflating the same zlib streams, so only the
-                            // level may change. New streams would desynchronize it.
-                            let level = Compression::new(u32::from(clamped));
-                            for comp in
-                                std::iter::once(&mut self.zrle_comp).chain(&mut self.tight_comps)
-                            {
-                                if let Err(err) = comp.set_level(level) {
-                                    tracing::warn!(target: "RfbServer", %err, "Keeping previous zlib level");
-                                }
-                            }
+                            self.pixels.set_level(Compression::new(u32::from(clamped)));
                         }
                     } else if (-32..=-23).contains(&raw) {
-                        self.jpeg_quality = u8::try_from(raw + 32).unwrap_or(7);
+                        self.jpeg_quality = u8::try_from(raw + 32).ok();
                     }
                 }
                 EncodingId::Unknown(_) => {}
@@ -323,7 +319,7 @@ impl ClientEncoderState {
     ///
     /// The protocol requires them once, right after the first `SetEncodings` that requests each
     /// extension. Until then the viewer may not use it.
-    pub fn announce_extensions(&mut self, out: &mut BytesMut) -> Result<(), RfbError> {
+    pub fn announce_extensions(&mut self, out: &mut Vec<u8>) -> Result<(), RfbError> {
         if self.supports_fence && !self.fence_announced {
             self.fence_announced = true;
             ServerMessage::ServerFence {
@@ -346,9 +342,16 @@ impl ClientEncoderState {
         self.extended_mouse_buttons_announced
     }
 
+    /// Whether the next update carries something even if no pixels changed.
+    pub(crate) const fn has_announcements(&self) -> bool {
+        (self.supports_desktop_name && !self.desktop_name_announced)
+            || (self.supports_qemu_extended_keys && !self.qemu_extended_keys_announced)
+            || (self.supports_extended_mouse_buttons && !self.extended_mouse_buttons_announced)
+    }
+
     /// Appends a `DesktopName (-307)` pseudo-rectangle payload into a `FramebufferUpdate` body
     /// once when the viewer supports it. Returns `true` if appended.
-    fn maybe_append_desktop_name(&mut self, name: &str, out: &mut BytesMut) -> bool {
+    fn maybe_append_desktop_name(&mut self, name: &str, out: &mut Vec<u8>) -> bool {
         if !self.supports_desktop_name || self.desktop_name_announced {
             return false;
         }
@@ -364,7 +367,7 @@ impl ClientEncoderState {
 
     /// Appends a `CursorWithAlpha (-314)` or `Cursor (-239)` pseudo-rectangle payload into a
     /// `FramebufferUpdate` body if the viewer advertised cursor pseudo-encoding support.
-    fn append_cursor_rect(&self, cursor: &CapturedCursor, out: &mut BytesMut) -> bool {
+    fn append_cursor_rect(&self, cursor: &CapturedCursor, out: &mut Vec<u8>) -> bool {
         let pixel_count = usize::from(cursor.width) * usize::from(cursor.height);
         if cursor.rgba_premultiplied.len() < pixel_count * 4 {
             return false;
@@ -383,25 +386,20 @@ impl ClientEncoderState {
         }
         if self.supports_cursor {
             write_pseudo_header(rect, PseudoEncoding::Cursor, out);
-            let pf = self.pixel_format;
-            for px in cursor.rgba_premultiplied[..pixel_count * 4]
+            let packer = Packer::new(self.pixel_format, OutputPixelOrder::Rgba8);
+            let values: Vec<u32> = cursor.rgba_premultiplied[..pixel_count * 4]
                 .as_chunks::<4>()
                 .0
-            {
-                let a = u16::from(px[3]);
-                let rgb = if a == 0 {
-                    [0, 0, 0]
-                } else if a == 255 {
-                    [px[0], px[1], px[2]]
-                } else {
-                    [
-                        u8::try_from((u16::from(px[0]) * 255 / a).min(255)).unwrap_or(255),
-                        u8::try_from((u16::from(px[1]) * 255 / a).min(255)).unwrap_or(255),
-                        u8::try_from((u16::from(px[2]) * 255 / a).min(255)).unwrap_or(255),
-                    ]
-                };
-                write_wire_pixel(rgb, pf, out);
-            }
+                .iter()
+                .map(|&[r, g, b, a]| {
+                    let restore = |channel: u8| match a {
+                        0 => 0,
+                        _ => u8::try_from(u16::from(channel) * 255 / u16::from(a)).unwrap_or(255),
+                    };
+                    packer.pack([restore(r), restore(g), restore(b)])
+                })
+                .collect();
+            Layout::pixel(self.pixel_format).write(&values, out);
             let row_bytes = usize::from(cursor.width).div_ceil(8);
             let mut bitmask = vec![0u8; row_bytes * usize::from(cursor.height)];
             for y in 0..usize::from(cursor.height) {
@@ -419,83 +417,6 @@ impl ClientEncoderState {
         false
     }
 
-    /// Encodes a standalone `FramebufferUpdate (0)` carrying only a cursor shape update (used
-    /// when cursor shape changes while the viewer has a pending FBUR or continuous updates).
-    #[must_use]
-    pub fn encode_cursor_update(&self, cursor: &CapturedCursor, out: &mut BytesMut) -> bool {
-        let mut body = BytesMut::new();
-        if !self.append_cursor_rect(cursor, &mut body) {
-            return false;
-        }
-        out.put_u8(0); // FramebufferUpdate
-        out.put_u8(0); // padding
-        out.put_u16(1);
-        out.extend_from_slice(&body);
-        true
-    }
-
-    /// Encodes a complete `FramebufferUpdate (0)` with optional `DesktopName` announcement and
-    /// hardware cursor update bundled inside the same solicited update.
-    #[allow(clippy::too_many_arguments)]
-    pub fn encode_framebuffer_update_with_extras(
-        &mut self,
-        width: u16,
-        height: u16,
-        fb_order: OutputPixelOrder,
-        fb_pixels: &[u8],
-        move_rects: &[MoveRect],
-        dirty_rects: &[Rect],
-        desktop_name: Option<&str>,
-        cursor: Option<&CapturedCursor>,
-        out: &mut BytesMut,
-    ) -> Result<usize, RfbError> {
-        let mut extra_rects = BytesMut::new();
-        let mut extra_count = 0usize;
-        if let Some(name) = desktop_name
-            && self.maybe_append_desktop_name(name, &mut extra_rects)
-        {
-            extra_count += 1;
-        }
-        if let Some(cur) = cursor
-            && self.append_cursor_rect(cur, &mut extra_rects)
-        {
-            extra_count += 1;
-        }
-        let mut pixel_out = BytesMut::new();
-        let pixel_rects = self.encode_framebuffer_update(
-            width,
-            height,
-            fb_order,
-            fb_pixels,
-            move_rects,
-            dirty_rects,
-            &mut pixel_out,
-        )?;
-        let total = pixel_rects + extra_count;
-        if total == 0 {
-            return Ok(0);
-        }
-        if pixel_rects == 0 {
-            out.put_u8(0);
-            out.put_u8(0);
-            out.put_u16(u16::try_from(extra_count).unwrap_or(u16::MAX));
-            out.extend_from_slice(&extra_rects);
-            return Ok(extra_count);
-        }
-        let orig_count = u16::from_be_bytes([pixel_out[2], pixel_out[3]]);
-        let new_count = if orig_count == u16::MAX {
-            u16::MAX
-        } else {
-            u16::try_from(total).unwrap_or(u16::MAX)
-        };
-        out.put_u8(0);
-        out.put_u8(0);
-        out.put_u16(new_count);
-        out.extend_from_slice(&extra_rects);
-        out.extend_from_slice(&pixel_out[4..]);
-        Ok(total)
-    }
-
     /// Selects the highest-priority supported pixel encoding for this client.
     #[must_use]
     pub fn primary_encoding(&self) -> Encoding {
@@ -505,291 +426,254 @@ impl ClientEncoderState {
             .unwrap_or(Encoding::Raw)
     }
 
-    /// Encodes a complete `FramebufferUpdate (0)` message into `out` for `move_rects` and
-    /// `dirty_rects` sourced from `fb_pixels` (`width x height`, `fb_order`).
-    /// Moves are sent as pixels when the viewer cannot apply them with `CopyRect`.
+    /// Appends a complete `FramebufferUpdate (0)` message with the `moves` and `dirty` areas of
+    /// `frame` to `out` and returns its number of rectangles. Appends nothing when it is zero.
     ///
-    /// Prepends the `QemuExtendedKeyEvent` support pseudo-rectangle once.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    pub fn encode_framebuffer_update(
+    /// `desktop_name` and announcements of extensions are included once, `cursor` whenever it is
+    /// given. Moves are sent as pixels when the viewer cannot apply them with `CopyRect`.
+    pub fn encode_update(
         &mut self,
-        width: u16,
-        height: u16,
-        fb_order: OutputPixelOrder,
-        fb_pixels: &[u8],
-        move_rects: &[MoveRect],
-        dirty_rects: &[Rect],
-        out: &mut BytesMut,
+        frame: &CapturedFrame,
+        moves: &[MoveRect],
+        dirty: &[Rect],
+        desktop_name: Option<&str>,
+        cursor: Option<&CapturedCursor>,
+        out: &mut Vec<u8>,
     ) -> Result<usize, RfbError> {
-        let mut rect_payloads = BytesMut::with_capacity(64 * 1024);
-        let mut rect_count: usize = 0;
+        let start = out.len();
+        out.extend_from_slice(&[0; 4]); // Message type, padding and the count filled in below.
+        let mut count =
+            usize::from(desktop_name.is_some_and(|name| self.maybe_append_desktop_name(name, out)));
+        count += usize::from(cursor.is_some_and(|cursor| self.append_cursor_rect(cursor, out)));
+        count += self.append_announcements(out);
+        count += self.append_pixels(frame, moves, dirty, out)?;
+        if count == 0 {
+            out.truncate(start);
+            return Ok(0);
+        }
 
-        // 1. Announce QEMU extended key events and extended mouse buttons once.
-        if self.supports_qemu_extended_keys && !self.qemu_extended_keys_announced {
-            self.qemu_extended_keys_announced = true;
-            write_pseudo_header(
-                Rect::new(0, 0, 0, 0),
+        let header_count = if self.supports_last_rect && count > usize::from(u16::MAX) {
+            write_pseudo_header(Rect::new(0, 0, 0, 0), PseudoEncoding::LastRect, out);
+            u16::MAX
+        } else {
+            u16::try_from(count).unwrap_or(u16::MAX)
+        };
+        out[start + 2..start + 4].copy_from_slice(&header_count.to_be_bytes());
+        Ok(count)
+    }
+
+    /// Announces QEMU extended key events and extended mouse buttons once.
+    fn append_announcements(&mut self, out: &mut Vec<u8>) -> usize {
+        let mut count = 0;
+        for (supported, announced, encoding) in [
+            (
+                self.supports_qemu_extended_keys,
+                &mut self.qemu_extended_keys_announced,
                 PseudoEncoding::QemuExtendedKeyEvent,
-                &mut rect_payloads,
-            );
-            rect_count += 1;
-        }
-        if self.supports_extended_mouse_buttons && !self.extended_mouse_buttons_announced {
-            self.extended_mouse_buttons_announced = true;
-            write_pseudo_header(
-                Rect::new(0, 0, 0, 0),
+            ),
+            (
+                self.supports_extended_mouse_buttons,
+                &mut self.extended_mouse_buttons_announced,
                 PseudoEncoding::ExtendedMouseButtons,
-                &mut rect_payloads,
-            );
-            rect_count += 1;
+            ),
+        ] {
+            if supported && !*announced {
+                *announced = true;
+                write_pseudo_header(Rect::new(0, 0, 0, 0), encoding, out);
+                count += 1;
+            }
         }
+        count
+    }
 
-        // 2. Emit CopyRect rectangles for hardware DXGI MoveRects when supported by client.
+    fn append_pixels(
+        &mut self,
+        frame: &CapturedFrame,
+        moves: &[MoveRect],
+        dirty: &[Rect],
+        out: &mut Vec<u8>,
+    ) -> Result<usize, RfbError> {
+        let (width, height) = (frame.width, frame.height);
+        let mut count = 0;
+
         // Moves build on each other, so a single invalid one means all are sent as pixels.
         let use_copyrect = self.supports_copyrect
-            && move_rects.iter().all(|mv| {
+            && moves.iter().all(|mv| {
                 let src = Rect::new(mv.src_x, mv.src_y, mv.dst.width, mv.dst.height);
                 mv.dst.validate_bounds(width, height).is_ok()
                     && src.validate_bounds(width, height).is_ok()
             });
         if use_copyrect {
-            for mv in move_rects.iter().filter(|mv| !mv.dst.is_empty()) {
-                RectHeader {
-                    rect: mv.dst,
-                    encoding: EncodingId::Encoding(Encoding::CopyRect),
-                }
-                .encode(&mut rect_payloads);
-                rect_payloads.put_u16(mv.src_x);
-                rect_payloads.put_u16(mv.src_y);
-                rect_count += 1;
+            for mv in moves.iter().filter(|mv| !mv.dst.is_empty()) {
+                write_header(mv.dst, Encoding::CopyRect, out);
+                out.put_u16(mv.src_x);
+                out.put_u16(mv.src_y);
+                count += 1;
             }
         }
 
-        // 3. Emit pixel rectangles using the viewer's highest-priority encoding.
-        let enc = self.primary_encoding();
-        let moved_pixels = if use_copyrect { &[] } else { move_rects };
-        for raw_rect in moved_pixels
-            .iter()
-            .map(|mv| mv.dst)
-            .chain(dirty_rects.iter().copied())
-        {
-            let Some(rect) = clamp_rect(raw_rect, width, height) else {
+        let encoding = self.primary_encoding();
+        let tile = match encoding {
+            Encoding::Tight => tight::TILE,
+            _ => (u16::MAX, u16::MAX),
+        };
+        let moved_pixels = if use_copyrect { &[] } else { moves };
+        let areas = moved_pixels.iter().map(|mv| mv.dst);
+        for area in areas.chain(dirty.iter().copied()) {
+            let Some(area) = clamp_rect(area, width, height) else {
                 continue;
             };
-            match enc {
-                Encoding::Tight => {
-                    // Tight tiles max 2048 wide (standard convention: split into <= 256x256 chunks
-                    // so small UI areas stay solid/palette and stream fast).
-                    let mut ty = 0u16;
-                    while ty < rect.height {
-                        let th = (rect.height - ty).min(128);
-                        let mut tx = 0u16;
-                        while tx < rect.width {
-                            let tw = (rect.width - tx).min(256);
-                            let sub = Rect::new(rect.x + tx, rect.y + ty, tw, th);
-                            self.encode_tight_rect(
-                                width,
-                                fb_order,
-                                fb_pixels,
-                                sub,
-                                &mut rect_payloads,
-                            )?;
-                            rect_count += 1;
-                            tx = tx.saturating_add(256);
-                        }
-                        ty = ty.saturating_add(128);
-                    }
-                }
-                Encoding::Zrle => {
-                    self.encode_zrle_rect(width, fb_order, fb_pixels, rect, &mut rect_payloads)?;
-                    rect_count += 1;
-                }
-                Encoding::Hextile => {
-                    encode_hextile_rect(
-                        width,
-                        fb_order,
-                        fb_pixels,
-                        rect,
-                        self.pixel_format,
-                        &mut rect_payloads,
-                    );
-                    rect_count += 1;
-                }
-                _ => {
-                    encode_raw_rect(
-                        width,
-                        fb_order,
-                        fb_pixels,
-                        rect,
-                        self.pixel_format,
-                        &mut rect_payloads,
-                    );
-                    rect_count += 1;
-                }
+            for rect in tiles(area, tile) {
+                write_header(rect, encoding, out);
+                self.pixels.encode(
+                    encoding,
+                    self.pixel_format,
+                    self.jpeg_quality,
+                    frame,
+                    rect,
+                    out,
+                )?;
+                count += 1;
             }
         }
-
-        if rect_count == 0 {
-            return Ok(0);
-        }
-
-        let header_count = if self.supports_last_rect && rect_count > usize::from(u16::MAX) {
-            write_pseudo_header(
-                Rect::new(0, 0, 0, 0),
-                PseudoEncoding::LastRect,
-                &mut rect_payloads,
-            );
-            u16::MAX
-        } else {
-            u16::try_from(rect_count).unwrap_or(u16::MAX)
-        };
-
-        out.put_u8(0); // ServerMessageType::FramebufferUpdate
-        out.put_u8(0); // padding
-        out.put_u16(header_count);
-        out.extend_from_slice(&rect_payloads);
-        Ok(rect_count)
-    }
-
-    fn encode_zrle_rect(
-        &mut self,
-        fb_width: u16,
-        fb_order: OutputPixelOrder,
-        fb_pixels: &[u8],
-        rect: Rect,
-        out: &mut BytesMut,
-    ) -> Result<(), RfbError> {
-        let pf = self.pixel_format;
-        let cpixel_mode = ZrleCpixelMode::from_pf(pf);
-        self.scratch.clear();
-
-        let stride = usize::from(fb_width) * 4;
-        let mut ty = 0u16;
-        while ty < rect.height {
-            let th = (rect.height - ty).min(64);
-            let mut tx = 0u16;
-            while tx < rect.width {
-                let tw = (rect.width - tx).min(64);
-                let first_rgb = read_rgb(fb_pixels, stride, fb_order, rect.x + tx, rect.y + ty);
-                let mut is_solid = true;
-                'solid_check: for dy in 0..th {
-                    for dx in 0..tw {
-                        if read_rgb(
-                            fb_pixels,
-                            stride,
-                            fb_order,
-                            rect.x + tx + dx,
-                            rect.y + ty + dy,
-                        ) != first_rgb
-                        {
-                            is_solid = false;
-                            break 'solid_check;
-                        }
-                    }
-                }
-
-                if is_solid {
-                    // ZRLE subencoding 1: Solid colour tile
-                    self.scratch.push(1);
-                    cpixel_mode.write_rgb(first_rgb, pf, &mut self.scratch);
-                } else {
-                    // ZRLE subencoding 0: Raw tile
-                    self.scratch.push(0);
-                    for dy in 0..th {
-                        for dx in 0..tw {
-                            let rgb = read_rgb(
-                                fb_pixels,
-                                stride,
-                                fb_order,
-                                rect.x + tx + dx,
-                                rect.y + ty + dy,
-                            );
-                            cpixel_mode.write_rgb(rgb, pf, &mut self.scratch);
-                        }
-                    }
-                }
-
-                tx = tx.saturating_add(64);
-            }
-            ty = ty.saturating_add(64);
-        }
-
-        let compressed = deflate_sync(&mut self.zrle_comp, &self.scratch)?;
-        RectHeader {
-            rect,
-            encoding: EncodingId::Encoding(Encoding::Zrle),
-        }
-        .encode(out);
-        let len_u32 = u32::try_from(compressed.len()).map_err(|_| RfbError::LimitExceeded {
-            context: "ZRLE.encode_length",
-            actual: compressed.len(),
-            limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX),
-        })?;
-        out.put_u32(len_u32);
-        out.extend_from_slice(&compressed);
-        Ok(())
-    }
-
-    fn encode_tight_rect(
-        &mut self,
-        fb_width: u16,
-        fb_order: OutputPixelOrder,
-        fb_pixels: &[u8],
-        rect: Rect,
-        out: &mut BytesMut,
-    ) -> Result<(), RfbError> {
-        let pf = self.pixel_format;
-        let use_tpixel3 = uses_3byte_tpixel(pf);
-        let stride = usize::from(fb_width) * 4;
-
-        let first_rgb = read_rgb(fb_pixels, stride, fb_order, rect.x, rect.y);
-        let mut is_solid = true;
-        'solid_check: for dy in 0..rect.height {
-            for dx in 0..rect.width {
-                if read_rgb(fb_pixels, stride, fb_order, rect.x + dx, rect.y + dy) != first_rgb {
-                    is_solid = false;
-                    break 'solid_check;
-                }
-            }
-        }
-
-        RectHeader {
-            rect,
-            encoding: EncodingId::Encoding(Encoding::Tight),
-        }
-        .encode(out);
-
-        if is_solid {
-            // Tight Fill mode: control byte 0x80 (high nibble 8, no stream resets) + 1 TPIXEL
-            out.put_u8(0x80);
-            write_tpixel(first_rgb, pf, use_tpixel3, out);
-            return Ok(());
-        }
-
-        // Tight Basic Copy filter using persistent zlib stream 0 (control byte 0x00).
-        self.scratch.clear();
-        let tlen = if use_tpixel3 { 3 } else { pf.bytes_per_pixel() };
-        self.scratch.reserve(rect.pixel_count() * tlen);
-        for dy in 0..rect.height {
-            for dx in 0..rect.width {
-                let rgb = read_rgb(fb_pixels, stride, fb_order, rect.x + dx, rect.y + dy);
-                write_tpixel_vec(rgb, pf, use_tpixel3, &mut self.scratch);
-            }
-        }
-
-        out.put_u8(0x00); // stream 0, no filter (Copy)
-        if self.scratch.len() < 12 {
-            out.extend_from_slice(&self.scratch);
-        } else {
-            let compressed = deflate_sync(&mut self.tight_comps[0], &self.scratch)?;
-            write_tight_compact_len(compressed.len(), out)?;
-            out.extend_from_slice(&compressed);
-        }
-        Ok(())
+        Ok(count)
     }
 }
 
-fn write_pseudo_header(rect: Rect, pseudo: PseudoEncoding, out: &mut BytesMut) {
+/// Compression state and buffers for the pixels of one viewer.
+struct PixelEncoder {
+    packer: Packer,
+    /// Persistent `ZRLE` zlib stream.
+    zrle: Compress,
+    tight: TightEncoder,
+    palette: Palette,
+    /// Wire values of the current piece and their palette indices.
+    values: Vec<u32>,
+    indices: Vec<u8>,
+    /// Uncompressed `ZRLE` tiles.
+    scratch: Vec<u8>,
+}
+
+impl PixelEncoder {
+    fn new(pf: PixelFormat, level: Compression) -> Self {
+        let stream = || Compress::new(level, true);
+        Self {
+            packer: Packer::new(pf, OutputPixelOrder::Bgra8),
+            zrle: stream(),
+            tight: TightEncoder::new([stream(), stream(), stream(), stream()]),
+            palette: Palette::new(),
+            values: Vec::new(),
+            indices: Vec::new(),
+            scratch: Vec::new(),
+        }
+    }
+
+    /// Changes the zlib level. The viewer keeps inflating the same streams, so new ones would
+    /// desynchronize it.
+    fn set_level(&mut self, level: Compression) {
+        for stream in std::iter::once(&mut self.zrle).chain(&mut self.tight.streams) {
+            if let Err(err) = stream.set_level(level) {
+                tracing::warn!(target: "RfbServer", %err, "Keeping previous zlib level");
+            }
+        }
+    }
+
+    /// Appends the payload of `rect` in `encoding` to `out`.
+    fn encode(
+        &mut self,
+        encoding: Encoding,
+        pf: PixelFormat,
+        jpeg_quality: Option<u8>,
+        frame: &CapturedFrame,
+        rect: Rect,
+        out: &mut Vec<u8>,
+    ) -> Result<(), RfbError> {
+        if !self.packer.is_for(pf, frame.order) {
+            self.packer = Packer::new(pf, frame.order);
+        }
+        let view = FrameView {
+            width: frame.width,
+            order: frame.order,
+            pixels: &frame.pixels,
+        };
+        match encoding {
+            Encoding::Tight => {
+                self.load(view, rect);
+                self.tight.encode(
+                    view,
+                    rect,
+                    &self.values,
+                    Layout::tpixel(pf),
+                    jpeg_quality.map(|level| (level, &frame.jpeg_tiles)),
+                    &mut self.palette,
+                    &mut self.indices,
+                    out,
+                )
+            }
+            Encoding::Zrle => {
+                self.scratch.clear();
+                for tile in tiles(rect, (zrle::TILE, zrle::TILE)) {
+                    self.load(view, tile);
+                    zrle::encode_tile(
+                        &self.values,
+                        usize::from(tile.width),
+                        Layout::cpixel(pf),
+                        &mut self.palette,
+                        &mut self.indices,
+                        &mut self.scratch,
+                    );
+                }
+                let start = out.len();
+                out.extend_from_slice(&[0; 4]);
+                deflate(&mut self.zrle, &self.scratch, out)?;
+                let len = out.len() - start - 4;
+                let wire_len = u32::try_from(len)
+                    .map_err(|_| limit_exceeded("ZRLE.encode_length", len, u32::MAX as usize))?;
+                out[start..start + 4].copy_from_slice(&wire_len.to_be_bytes());
+                Ok(())
+            }
+            Encoding::Hextile => {
+                let mut background = None;
+                for tile in tiles(rect, (hextile::TILE, hextile::TILE)) {
+                    self.load(view, tile);
+                    hextile::encode_tile(&self.values, Layout::pixel(pf), &mut background, out);
+                }
+                Ok(())
+            }
+            _ => {
+                for row in view.rows(rect) {
+                    if self.packer.copies_rows() {
+                        out.extend_from_slice(row);
+                    } else {
+                        self.values.clear();
+                        self.packer.pack_row(row, &mut self.values);
+                        Layout::pixel(pf).write(&self.values, out);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Reads the wire values of `rect` into `values`.
+    fn load(&mut self, view: FrameView<'_>, rect: Rect) {
+        self.values.clear();
+        self.values.reserve(rect.pixel_count());
+        for row in view.rows(rect) {
+            self.packer.pack_row(row, &mut self.values);
+        }
+    }
+}
+
+fn write_header(rect: Rect, encoding: Encoding, out: &mut Vec<u8>) {
+    RectHeader {
+        rect,
+        encoding: EncodingId::Encoding(encoding),
+    }
+    .encode(out);
+}
+
+fn write_pseudo_header(rect: Rect, pseudo: PseudoEncoding, out: &mut Vec<u8>) {
     RectHeader {
         rect,
         encoding: EncodingId::Pseudo(pseudo),
@@ -803,327 +687,49 @@ fn clamp_rect(rect: Rect, width: u16, height: u16) -> Option<Rect> {
     }
     let w = rect.width.min(width - rect.x);
     let h = rect.height.min(height - rect.y);
-    if w == 0 || h == 0 {
-        None
-    } else {
-        Some(Rect::new(rect.x, rect.y, w, h))
+    Some(Rect::new(rect.x, rect.y, w, h))
+}
+
+/// Splits `rect` into pieces of at most `width x height`, row by row.
+fn tiles(rect: Rect, (width, height): (u16, u16)) -> impl Iterator<Item = Rect> {
+    (0..rect.height)
+        .step_by(usize::from(height))
+        .flat_map(move |y| {
+            (0..rect.width).step_by(usize::from(width)).map(move |x| {
+                Rect::new(
+                    rect.x + x,
+                    rect.y + y,
+                    (rect.width - x).min(width),
+                    (rect.height - y).min(height),
+                )
+            })
+        })
+}
+
+const fn limit_exceeded(context: &'static str, actual: usize, limit: usize) -> RfbError {
+    RfbError::LimitExceeded {
+        context,
+        actual,
+        limit,
     }
 }
 
-#[inline]
-fn read_rgb(
-    fb_pixels: &[u8],
-    stride: usize,
-    fb_order: OutputPixelOrder,
-    x: u16,
-    y: u16,
-) -> [u8; 3] {
-    let off = usize::from(y) * stride + usize::from(x) * 4;
-    match fb_order {
-        OutputPixelOrder::Rgba8 => [fb_pixels[off], fb_pixels[off + 1], fb_pixels[off + 2]],
-        OutputPixelOrder::Bgra8 => [fb_pixels[off + 2], fb_pixels[off + 1], fb_pixels[off]],
-    }
-}
-
-fn encode_raw_rect(
-    fb_width: u16,
-    fb_order: OutputPixelOrder,
-    fb_pixels: &[u8],
-    rect: Rect,
-    pf: PixelFormat,
-    out: &mut BytesMut,
-) {
-    RectHeader {
-        rect,
-        encoding: EncodingId::Encoding(Encoding::Raw),
-    }
-    .encode(out);
-
-    let stride = usize::from(fb_width) * 4;
-    let fast_same_rgba = fb_order == OutputPixelOrder::Rgba8 && pf == PixelFormat::rgba8888();
-    let fast_same_bgra = fb_order == OutputPixelOrder::Bgra8 && pf == PixelFormat::bgra8888();
-
-    if fast_same_rgba || fast_same_bgra {
-        let row_bytes = usize::from(rect.width) * 4;
-        for dy in 0..usize::from(rect.height) {
-            let off = (usize::from(rect.y) + dy) * stride + usize::from(rect.x) * 4;
-            out.extend_from_slice(&fb_pixels[off..off + row_bytes]);
-        }
-        return;
-    }
-
-    for dy in 0..rect.height {
-        for dx in 0..rect.width {
-            let rgb = read_rgb(fb_pixels, stride, fb_order, rect.x + dx, rect.y + dy);
-            write_wire_pixel(rgb, pf, out);
-        }
-    }
-}
-
-fn encode_hextile_rect(
-    fb_width: u16,
-    fb_order: OutputPixelOrder,
-    fb_pixels: &[u8],
-    rect: Rect,
-    pf: PixelFormat,
-    out: &mut BytesMut,
-) {
-    const SUB_RAW: u8 = 1 << 0;
-    const SUB_BG: u8 = 1 << 1;
-
-    RectHeader {
-        rect,
-        encoding: EncodingId::Encoding(Encoding::Hextile),
-    }
-    .encode(out);
-
-    let stride = usize::from(fb_width) * 4;
-    let mut last_bg: Option<[u8; 3]> = None;
-
-    let mut ty = 0u16;
-    while ty < rect.height {
-        let th = (rect.height - ty).min(16);
-        let mut tx = 0u16;
-        while tx < rect.width {
-            let tw = (rect.width - tx).min(16);
-            let first = read_rgb(fb_pixels, stride, fb_order, rect.x + tx, rect.y + ty);
-            let mut is_solid = true;
-            'check: for dy in 0..th {
-                for dx in 0..tw {
-                    if read_rgb(
-                        fb_pixels,
-                        stride,
-                        fb_order,
-                        rect.x + tx + dx,
-                        rect.y + ty + dy,
-                    ) != first
-                    {
-                        is_solid = false;
-                        break 'check;
-                    }
-                }
-            }
-
-            if is_solid {
-                if last_bg == Some(first) {
-                    out.put_u8(0); // reuse previous background
-                } else {
-                    out.put_u8(SUB_BG);
-                    write_wire_pixel(first, pf, out);
-                    last_bg = Some(first);
-                }
-            } else {
-                out.put_u8(SUB_RAW);
-                last_bg = None;
-                for dy in 0..th {
-                    for dx in 0..tw {
-                        let rgb = read_rgb(
-                            fb_pixels,
-                            stride,
-                            fb_order,
-                            rect.x + tx + dx,
-                            rect.y + ty + dy,
-                        );
-                        write_wire_pixel(rgb, pf, out);
-                    }
-                }
-            }
-            tx = tx.saturating_add(16);
-        }
-        ty = ty.saturating_add(16);
-    }
-}
-
-#[inline]
-fn pack_pixel_u32(rgb: [u8; 3], pf: PixelFormat) -> u32 {
-    let r = (u32::from(rgb[0]) * u32::from(pf.red_max) + 127) / 255;
-    let g = (u32::from(rgb[1]) * u32::from(pf.green_max) + 127) / 255;
-    let b = (u32::from(rgb[2]) * u32::from(pf.blue_max) + 127) / 255;
-    (r << pf.red_shift) | (g << pf.green_shift) | (b << pf.blue_shift)
-}
-
-#[inline]
-fn write_wire_pixel(rgb: [u8; 3], pf: PixelFormat, out: &mut BytesMut) {
-    let val = pack_pixel_u32(rgb, pf);
-    match pf.bits_per_pixel {
-        #[allow(clippy::cast_possible_truncation)]
-        8 => out.put_u8(val as u8),
-        #[allow(clippy::cast_possible_truncation)]
-        16 => {
-            if pf.big_endian {
-                out.put_u16(val as u16);
-            } else {
-                out.put_u16_le(val as u16);
-            }
-        }
-        _ => {
-            if pf.big_endian {
-                out.put_u32(val);
-            } else {
-                out.put_u32_le(val);
-            }
-        }
-    }
-}
-
-#[inline]
-fn write_wire_pixel_vec(rgb: [u8; 3], pf: PixelFormat, out: &mut Vec<u8>) {
-    let val = pack_pixel_u32(rgb, pf);
-    match pf.bits_per_pixel {
-        #[allow(clippy::cast_possible_truncation)]
-        8 => out.push(val as u8),
-        #[allow(clippy::cast_possible_truncation)]
-        16 => {
-            let b = if pf.big_endian {
-                (val as u16).to_be_bytes()
-            } else {
-                (val as u16).to_le_bytes()
-            };
-            out.extend_from_slice(&b);
-        }
-        _ => {
-            let b = if pf.big_endian {
-                val.to_be_bytes()
-            } else {
-                val.to_le_bytes()
-            };
-            out.extend_from_slice(&b);
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum ZrleCpixelMode {
-    Full,
-    ThreeLow,
-    ThreeHigh,
-}
-
-impl ZrleCpixelMode {
-    const fn from_pf(pf: PixelFormat) -> Self {
-        if pf.true_colour && pf.bits_per_pixel == 32 && pf.depth <= 24 {
-            let mask = ((pf.red_max as u32) << pf.red_shift)
-                | ((pf.green_max as u32) << pf.green_shift)
-                | ((pf.blue_max as u32) << pf.blue_shift);
-            if (mask & 0xFF00_0000) == 0 {
-                return Self::ThreeLow;
-            }
-            if mask.trailing_zeros() >= 8 {
-                return Self::ThreeHigh;
-            }
-        }
-        Self::Full
-    }
-
-    #[inline]
-    fn write_rgb(self, rgb: [u8; 3], pf: PixelFormat, out: &mut Vec<u8>) {
-        match self {
-            Self::Full => write_wire_pixel_vec(rgb, pf, out),
-            Self::ThreeLow => {
-                let val = pack_pixel_u32(rgb, pf);
-                let b = if pf.big_endian {
-                    let full = val.to_be_bytes();
-                    [full[1], full[2], full[3]]
-                } else {
-                    let full = val.to_le_bytes();
-                    [full[0], full[1], full[2]]
-                };
-                out.extend_from_slice(&b);
-            }
-            Self::ThreeHigh => {
-                let val = pack_pixel_u32(rgb, pf);
-                let b = if pf.big_endian {
-                    let full = val.to_be_bytes();
-                    [full[0], full[1], full[2]]
-                } else {
-                    let full = val.to_le_bytes();
-                    [full[1], full[2], full[3]]
-                };
-                out.extend_from_slice(&b);
-            }
-        }
-    }
-}
-
-const fn uses_3byte_tpixel(pf: PixelFormat) -> bool {
-    pf.true_colour
-        && pf.bits_per_pixel == 32
-        && pf.depth == 24
-        && pf.red_max == 255
-        && pf.green_max == 255
-        && pf.blue_max == 255
-}
-
-#[inline]
-fn write_tpixel(rgb: [u8; 3], pf: PixelFormat, use_3byte: bool, out: &mut BytesMut) {
-    if use_3byte {
-        out.extend_from_slice(&rgb);
-    } else {
-        write_wire_pixel(rgb, pf, out);
-    }
-}
-
-#[inline]
-fn write_tpixel_vec(rgb: [u8; 3], pf: PixelFormat, use_3byte: bool, out: &mut Vec<u8>) {
-    if use_3byte {
-        out.extend_from_slice(&rgb);
-    } else {
-        write_wire_pixel_vec(rgb, pf, out);
-    }
-}
-
-fn write_tight_compact_len(len: usize, out: &mut BytesMut) -> Result<(), RfbError> {
-    if len > 0x003F_FFFF {
-        return Err(RfbError::LimitExceeded {
-            context: "Tight.compact_length",
-            actual: len,
-            limit: 0x003F_FFFF,
-        });
-    }
-    #[allow(clippy::cast_possible_truncation)]
-    let mut b0 = (len & 0x7F) as u8;
-    if len <= 0x7F {
-        out.put_u8(b0);
-        return Ok(());
-    }
-    b0 |= 0x80;
-    out.put_u8(b0);
-    #[allow(clippy::cast_possible_truncation)]
-    let mut b1 = ((len >> 7) & 0x7F) as u8;
-    if len <= 0x3FFF {
-        out.put_u8(b1);
-        return Ok(());
-    }
-    b1 |= 0x80;
-    out.put_u8(b1);
-    #[allow(clippy::cast_possible_truncation)]
-    out.put_u8(((len >> 14) & 0xFF) as u8);
-    Ok(())
-}
-
-fn deflate_sync(comp: &mut Compress, input: &[u8]) -> Result<Vec<u8>, RfbError> {
-    let mut out = Vec::with_capacity(input.len() / 2 + 64);
-    let mut in_pos = 0usize;
-    let mut chunk = [0u8; 16 * 1024];
-
+/// Appends the compressed `input` to `out` and flushes, so that the viewer can decode all of it.
+fn deflate(stream: &mut Compress, input: &[u8], out: &mut Vec<u8>) -> Result<(), RfbError> {
+    let mut rest = input;
+    out.reserve(input.len() / 4 + 64);
     loop {
-        let before_in = comp.total_in();
-        let before_out = comp.total_out();
-        let status = comp
-            .compress(&input[in_pos..], &mut chunk, FlushCompress::Sync)
-            .map_err(|e| RfbError::ProtocolViolation(format!("zlib compress failed: {e}")))?;
-        let consumed = usize::try_from(comp.total_in() - before_in).unwrap_or(0);
-        let produced = usize::try_from(comp.total_out() - before_out).unwrap_or(0);
-        in_pos = in_pos.saturating_add(consumed);
-        if produced > 0 {
-            out.extend_from_slice(&chunk[..produced]);
+        let before = stream.total_in();
+        stream
+            .compress_vec(rest, out, FlushCompress::Sync)
+            .map_err(|err| RfbError::ProtocolViolation(format!("zlib compress failed: {err}")))?;
+        rest = &rest[usize::try_from(stream.total_in() - before).unwrap_or(rest.len())..];
+        // Zlib is done once it leaves some of the output space unused.
+        if rest.is_empty() && out.len() < out.capacity() {
+            return Ok(());
         }
-        if matches!(status, Status::StreamEnd) || (in_pos >= input.len() && produced < chunk.len())
-        {
-            break;
-        }
+        out.reserve(rest.len() / 4 + 4096);
     }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -1131,6 +737,19 @@ mod tests {
     use super::*;
     use rfb_decode::Dispatcher;
     use rfb_framebuffer::FullFramePixelBuffer;
+
+    fn frame(width: u16, height: u16, pixels: &[u8]) -> CapturedFrame {
+        CapturedFrame {
+            width,
+            height,
+            origin: (0, 0),
+            order: OutputPixelOrder::Rgba8,
+            pixels: pixels.to_vec().into(),
+            move_rects: Vec::new(),
+            dirty_rects: Vec::new(),
+            jpeg_tiles: JpegTiles::default(),
+        }
+    }
 
     fn sample_rgba_frame(w: u16, h: u16) -> Vec<u8> {
         let mut buf = vec![0u8; usize::from(w) * usize::from(h) * 4];
@@ -1169,14 +788,13 @@ mod tests {
             let mut encoder = ClientEncoderState::new(pf);
             encoder.apply_set_encodings(&[EncodingId::Encoding(enc)]);
 
-            let mut wire = BytesMut::new();
-            let rects = encoder.encode_framebuffer_update(
-                w,
-                h,
-                OutputPixelOrder::Rgba8,
-                &frame,
+            let mut wire = Vec::new();
+            let rects = encoder.encode_update(
+                &self::frame(w, h, &frame),
                 &[],
                 &[Rect::new(0, 0, w, h)],
+                None,
+                None,
                 &mut wire,
             )?;
             assert!(rects >= 1);
@@ -1211,10 +829,191 @@ mod tests {
         let mut slice = &wire[4..];
         for _ in 0..count {
             let hdr = RectHeader::decode(&mut slice)?;
+            let _ = fb.take_dirty_region();
             dispatcher.dispatch(hdr, &mut slice, fb).await?;
+            assert_eq!(fb.dirty_region().rects(), &[hdr.rect], "damage");
         }
         assert_eq!(slice.len(), 0, "unread bytes after update");
         Ok(count)
+    }
+
+    /// Pictures that make the encoders choose different methods.
+    #[allow(clippy::cast_possible_truncation)]
+    fn pictures(width: usize, height: usize) -> Vec<(&'static str, Vec<u8>)> {
+        let draw = |colour: &dyn Fn(usize, usize) -> [usize; 3]| -> Vec<u8> {
+            (0..width * height)
+                .flat_map(|i| {
+                    let [r, g, b] = colour(i % width, i / width).map(|v| v as u8);
+                    [r, g, b, 255]
+                })
+                .collect()
+        };
+        let noise = |x: usize, y: usize| (x * 7919 + y * 104_729 + x * y * 31) % 251;
+        vec![
+            ("plain", draw(&|_, _| [30, 60, 90])),
+            (
+                "text",
+                draw(&|x, y| [if noise(x, y) < 40 { 0 } else { 250 }; 3]),
+            ),
+            (
+                "icons",
+                draw(&|x, y| [(noise(x / 3, y / 5) % 13) * 17, 40, (x / 16 % 3) * 90]),
+            ),
+            (
+                "bars",
+                draw(&|x, y| [(x / 20) * 11, (y / 30) * 40, noise(x / 40, y / 40)]),
+            ),
+            ("gradient", draw(&|x, y| [(x + y) / 3, x / 2 + 20, y + 40])),
+            (
+                "photo",
+                draw(&|x, y| {
+                    let grain = noise(x, y) % 9;
+                    [
+                        (x / 2 + grain) % 200,
+                        (y + grain * 2) % 200,
+                        (x + y) / 3 + grain,
+                    ]
+                }),
+            ),
+            (
+                "noise",
+                draw(&|x, y| [noise(x, y), noise(y, x), noise(x + y, x)]),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn every_method_shows_the_same_picture_as_raw() -> Result<(), RfbError> {
+        // Neither side is a multiple of any tile size.
+        let (w, h) = (333u16, 141u16);
+        let area = [Rect::new(3, 5, 325, 131), Rect::new(0, 0, 1, 1)];
+        let big_endian = PixelFormat {
+            big_endian: true,
+            ..PixelFormat::bgra8888()
+        };
+        let formats = [
+            PixelFormat::rgba8888(),
+            PixelFormat::bgra8888(),
+            big_endian,
+            PixelFormat::rgb565(),
+            PixelFormat::rgb332(),
+        ];
+        for pf in formats {
+            for (enc, jpeg) in [
+                (Encoding::Hextile, false),
+                (Encoding::Zrle, false),
+                (Encoding::Tight, false),
+                (Encoding::Tight, true),
+            ] {
+                // All pictures use one connection, so the zlib streams have to stay in sync.
+                let mut encoders = [Encoding::Raw, enc].map(|enc| {
+                    let mut encoder = ClientEncoderState::new(pf);
+                    let mut list = vec![EncodingId::Encoding(enc)];
+                    if jpeg {
+                        list.push(EncodingId::Pseudo(PseudoEncoding::jpeg_quality(9)));
+                    }
+                    encoder.apply_set_encodings(&list);
+                    (encoder, Dispatcher::new())
+                });
+                for (name, picture) in pictures(usize::from(w), usize::from(h)) {
+                    let frame = frame(w, h, &picture);
+                    let mut shown = Vec::new();
+                    for (encoder, dispatcher) in &mut encoders {
+                        let mut fb = FullFramePixelBuffer::new(w, h, pf, OutputPixelOrder::Rgba8)?;
+                        let mut wire = Vec::new();
+                        encoder.encode_update(&frame, &[], &area, None, None, &mut wire)?;
+                        apply_update(&wire, dispatcher, &mut fb).await?;
+                        shown.push(fb.as_bytes().to_vec());
+                    }
+                    let error = shown[0]
+                        .iter()
+                        .zip(&shown[1])
+                        .map(|(a, b)| a.abs_diff(*b))
+                        .max();
+                    // Quality 9 still rounds. RGB565 only keeps 5 bits of the original.
+                    let allowed = match (jpeg, pf.bits_per_pixel) {
+                        (true, 32) => 12,
+                        (true, 16) => 20,
+                        _ => 0,
+                    };
+                    assert!(
+                        error <= Some(allowed),
+                        "{name} {enc:?} jpeg {jpeg} {pf:?}: {error:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn updates_are_smaller_than_plain_zlib() -> Result<(), RfbError> {
+        let (w, h) = (640u16, 360u16);
+        let pf = PixelFormat::bgra8888();
+        for (name, picture) in pictures(usize::from(w), usize::from(h)) {
+            let frame = frame(w, h, &picture);
+            let size = |list: &[EncodingId]| -> Result<usize, RfbError> {
+                let mut encoder = ClientEncoderState::new(pf);
+                encoder.apply_set_encodings(list);
+                let mut wire = Vec::new();
+                let area = [Rect::new(0, 0, w, h)];
+                encoder.encode_update(&frame, &[], &area, None, None, &mut wire)?;
+                Ok(wire.len())
+            };
+            let tight = EncodingId::Encoding(Encoding::Tight);
+            let lossless = size(&[tight])?;
+            let jpeg = size(&[tight, EncodingId::Pseudo(PseudoEncoding::jpeg_quality(6))])?;
+            let zrle = size(&[EncodingId::Encoding(Encoding::Zrle)])?;
+            // What both encodings amounted to before: 3 bytes per pixel in one zlib stream.
+            let rgb: Vec<u8> = picture
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|&[r, g, b, _]| [r, g, b])
+                .collect();
+            let mut plain = Vec::new();
+            deflate(
+                &mut Compress::new(Compression::new(2), true),
+                &rgb,
+                &mut plain,
+            )?;
+            match name {
+                "text" | "icons" => {
+                    assert!(
+                        lossless * 3 < plain.len() * 2 && zrle * 3 < plain.len() * 2,
+                        "{name}"
+                    );
+                }
+                "gradient" => assert!(lossless < plain.len(), "{name}"),
+                "photo" => assert!(jpeg * 4 < plain.len(), "{name}"),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn viewers_share_compressed_jpeg_pieces() -> Result<(), RfbError> {
+        let (w, h) = (256u16, 128u16);
+        let mut pictures = pictures(usize::from(w), usize::from(h));
+        let (_, photo) = pictures.remove(5);
+        let frame = frame(w, h, &photo);
+        let mut updates = Vec::new();
+        // The pixel format does not matter for JPEG.
+        for pf in [PixelFormat::bgra8888(), PixelFormat::rgb565()] {
+            let mut encoder = ClientEncoderState::new(pf);
+            encoder.apply_set_encodings(&[
+                EncodingId::Encoding(Encoding::Tight),
+                EncodingId::Pseudo(PseudoEncoding::jpeg_quality(6)),
+            ]);
+            let mut wire = Vec::new();
+            let area = [Rect::new(0, 0, w, h)];
+            encoder.encode_update(&frame, &[], &area, None, None, &mut wire)?;
+            updates.push(wire);
+        }
+        assert_eq!(updates[0], updates[1]);
+        assert_eq!(frame.jpeg_tiles.len(), 1);
+        Ok(())
     }
 
     #[tokio::test]
@@ -1236,14 +1035,13 @@ mod tests {
                 for px in frame.as_chunks_mut::<4>().0 {
                     px[0] = px[0].wrapping_mul(7).wrapping_add(px[1]);
                 }
-                let mut wire = BytesMut::new();
-                encoder.encode_framebuffer_update(
-                    w,
-                    h,
-                    OutputPixelOrder::Rgba8,
-                    &frame,
+                let mut wire = Vec::new();
+                encoder.encode_update(
+                    &self::frame(w, h, &frame),
                     &[],
                     &[Rect::new(0, 0, w, h)],
+                    None,
+                    None,
                     &mut wire,
                 )?;
                 apply_update(&wire, &mut dispatcher, &mut fb).await?;
@@ -1286,15 +1084,14 @@ mod tests {
             let mut dispatcher = Dispatcher::new();
             let mut fb = FullFramePixelBuffer::new(w, h, pf, OutputPixelOrder::Rgba8)?;
 
-            let mut wire = BytesMut::new();
+            let mut wire = Vec::new();
             let full = [Rect::new(0, 0, w, h)];
-            let order = OutputPixelOrder::Rgba8;
-            encoder.encode_framebuffer_update(w, h, order, &before, &[], &full, &mut wire)?;
+            encoder.encode_update(&frame(w, h, &before), &[], &full, None, None, &mut wire)?;
             apply_update(&wire, &mut dispatcher, &mut fb).await?;
 
             wire.clear();
             let sent =
-                encoder.encode_framebuffer_update(w, h, order, &after, &[mv], &[], &mut wire)?;
+                encoder.encode_update(&frame(w, h, &after), &[mv], &[], None, None, &mut wire)?;
             assert_eq!(sent, 1);
             assert_eq!(wire.len() > 32 * 16 * 4, expect_pixels);
             apply_update(&wire, &mut dispatcher, &mut fb).await?;

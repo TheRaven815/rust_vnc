@@ -1,8 +1,13 @@
 //! Per-client RFB 3.3 / 3.7 / 3.8 server connection engine (`SConnection` / `SProto` — `P6.1`).
 
+mod damage;
+mod outbox;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::time::Duration;
 
 use bytes::{BufMut, BytesMut};
 use rfb_core::clipboard::{
@@ -20,6 +25,7 @@ use rfb_core::{
     fence_flags, pointer_buttons,
 };
 use rfb_transport::{BoxedStream, BufferedStream};
+use tokio::io::{AsyncReadExt, BufReader, ReadHalf};
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -33,6 +39,8 @@ use crate::limits::{AuthRateLimiter, ClientKey, HandshakeTimeouts, PendingHandsh
 use crate::rbac::{
     ApprovalRequest, AuthenticatedPrincipal, ConnectionApprover, Role, apply_approval,
 };
+use damage::{Damage, bounds};
+use outbox::Outbox;
 
 /// Server-to-viewer broadcast sideband events (clipboard, chat, bell, forced disconnect).
 #[derive(Debug, Clone)]
@@ -244,15 +252,12 @@ async fn current_frame(
     if let Some(frame) = rx.borrow_and_update().clone() {
         return Ok(frame);
     }
-    tokio::time::timeout(
-        std::time::Duration::from_secs(12),
-        rx.wait_for(Option::is_some),
-    )
-    .await
-    .map_err(|_| ServerError::Capture("timed out resuming screen capture".into()))?
-    .ok()
-    .and_then(|frame| frame.clone())
-    .ok_or_else(|| ServerError::Capture("capture ended during connection".into()))
+    tokio::time::timeout(Duration::from_secs(12), rx.wait_for(Option::is_some))
+        .await
+        .map_err(|_| ServerError::Capture("timed out resuming screen capture".into()))?
+        .ok()
+        .and_then(|frame| frame.clone())
+        .ok_or_else(|| ServerError::Capture("capture ended during connection".into()))
 }
 
 /// Runs a complete RFB 3.3 / 3.7 / 3.8 server connection lifecycle on `raw_stream` (`SConnection`).
@@ -315,7 +320,7 @@ pub async fn run_server_connection(
 
     // Authentication wakes suspended sources. Wait for current geometry and pixels
     // rather than disclosing the desktop as it appeared before the idle period.
-    let mut sideband_rx = ctx.sideband_tx.subscribe();
+    let sideband_rx = ctx.sideband_tx.subscribe();
     let (_, initial_frame) = current_frame(&mut ctx.frame_rx).await?;
     let native_pf = initial_frame.order.native_rfb_format();
     let server_init = ServerInit {
@@ -324,288 +329,536 @@ pub async fn run_server_connection(
         pixel_format: native_pf,
         desktop_name: ctx.desktop_name.clone(),
     };
-    let mut out_buf = BytesMut::with_capacity(64 * 1024);
-    server_init.encode(&mut out_buf)?;
-    stream.write_and_flush(&out_buf).await?;
+    let mut hello = Vec::new();
+    server_init.encode(&mut hello)?;
+    stream.write_and_flush(&hello).await?;
 
-    // 4. Main `SProto` per-client loop.
-    let mut encoder = ClientEncoderState::new(native_pf);
-    let mut pending_fbur: Option<(bool, Rect)> = None;
-    let mut desktop_size = (initial_frame.width, initial_frame.height);
+    // 4. Main `SProto` per-client loop. Reading, writing and everything else take turns in this
+    //    task, so a viewer that receives slowly can still use the keyboard and mouse.
+    let (reader, writer) = tokio::io::split(stream.into_inner_flushed().await?);
+    let (outbox, write) = outbox::channel(writer);
+    let (messages_tx, messages) = tokio::sync::mpsc::channel(1);
+    let extended_buttons = Arc::new(AtomicBool::new(false));
+    let read = read_messages(
+        MessageReader(BufReader::with_capacity(READ_BUFFER, reader)),
+        messages_tx,
+        Arc::clone(&extended_buttons),
+    );
+    let desktop_size = (initial_frame.width, initial_frame.height);
+    let session = ViewerSession {
+        // Releases the keys and buttons this viewer holds, however the connection ends.
+        input: ctx.input.viewer(ctx.connection_id),
+        file_transfer: ServerFileTransfer::new(ctx.connection_id, None),
+        ctx,
+        principal,
+        outbox,
+        messages,
+        sideband: sideband_rx,
+        extended_buttons,
+        encoder: Some(Box::new(ClientEncoderState::new(native_pf))),
+        job: None,
+        wants_cursor: false,
+        last_cursor_sent: None,
+        clipboard: ViewerClipboard::default(),
+        late_clipboard: None,
+        desktop_size,
+        damage: Damage::new(desktop_size.0, desktop_size.1),
+        last_sequence: None,
+        request: None,
+        continuous_area: None,
+    };
     drop(initial_frame);
-    let mut last_sent = None;
-    let mut last_cursor_sent = None;
-    let mut clipboard = ViewerClipboard::default();
-    let mut file_transfer = ServerFileTransfer::new(ctx.connection_id, None);
-    // Releases the keys and buttons this viewer holds, however the connection ends.
-    let input = ctx.input.viewer(ctx.connection_id);
 
-    loop {
-        // Flush a framebuffer update immediately if:
-        // - viewer has `view_screen` permission AND
-        // - either a `FramebufferUpdateRequest` is pending OR `ContinuousUpdates` is enabled, AND
-        // - either it's a non-incremental request, the first frame hasn't been sent yet, or a newer
-        //   captured frame arrived.
-        let (sequence, latest_frame) = current_frame(&mut ctx.frame_rx).await?;
-        let has_new_frame = last_sent != Some(sequence);
-
-        if principal.permissions.view_screen {
-            let should_send = match pending_fbur {
-                Some((false, _)) => true, // explicit full refresh
-                Some((true, _)) => has_new_frame,
-                None => encoder.continuous_updates_enabled && has_new_frame,
-            };
-            if should_send {
-                let size = (latest_frame.width, latest_frame.height);
-                if size != desktop_size {
-                    send_resize(&mut stream, &encoder, size).await?;
-                    desktop_size = size;
-                    last_sent = None;
-                    pending_fbur = None;
-                    continue;
-                }
-                // A watch channel skips intermediate frames under load. Deltas alone
-                // cannot reconstruct damage from an update this viewer never received.
-                let force_full = matches!(pending_fbur, Some((false, _)))
-                    || last_sent != Some(sequence.wrapping_sub(1));
-                let dirty_storage;
-                let (moves, dirties): (&[_], &[_]) = if force_full {
-                    dirty_storage = [Rect::new(0, 0, latest_frame.width, latest_frame.height)];
-                    (&[], &dirty_storage)
-                } else {
-                    (&latest_frame.move_rects, &latest_frame.dirty_rects)
-                };
-
-                let latest_cursor = if encoder.supports_cursor_with_alpha || encoder.supports_cursor
-                {
-                    ctx.cursor_rx
-                        .borrow_and_update()
-                        .clone()
-                        .filter(|(seq, _)| last_cursor_sent != Some(*seq))
-                } else {
-                    None
-                };
-
-                out_buf.clear();
-                let sent_rects = encoder.encode_framebuffer_update_with_extras(
-                    latest_frame.width,
-                    latest_frame.height,
-                    latest_frame.order,
-                    &latest_frame.pixels,
-                    moves,
-                    dirties,
-                    Some(&ctx.desktop_name),
-                    latest_cursor.as_ref().map(|(_, c)| c.as_ref()),
-                    &mut out_buf,
-                )?;
-                // An empty update is not sent, so the viewer's request stays open for it.
-                if sent_rects > 0 {
-                    stream.write_and_flush(&out_buf).await?;
-                    pending_fbur = None;
-                    if let Some((cursor_seq, _)) = latest_cursor {
-                        last_cursor_sent = Some(cursor_seq);
-                    }
-                }
-                last_sent = Some(sequence);
-            }
+    let mut write = std::pin::pin!(write);
+    let result = tokio::select! {
+        result = session.run() => result,
+        result = &mut write => result.map_err(Into::into),
+        () = async {
+            read.await;
+            std::future::pending::<()>().await;
+        } => Ok(()),
+    };
+    match result {
+        Ok(()) => {
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, write).await;
+            Ok(())
         }
+        Err(err) if is_disconnect(&err) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
 
-        // Send a solicited cursor-only update if the hardware cursor changed while no pixels
-        // changed and the viewer has an open request (or continuous updates enabled).
-        if principal.permissions.view_screen
-            && (pending_fbur.is_some() || encoder.continuous_updates_enabled)
-            && (encoder.supports_cursor_with_alpha || encoder.supports_cursor)
-        {
-            let latest_cursor = ctx.cursor_rx.borrow_and_update().clone();
-            if let Some((cursor_seq, cursor)) = latest_cursor
-                && last_cursor_sent != Some(cursor_seq)
+/// Size of the buffer for data from the viewer.
+const READ_BUFFER: usize = 16 * 1024;
+/// Time for writing what is left when the server ends a connection.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Nothing that causes more replies is accepted while this much is waiting to be written.
+const MAX_QUEUED_MESSAGES: usize = 1024 * 1024;
+/// File downloads and screen updates share the connection, so only a little is queued at once.
+const MAX_QUEUED_DOWNLOAD: usize = 64 * 1024;
+
+fn is_disconnect(err: &ServerError) -> bool {
+    matches!(
+        err,
+        ServerError::Io(err) | ServerError::Rfb(RfbError::Io(err))
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+            )
+    )
+}
+
+type EncodeOutput = (Box<ClientEncoderState>, Vec<u8>, Result<usize, RfbError>);
+
+/// An update that is being compressed on another thread.
+struct EncodeJob {
+    task: tokio::task::JoinHandle<EncodeOutput>,
+    /// The request it answers.
+    request: Option<Rect>,
+    /// Sequence number of the cursor shape it contains.
+    cursor: Option<u64>,
+}
+
+/// State of one viewer after the handshake.
+struct ViewerSession {
+    ctx: ConnectionContext,
+    principal: AuthenticatedPrincipal,
+    input: ViewerInput,
+    outbox: Outbox,
+    messages: tokio::sync::mpsc::Receiver<Result<ClientMessage, ServerError>>,
+    sideband: broadcast::Receiver<SidebandEvent>,
+    /// The viewer may send `PointerEvent`s with a second button byte.
+    extended_buttons: Arc<AtomicBool>,
+    /// `None` while `job` uses it.
+    encoder: Option<Box<ClientEncoderState>>,
+    job: Option<EncodeJob>,
+    wants_cursor: bool,
+    last_cursor_sent: Option<u64>,
+    clipboard: ViewerClipboard,
+    /// Clipboard text waiting for a slow connection.
+    late_clipboard: Option<String>,
+    file_transfer: ServerFileTransfer,
+    desktop_size: (u16, u16),
+    damage: Damage,
+    /// Sequence number of the last frame added to `damage`.
+    last_sequence: Option<u64>,
+    /// Area of the unanswered `FramebufferUpdateRequest`.
+    request: Option<Rect>,
+    /// Area of `ContinuousUpdates` while they are enabled.
+    continuous_area: Option<Rect>,
+}
+
+impl ViewerSession {
+    /// Runs until the viewer disconnects or has to go. Never waits for data to be written.
+    async fn run(mut self) -> Result<(), ServerError> {
+        let sees_screen = self.principal.permissions.view_screen;
+        loop {
+            if sees_screen {
+                self.start_update()?;
+            }
+            let queued = self.outbox.message_bytes();
+            if queued < MAX_QUEUED_MESSAGES
+                && let Some(text) = self.late_clipboard.take()
             {
-                out_buf.clear();
-                if encoder.encode_cursor_update(&cursor, &mut out_buf) {
-                    stream.write_and_flush(&out_buf).await?;
-                    pending_fbur = None;
-                }
-                last_cursor_sent = Some(cursor_seq);
+                self.offer_clipboard(&text)?;
             }
-        }
+            let downloading = self.principal.permissions.file_transfer
+                && self.file_transfer.has_active_download()
+                && queued < MAX_QUEUED_DOWNLOAD;
+            if downloading && let Some(chunk) = self.file_transfer.next_download_message() {
+                self.outbox.send(&chunk)?;
+            }
 
-        // Send one file download chunk per loop turn so screen updates and input stay responsive.
-        if principal.permissions.file_transfer
-            && file_transfer.has_active_download()
-            && let Some(ft_msg) = file_transfer.next_download_message()
-        {
-            out_buf.clear();
-            ft_msg.encode(&mut out_buf)?;
-            stream.write_and_flush(&out_buf).await?;
-        }
-
-        drop(latest_frame);
-        tokio::select! {
-            biased;
-            () = ctx.server_cancel.cancelled() => {
-                break;
-            }
-            sb = sideband_rx.recv() => {
-                match sb {
-                    Ok(SidebandEvent::ExclusiveTakeover { owner_id, owner_role })
-                        if owner_id != ctx.connection_id
-                            && exclusive_takeover_disconnects(owner_role, principal.role) =>
-                    {
-                        tracing::info!(target: "RfbServer", conn_id = ctx.connection_id, owner_id, "Disconnected due to exclusive non-shared viewer");
-                        break;
+            tokio::select! {
+                biased;
+                () = self.ctx.server_cancel.cancelled() => return Ok(()),
+                event = self.sideband.recv() => {
+                    if let Ok(event) = event && !self.handle_sideband(event)? {
+                        return Ok(());
                     }
-                    Ok(SidebandEvent::Clipboard { origin_id, text }) if origin_id != ctx.connection_id && principal.permissions.clipboard => {
-                        match clipboard.offer(&text) {
-                            Ok(message) => {
-                                out_buf.clear();
-                                message.encode(&mut out_buf)?;
-                                stream.write_and_flush(&out_buf).await?;
-                            }
-                            // Too long. Losing one copied text must not end the session.
-                            Err(err) => tracing::debug!(target: "RfbServer", %err, "Clipboard text not sent"),
-                        }
-                    }
-                    Ok(SidebandEvent::Chat { origin_id, payload }) if origin_id != ctx.connection_id && principal.permissions.chat => {
-                        out_buf.clear();
-                        ServerMessage::TextChat(payload).encode(&mut out_buf)?;
-                        stream.write_and_flush(&out_buf).await?;
-                    }
-                    _ => {}
                 }
-            }
-            changed = ctx.frame_rx.changed(), if principal.permissions.view_screen && (pending_fbur.is_some() || encoder.continuous_updates_enabled) => {
-                if changed.is_err() {
-                    break;
-                }
-            }
-            changed = ctx.cursor_rx.changed(), if principal.permissions.view_screen && (encoder.supports_cursor_with_alpha || encoder.supports_cursor) => {
-                if changed.is_err() {
-                    break;
-                }
-            }
-            // Only race the first byte with frame notifications. Dropping a partial
-            // read of a multi-byte input event would desynchronize the RFB stream.
-            first = stream.read_u8() => {
-                let msg_res = match first {
-                    Ok(kind) => {
-                        read_client_message(
-                            &mut stream,
-                            kind,
-                            encoder.extended_mouse_buttons_active(),
-                        )
-                        .await
+                output = job_output(&mut self.job) => self.finish_update(output)?,
+                () = self.outbox.written() => {}
+                changed = self.ctx.frame_rx.changed(), if sees_screen => {
+                    if changed.is_err() {
+                        return Ok(());
                     }
-                    Err(err) => Err(ServerError::Rfb(err)),
-                };
-                match msg_res {
-                    Ok(msg) => {
-                        handle_client_msg(
-                            msg,
-                            &ctx,
-                            &principal,
-                            &input,
-                            desktop_size,
-                            &mut encoder,
-                            &mut clipboard,
-                            &mut file_transfer,
-                            &mut pending_fbur,
-                            &mut out_buf,
-                            &mut stream,
-                        )
-                        .await?;
-                    }
-                    Err(ServerError::Rfb(RfbError::Io(ref e)))
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::UnexpectedEof
-                                | std::io::ErrorKind::ConnectionReset
-                                | std::io::ErrorKind::BrokenPipe
-                        ) =>
-                    {
-                        break;
-                    }
-                    Err(err) => return Err(err),
+                    self.observe_frame();
                 }
+                changed = self.ctx.cursor_rx.changed(), if sees_screen && self.wants_cursor => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                }
+                message = self.messages.recv(), if queued < MAX_QUEUED_MESSAGES => {
+                    match message {
+                        Some(message) => self.handle_message(message?).await?,
+                        None => return Ok(()),
+                    }
+                }
+                () = tokio::task::yield_now(), if downloading => {}
             }
-            () = tokio::task::yield_now(), if principal.permissions.file_transfer && file_transfer.has_active_download() => {}
         }
     }
 
-    let _ = stream.shutdown().await;
-    Ok(())
+    /// Notes what a new frame changes and returns the latest one.
+    fn observe_frame(&mut self) -> Option<Arc<CapturedFrame>> {
+        let (sequence, frame) = self.ctx.frame_rx.borrow_and_update().clone()?;
+        if self.last_sequence != Some(sequence) {
+            // A watch channel skips frames if this task is busy for too long.
+            let follows = self.last_sequence == Some(sequence.wrapping_sub(1));
+            self.damage.add_frame(&frame, follows);
+            self.last_sequence = Some(sequence);
+        }
+        Some(frame)
+    }
+
+    /// Starts compressing the next update if the viewer wants one, the previous one has left and
+    /// there is something new.
+    fn start_update(&mut self) -> Result<(), ServerError> {
+        if self.outbox.has_update() || self.outbox.message_bytes() >= MAX_QUEUED_MESSAGES {
+            return Ok(());
+        }
+        let Some(area) = self.request.or(self.continuous_area) else {
+            return Ok(());
+        };
+        if self.encoder.is_none() {
+            return Ok(());
+        }
+        let Some(frame) = self.observe_frame() else {
+            return Ok(());
+        };
+        let Some(mut encoder) = self.encoder.take() else {
+            return Ok(());
+        };
+
+        let size = (frame.width, frame.height);
+        if size != self.desktop_size {
+            let resize = resize_message(&encoder, size);
+            self.encoder = Some(encoder);
+            self.outbox.send_update(resize?);
+            self.desktop_size = size;
+            // The viewer asks again for the new size. Continuous updates go on for all of it.
+            self.request = None;
+            if self.continuous_area.is_some() {
+                self.continuous_area = Some(Rect::new(0, 0, size.0, size.1));
+            }
+            return Ok(());
+        }
+
+        let cursor = if self.wants_cursor {
+            self.ctx
+                .cursor_rx
+                .borrow_and_update()
+                .clone()
+                .filter(|(sequence, _)| self.last_cursor_sent != Some(*sequence))
+        } else {
+            None
+        };
+        let (moves, dirty) = self.damage.take(area);
+        if moves.is_empty() && dirty.is_empty() && cursor.is_none() && !encoder.has_announcements()
+        {
+            self.encoder = Some(encoder);
+            return Ok(());
+        }
+
+        let desktop_name = self.ctx.desktop_name.clone();
+        let mut out = self.outbox.update_buffer();
+        self.job = Some(EncodeJob {
+            request: self.request.take(),
+            cursor: cursor.as_ref().map(|(sequence, _)| *sequence),
+            task: tokio::task::spawn_blocking(move || {
+                let cursor = cursor.as_ref().map(|(_, cursor)| cursor.as_ref());
+                let name = Some(desktop_name.as_str());
+                let result = encoder.encode_update(&frame, &moves, &dirty, name, cursor, &mut out);
+                (encoder, out, result)
+            }),
+        });
+        Ok(())
+    }
+
+    fn finish_update(
+        &mut self,
+        output: Result<EncodeOutput, tokio::task::JoinError>,
+    ) -> Result<(), ServerError> {
+        let job = self.job.take();
+        let (encoder, data, result) =
+            output.map_err(|err| ServerError::Capture(format!("update not encoded: {err}")))?;
+        // Set before the announcement is written, so that no event is read the old way.
+        if encoder.extended_mouse_buttons_active() {
+            self.extended_buttons.store(true, Ordering::Relaxed);
+        }
+        self.encoder = Some(encoder);
+        let count = result?;
+        if let Some(job) = job {
+            self.last_cursor_sent = job.cursor.or(self.last_cursor_sent);
+            if count == 0 {
+                // An empty update is not sent, so the viewer's request stays open.
+                self.request = self.request.or(job.request);
+            }
+        }
+        if count > 0 {
+            self.outbox.send_update(data);
+        }
+        Ok(())
+    }
+
+    /// Returns the encoder after a running update was queued. Everything that changes what
+    /// updates look like, or that viewers use to tell old from new ones, has to wait for that.
+    async fn idle_encoder(&mut self) -> Result<&mut ClientEncoderState, ServerError> {
+        if self.job.is_some() {
+            let output = job_output(&mut self.job).await;
+            self.finish_update(output)?;
+        }
+        self.encoder
+            .as_deref_mut()
+            .ok_or_else(|| ServerError::Capture("encoder missing".to_owned()))
+    }
+
+    /// Handles an event from the host or another viewer. Returns `false` if this viewer has to
+    /// leave.
+    fn handle_sideband(&mut self, event: SidebandEvent) -> Result<bool, ServerError> {
+        let id = self.ctx.connection_id;
+        match event {
+            SidebandEvent::ExclusiveTakeover {
+                owner_id,
+                owner_role,
+            } if owner_id != id
+                && exclusive_takeover_disconnects(owner_role, self.principal.role) =>
+            {
+                tracing::info!(target: "RfbServer", conn_id = id, owner_id, "Disconnected due to exclusive non-shared viewer");
+                return Ok(false);
+            }
+            SidebandEvent::Clipboard { origin_id, text }
+                if origin_id != id && self.principal.permissions.clipboard =>
+            {
+                self.late_clipboard = Some(text);
+            }
+            SidebandEvent::Chat { origin_id, payload }
+                if origin_id != id
+                    && self.principal.permissions.chat
+                    && self.outbox.message_bytes() < MAX_QUEUED_MESSAGES =>
+            {
+                self.outbox.send(&ServerMessage::TextChat(payload))?;
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    fn offer_clipboard(&mut self, text: &str) -> Result<(), ServerError> {
+        match self.clipboard.offer(text) {
+            Ok(message) => self.outbox.send(&message)?,
+            // Too long. Losing one copied text must not end the session.
+            Err(err) => {
+                tracing::debug!(target: "RfbServer", %err, "Clipboard text not sent");
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_message(&mut self, msg: ClientMessage) -> Result<(), ServerError> {
+        let permissions = self.principal.permissions;
+        match msg {
+            ClientMessage::SetPixelFormat(pf) => {
+                self.idle_encoder().await?.pixel_format = pf;
+            }
+            ClientMessage::SetEncodings(list) => {
+                let mut reply = Vec::new();
+                let encoder = self.idle_encoder().await?;
+                encoder.apply_set_encodings(&list);
+                encoder.announce_extensions(&mut reply)?;
+                let wants_cursor = encoder.supports_cursor_with_alpha || encoder.supports_cursor;
+                let extended_clipboard = encoder.supports_extended_clipboard;
+                let file_transfer = encoder.supports_file_transfer;
+                self.wants_cursor = wants_cursor;
+                if extended_clipboard
+                    && permissions.clipboard
+                    && let Some(message) = self.clipboard.announce()
+                {
+                    message.encode(&mut reply)?;
+                }
+                if file_transfer
+                    && permissions.file_transfer
+                    && let Some(message) = self.file_transfer.announce(true)
+                {
+                    message.encode(&mut reply)?;
+                }
+                if !reply.is_empty() {
+                    self.outbox.send_bytes(reply);
+                }
+            }
+            ClientMessage::FramebufferUpdateRequest { incremental, rect } => {
+                if !incremental {
+                    self.damage.add(&[rect]);
+                } else if self.continuous_area.is_some() {
+                    // The protocol says to ignore these: changes are sent anyway.
+                    return Ok(());
+                }
+                self.request = Some(match self.request {
+                    Some(open) => bounds(open, rect),
+                    None => rect,
+                });
+            }
+            ClientMessage::KeyEvent { down, key } => {
+                if permissions.keyevents {
+                    report_input(self.input.key(down, key, None));
+                }
+            }
+            ClientMessage::QemuExtendedKeyEvent {
+                down,
+                keysym,
+                keycode,
+            } => {
+                if permissions.keyevents {
+                    report_input(self.input.key(down, keysym, Some(keycode)));
+                }
+            }
+            ClientMessage::PointerEvent { button_mask, x, y } => {
+                self.inject_pointer((button_mask, 0), (x, y));
+            }
+            ClientMessage::ExtendedPointerEvent {
+                button_mask,
+                extended_buttons,
+                x,
+                y,
+            } => {
+                self.inject_pointer((button_mask, extended_buttons), (x, y));
+            }
+            ClientMessage::ClientCutText(bytes) => {
+                if permissions.clipboard {
+                    share_clipboard(&self.ctx, decode_legacy_cut_text(&bytes, false));
+                }
+            }
+            ClientMessage::ExtendedCutText(payload) => {
+                if permissions.clipboard {
+                    match self.clipboard.receive(&payload) {
+                        Ok((text, reply)) => {
+                            if let Some(text) = text {
+                                share_clipboard(&self.ctx, text);
+                            }
+                            if let Some(reply) = reply {
+                                self.outbox.send(&reply)?;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::debug!(target: "RfbServer", %err, "Ignored a clipboard message");
+                        }
+                    }
+                }
+            }
+            ClientMessage::TextChat(payload) => {
+                if permissions.chat {
+                    let _ = self.ctx.sideband_tx.send(SidebandEvent::Chat {
+                        origin_id: self.ctx.connection_id,
+                        payload,
+                    });
+                }
+            }
+            ClientMessage::FileTransfer {
+                op,
+                param,
+                size,
+                payload,
+            } => {
+                if permissions.file_transfer {
+                    for reply in self.file_transfer.handle_message(op, param, size, &payload) {
+                        self.outbox.send(&reply)?;
+                    }
+                }
+            }
+            ClientMessage::EnableContinuousUpdates { enable, rect } => {
+                // No update may follow the message that confirms their end.
+                self.idle_encoder().await?;
+                self.continuous_area = enable.then_some(rect);
+                if !enable {
+                    self.outbox.send(&ServerMessage::EndOfContinuousUpdates)?;
+                }
+            }
+            ClientMessage::ClientFence { flags, payload } => {
+                if (flags & fence_flags::REQUEST) != 0 {
+                    self.idle_encoder().await?;
+                    let flags = flags & (fence_flags::BLOCK_BEFORE | fence_flags::BLOCK_AFTER);
+                    self.outbox
+                        .send(&ServerMessage::ServerFence { flags, payload })?;
+                }
+            }
+            ClientMessage::Xvp { code, .. } => {
+                // Host power actions are not implemented; never claim success.
+                tracing::debug!(
+                    target: "RfbServer",
+                    conn_id = self.ctx.connection_id,
+                    ?code,
+                    "Rejecting unsupported XVP power request"
+                );
+                self.outbox.send(&ServerMessage::Xvp {
+                    version: 1,
+                    code: XvpCode::Fail,
+                })?;
+            }
+            ClientMessage::SetDesktopSize { .. } => {
+                // The host's display is not resized. Reply that this client's change (1) is
+                // administratively prohibited (1), so the viewer knows why nothing happened.
+                if self.idle_encoder().await?.supports_extended_desktop_size {
+                    let (width, height) = self.desktop_size;
+                    self.outbox
+                        .send_bytes(extended_desktop_size(1, 1, width, height));
+                }
+            }
+            ClientMessage::QemuAudioEnable { .. } | ClientMessage::QemuAudioSetFormat { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn inject_pointer(&self, (button_mask, ext_buttons): (u8, u8), (x, y): (u16, u16)) {
+        if !self.principal.permissions.pointerevents {
+            return;
+        }
+        let area = self.ctx.frame_rx.borrow().as_ref().map(|(_, f)| f.area());
+        if let Some(area) = area {
+            report_input(self.input.pointer(button_mask, ext_buttons, x, y, area));
+        }
+    }
 }
 
-async fn send_resize(
-    stream: &mut BufferedStream,
+/// Waits for the running job, or forever without one.
+async fn job_output(job: &mut Option<EncodeJob>) -> Result<EncodeOutput, tokio::task::JoinError> {
+    match job {
+        Some(job) => (&mut job.task).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Tells the viewer about a new screen size, in the way it understands.
+fn resize_message(
     encoder: &ClientEncoderState,
     (width, height): (u16, u16),
-) -> Result<(), ServerError> {
-    let encoding = if encoder.supports_extended_desktop_size {
-        PseudoEncoding::ExtendedDesktopSize
-    } else if encoder.supports_desktop_size {
-        PseudoEncoding::DesktopSize
-    } else {
+) -> Result<Vec<u8>, ServerError> {
+    if encoder.supports_extended_desktop_size {
+        return Ok(extended_desktop_size(0, 0, width, height));
+    }
+    if !encoder.supports_desktop_size {
         return Err(ServerError::Capture(
             "display size changed; reconnect the viewer".into(),
         ));
-    };
-    let mut out = BytesMut::with_capacity(36);
-    out.extend_from_slice(&[0, 0, 0, 1]);
+    }
+    let mut out = vec![0, 0, 0, 1];
     RectHeader {
         rect: Rect::new(0, 0, width, height),
-        encoding: EncodingId::Pseudo(encoding),
+        encoding: EncodingId::Pseudo(PseudoEncoding::DesktopSize),
     }
     .encode(&mut out);
-    if encoder.supports_extended_desktop_size {
-        out.extend_from_slice(&[1, 0, 0, 0]);
-        Screen {
-            id: 0,
-            x: 0,
-            y: 0,
-            width,
-            height,
-            flags: 0,
-        }
-        .encode(&mut out);
-    }
-    stream.write_and_flush(&out).await?;
-    Ok(())
+    Ok(out)
 }
 
-// Individual OS events can fail transiently, e.g. when a protected window gains
-// focus. Only a backend losing the session should cancel the entire connection.
-fn report_input(result: Result<(), ServerError>) {
-    if let Err(err) = result {
-        tracing::debug!(%err, "Input event was not delivered");
-    }
-}
-
-fn inject_pointer(
-    ctx: &ConnectionContext,
-    principal: &AuthenticatedPrincipal,
-    input: &ViewerInput,
-    (button_mask, ext_buttons): (u8, u8),
-    (x, y): (u16, u16),
-) {
-    if !principal.permissions.pointerevents {
-        return;
-    }
-    let area = ctx.frame_rx.borrow().as_ref().map(|(_, f)| f.area());
-    if let Some(area) = area {
-        report_input(input.pointer(button_mask, ext_buttons, x, y, area));
-    }
-}
-
-async fn send_desktop_size_prohibited(
-    stream: &mut BufferedStream,
-    (width, height): (u16, u16),
-) -> Result<(), ServerError> {
-    // RFB ExtendedDesktopSize (-308): x = 1 (change initiated by this client),
-    // y = 1 (administratively prohibited).
-    let mut out = BytesMut::with_capacity(36);
-    out.extend_from_slice(&[0, 0, 0, 1]);
+/// A `FramebufferUpdate` with only an `ExtendedDesktopSize (-308)` rectangle.
+fn extended_desktop_size(reason: u16, status: u16, width: u16, height: u16) -> Vec<u8> {
+    let mut out = vec![0, 0, 0, 1];
     RectHeader {
-        rect: Rect::new(1, 1, width, height),
+        rect: Rect::new(reason, status, width, height),
         encoding: EncodingId::Pseudo(PseudoEncoding::ExtendedDesktopSize),
     }
     .encode(&mut out);
@@ -619,8 +872,15 @@ async fn send_desktop_size_prohibited(
         flags: 0,
     }
     .encode(&mut out);
-    stream.write_and_flush(&out).await?;
-    Ok(())
+    out
+}
+
+// Individual OS events can fail transiently, e.g. when a protected window gains
+// focus. Only a backend losing the session should cancel the entire connection.
+fn report_input(result: Result<(), ServerError>) {
+    if let Err(err) = result {
+        tracing::debug!(%err, "Input event was not delivered");
+    }
 }
 
 /// Only viewers with interactive control (not `ViewOnly`) may request exclusive takeover.
@@ -638,181 +898,65 @@ const fn exclusive_takeover_disconnects(owner_role: Role, existing_role: Role) -
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-async fn handle_client_msg(
-    msg: ClientMessage,
-    ctx: &ConnectionContext,
-    principal: &AuthenticatedPrincipal,
-    input: &ViewerInput,
-    desktop_size: (u16, u16),
-    encoder: &mut ClientEncoderState,
-    clipboard: &mut ViewerClipboard,
-    file_transfer: &mut ServerFileTransfer,
-    pending_fbur: &mut Option<(bool, Rect)>,
-    out_buf: &mut BytesMut,
-    stream: &mut BufferedStream,
-) -> Result<(), ServerError> {
-    match msg {
-        ClientMessage::SetPixelFormat(pf) => {
-            encoder.pixel_format = pf;
-        }
-        ClientMessage::SetEncodings(list) => {
-            encoder.apply_set_encodings(&list);
-            out_buf.clear();
-            encoder.announce_extensions(out_buf)?;
-            if encoder.supports_extended_clipboard
-                && principal.permissions.clipboard
-                && let Some(message) = clipboard.announce()
-            {
-                message.encode(out_buf)?;
+type ViewerReader = BufReader<ReadHalf<BoxedStream>>;
+
+/// Reads messages from the viewer until it disconnects or sends something invalid.
+async fn read_messages(
+    mut stream: MessageReader,
+    messages: tokio::sync::mpsc::Sender<Result<ClientMessage, ServerError>>,
+    extended_buttons: Arc<AtomicBool>,
+) {
+    loop {
+        let message = match stream.read_u8().await {
+            Ok(kind) => {
+                let extended = extended_buttons.load(Ordering::Relaxed);
+                read_client_message(&mut stream, kind, extended).await
             }
-            if encoder.supports_file_transfer
-                && principal.permissions.file_transfer
-                && let Some(message) = file_transfer.announce(true)
-            {
-                message.encode(out_buf)?;
-            }
-            if !out_buf.is_empty() {
-                stream.write_and_flush(out_buf).await?;
-            }
+            Err(err) => Err(err.into()),
+        };
+        let failed = message.is_err();
+        if messages.send(message).await.is_err() || failed {
+            return;
         }
-        ClientMessage::FramebufferUpdateRequest { incremental, rect } => {
-            // Preserve a non-incremental request if already queued.
-            let next_inc = match *pending_fbur {
-                Some((false, _)) => false,
-                _ => incremental,
-            };
-            *pending_fbur = Some((next_inc, rect));
-        }
-        ClientMessage::KeyEvent { down, key } => {
-            if principal.permissions.keyevents {
-                report_input(input.key(down, key, None));
-            }
-        }
-        ClientMessage::QemuExtendedKeyEvent {
-            down,
-            keysym,
-            keycode,
-        } => {
-            if principal.permissions.keyevents {
-                report_input(input.key(down, keysym, Some(keycode)));
-            }
-        }
-        ClientMessage::PointerEvent { button_mask, x, y } => {
-            inject_pointer(ctx, principal, input, (button_mask, 0), (x, y));
-        }
-        ClientMessage::ExtendedPointerEvent {
-            button_mask,
-            extended_buttons,
-            x,
-            y,
-        } => {
-            inject_pointer(
-                ctx,
-                principal,
-                input,
-                (button_mask, extended_buttons),
-                (x, y),
-            );
-        }
-        ClientMessage::ClientCutText(bytes) => {
-            if principal.permissions.clipboard {
-                share_clipboard(ctx, decode_legacy_cut_text(&bytes, false));
-            }
-        }
-        ClientMessage::ExtendedCutText(payload) => {
-            if principal.permissions.clipboard {
-                match clipboard.receive(&payload) {
-                    Ok((text, reply)) => {
-                        if let Some(text) = text {
-                            share_clipboard(ctx, text);
-                        }
-                        if let Some(reply) = reply {
-                            out_buf.clear();
-                            reply.encode(out_buf)?;
-                            stream.write_and_flush(out_buf).await?;
-                        }
-                    }
-                    Err(err) => {
-                        tracing::debug!(target: "RfbServer", %err, "Ignored a clipboard message");
-                    }
-                }
-            }
-        }
-        ClientMessage::TextChat(payload) => {
-            if principal.permissions.chat {
-                let _ = ctx.sideband_tx.send(SidebandEvent::Chat {
-                    origin_id: ctx.connection_id,
-                    payload,
-                });
-            }
-        }
-        ClientMessage::FileTransfer {
-            op,
-            param,
-            size,
-            payload,
-        } => {
-            if principal.permissions.file_transfer {
-                for reply in file_transfer.handle_message(op, param, size, &payload) {
-                    out_buf.clear();
-                    reply.encode(out_buf)?;
-                    stream.write_and_flush(out_buf).await?;
-                }
-            }
-        }
-        ClientMessage::EnableContinuousUpdates { enable, .. } => {
-            encoder.continuous_updates_enabled = enable;
-            if !enable {
-                out_buf.clear();
-                ServerMessage::EndOfContinuousUpdates.encode(out_buf)?;
-                stream.write_and_flush(out_buf).await?;
-            }
-        }
-        ClientMessage::ClientFence { flags, payload } => {
-            if (flags & fence_flags::REQUEST) != 0 {
-                let reply_flags = flags & (fence_flags::BLOCK_BEFORE | fence_flags::BLOCK_AFTER);
-                out_buf.clear();
-                ServerMessage::ServerFence {
-                    flags: reply_flags,
-                    payload,
-                }
-                .encode(out_buf)?;
-                stream.write_and_flush(out_buf).await?;
-            }
-        }
-        ClientMessage::Xvp { code, .. } => {
-            // Host power actions are not implemented; never claim success.
-            tracing::debug!(
-                target: "RfbServer",
-                conn_id = ctx.connection_id,
-                ?code,
-                "Rejecting unsupported XVP power request"
-            );
-            out_buf.clear();
-            ServerMessage::Xvp {
-                version: 1,
-                code: XvpCode::Fail,
-            }
-            .encode(out_buf)?;
-            stream.write_and_flush(out_buf).await?;
-        }
-        ClientMessage::SetDesktopSize { .. } => {
-            // Host display resize is not supported; reply with ExtendedDesktopSize status =
-            // Prohibited (1) so the viewer knows why the resolution did not change.
-            if encoder.supports_extended_desktop_size {
-                send_desktop_size_prohibited(stream, desktop_size).await?;
-            }
-        }
-        ClientMessage::QemuAudioEnable { .. } | ClientMessage::QemuAudioSetFormat { .. } => {}
     }
-    Ok(())
+}
+
+struct MessageReader(ViewerReader);
+
+impl MessageReader {
+    async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), RfbError> {
+        self.0.read_exact(buf).await?;
+        Ok(())
+    }
+
+    async fn read_u8(&mut self) -> Result<u8, RfbError> {
+        Ok(self.0.read_u8().await?)
+    }
+
+    /// Reads `len` bytes unless that is more than `limit`.
+    async fn read_vec_bounded(
+        &mut self,
+        len: usize,
+        limit: usize,
+        context: &'static str,
+    ) -> Result<Vec<u8>, RfbError> {
+        if len > limit {
+            return Err(RfbError::LimitExceeded {
+                context,
+                actual: len,
+                limit,
+            });
+        }
+        let mut buf = vec![0; len];
+        self.read_exact(&mut buf).await?;
+        Ok(buf)
+    }
 }
 
 /// Reads and decodes a single RFB [`ClientMessage`] from `stream`.
 #[allow(clippy::too_many_lines)]
 async fn read_client_message(
-    stream: &mut BufferedStream,
+    stream: &mut MessageReader,
     msg_type: u8,
     extended_mouse_buttons: bool,
 ) -> Result<ClientMessage, ServerError> {
@@ -967,8 +1111,7 @@ async fn read_client_message(
 mod tests {
     use super::*;
     use crate::{NoopInputInjector, ScreenCapturer, StaticApprover, SyntheticCapturer};
-    use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     #[test]
     fn viewer_clipboard_keeps_turkish_text_and_respects_limits() -> Result<(), RfbError> {
@@ -1008,15 +1151,27 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn resumed_source_skipped_damage_and_resize() -> Result<(), Box<dyn std::error::Error>> {
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    type Session = tokio::task::JoinHandle<Result<(), ServerError>>;
+
+    /// Starts a session without encryption. The peer still has to do its part of the handshake.
+    fn start_session(
+        frame_rx: watch::Receiver<Option<FrameUpdate>>,
+        injector: Box<dyn crate::InputInjector>,
+    ) -> Result<
+        (
+            tokio::io::DuplexStream,
+            tokio::sync::oneshot::Receiver<()>,
+            Session,
+        ),
+        ServerError,
+    > {
         let auth = AuthConfig {
             allow_none: true,
             enable_vencrypt_tls: false,
             ..AuthConfig::default()
         };
-        let (frames, frame_rx) = watch::channel(None);
-        let (server, mut peer) = tokio::io::duplex(4096);
+        let (server, peer) = tokio::io::duplex(4096);
         let (ready, authenticated) = tokio::sync::oneshot::channel();
         let ctx = ConnectionContext {
             connection_id: 1,
@@ -1025,7 +1180,7 @@ mod tests {
             identity: Arc::new(ServerIdentity::generate(&auth.tls_subject_alt_names, 1024)?),
             auth: Arc::new(auth),
             approver: Arc::new(StaticApprover::allow()),
-            input: Arc::new(InputHub::new(Box::new(NoopInputInjector))),
+            input: Arc::new(InputHub::new(injector)),
             host_clipboard: None,
             frame_rx,
             cursor_rx: watch::channel(None).1,
@@ -1046,6 +1201,87 @@ mod tests {
                 Ok(())
             },
         ));
+        Ok((peer, authenticated, task))
+    }
+
+    const ANY_TIME: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn slow_viewers_can_still_use_the_keyboard() -> TestResult {
+        let mut source = SyntheticCapturer::new(512, 512);
+        let first = source.capture_frame(true)?.ok_or("first")?;
+        let (_frames, frame_rx) = watch::channel(Some((1, Arc::new(first))));
+        let injector = crate::RecordingInputInjector::new();
+        let (mut peer, _, task) = start_session(frame_rx, Box::new(injector.clone()))?;
+        tokio::time::timeout(ANY_TIME, async {
+            peer.write_all(b"RFB 003.008\n\x01\x01").await?;
+            peer.read_exact(&mut [0; 18 + 28]).await?;
+            // 1 MiB of raw pixels does not fit the connection, and the viewer reads nothing.
+            peer.write_all(&[3, 0, 0, 0, 0, 0, 2, 0, 2, 0]).await?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            peer.write_all(&[4, 1, 0, 0, 0, 0, 0, 97]).await?;
+            while injector.snapshot().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // The update still arrives complete.
+            let mut update = vec![0; 16 + 512 * 512 * 4];
+            peer.read_exact(&mut update).await?;
+            assert_eq!(update[..4], [0, 0, 0, 1]);
+            drop(peer);
+            task.await??;
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn updates_stay_inside_the_requested_area() -> TestResult {
+        async fn rect(peer: &mut tokio::io::DuplexStream) -> Result<Rect, std::io::Error> {
+            let mut head = [0; 16];
+            peer.read_exact(&mut head).await?;
+            assert_eq!(head[..4], [0, 0, 0, 1], "one rectangle");
+            let side = |at: usize| u16::from_be_bytes([head[at], head[at + 1]]);
+            let rect = Rect::new(side(4), side(6), side(8), side(10));
+            peer.read_exact(&mut vec![0; rect.pixel_count() * 4])
+                .await?;
+            Ok(rect)
+        }
+        let mut source = SyntheticCapturer::new(200, 100);
+        let first = source.capture_frame(true)?.ok_or("first")?;
+        let (frames, frame_rx) = watch::channel(Some((1, Arc::new(first))));
+        let (mut peer, _, task) = start_session(frame_rx, Box::new(NoopInputInjector))?;
+        tokio::time::timeout(ANY_TIME, async {
+            peer.write_all(b"RFB 003.008\n\x01\x01").await?;
+            peer.read_exact(&mut [0; 18 + 28]).await?;
+            // Request of 30x20 pixels at (10, 5), then the same as continuous updates.
+            peer.write_all(&[3, 1, 0, 10, 0, 5, 0, 30, 0, 20]).await?;
+            assert_eq!(rect(&mut peer).await?, Rect::new(10, 5, 30, 20));
+            peer.write_all(&[150, 1, 0, 10, 0, 5, 0, 30, 0, 20]).await?;
+            // First a change outside the area, then one that is partly inside.
+            for (sequence, x) in [(2, 130), (3, 20)] {
+                source.paint_rect(Rect::new(x, 8, 4, 4), [1, 2, 3, 255]);
+                let frame = source.capture_frame(false)?.ok_or("change")?;
+                frames.send(Some((sequence, Arc::new(frame))))?;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(rect(&mut peer).await?, Rect::new(10, 5, 30, 20));
+            // Nothing got lost: a request for the right half returns all of it.
+            peer.write_all(&[150, 0, 0, 0, 0, 0, 0, 0, 0, 0]).await?;
+            assert_eq!(peer.read_u8().await?, 150);
+            peer.write_all(&[3, 1, 0, 100, 0, 0, 0, 100, 0, 100])
+                .await?;
+            assert_eq!(rect(&mut peer).await?, Rect::new(100, 0, 100, 100));
+            drop(peer);
+            task.await??;
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn resumed_source_skipped_damage_and_resize() -> TestResult {
+        let (frames, frame_rx) = watch::channel(None);
+        let (mut peer, authenticated, task) = start_session(frame_rx, Box::new(NoopInputInjector))?;
         tokio::time::timeout(Duration::from_secs(3), async {
             peer.write_all(b"RFB 003.008\n\x01\x01").await?;
             let mut handshake = [0; 18];

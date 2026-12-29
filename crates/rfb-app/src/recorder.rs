@@ -17,6 +17,11 @@ use std::time::{Duration, Instant};
 
 use jpeg_encoder::{ColorType, Encoder as JpegEncoder};
 use rfb_client::SharedFramebuffer;
+use rfb_core::Rect;
+use rfb_framebuffer::OutputPixelOrder;
+
+/// A still picture is stored again after this time, so that players can seek in the recording.
+const REPEAT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Video compression codec used inside the RIFF/AVI recording container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -104,9 +109,7 @@ impl ScreenRecorder {
         std::fs::create_dir_all(&config.output_dir)
             .map_err(|e| format!("failed to create recordings directory: {e}"))?;
 
-        let (width, height, _) = framebuffer
-            .snapshot_rgba()
-            .ok_or_else(|| "framebuffer unavailable for recording".to_owned())?;
+        let (width, height, _) = framebuffer.dimensions_and_generation();
         if width == 0 || height == 0 {
             return Err("cannot record zero-sized framebuffer".to_owned());
         }
@@ -219,20 +222,23 @@ impl ScreenRecorder {
 
     /// Stops recording, finalizes the AVI header/index, and returns the completed file path.
     pub fn stop(mut self) -> RecordingStats {
+        self.finish();
+        self.stats()
+    }
+
+    fn finish(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
         if let Some(worker) = self.worker.take() {
+            // It may be waiting for the next frame.
+            worker.thread().unpark();
             let _ = worker.join();
         }
-        self.stats()
     }
 }
 
 impl Drop for ScreenRecorder {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        self.finish();
     }
 }
 
@@ -245,6 +251,159 @@ pub fn open_folder_in_os(dir: &Path) -> Result<(), String> {
 struct IndexEntry {
     offset: u32,
     size: u32,
+}
+
+/// The recorded screen in the pixel layout of the video. Only changed areas are converted.
+struct VideoFrame {
+    codec: RecordingCodec,
+    width: u32,
+    height: u32,
+    stride: usize,
+    pixels: Vec<u8>,
+    generation: u64,
+    /// Copy of a screen whose size differs from the video.
+    resized: Vec<u8>,
+}
+
+impl VideoFrame {
+    fn new(codec: RecordingCodec, width: u32, height: u32) -> Self {
+        let row = width as usize * 3;
+        let stride = match codec {
+            RecordingCodec::Mjpeg => row,
+            RecordingCodec::RawBgr24 => row.next_multiple_of(4),
+        };
+        Self {
+            codec,
+            width,
+            height,
+            stride,
+            pixels: vec![0; stride * height as usize],
+            generation: 0,
+            resized: Vec::new(),
+        }
+    }
+
+    /// Takes over what changed on the screen. Returns `false` if nothing did.
+    fn update(&mut self, screen: &SharedFramebuffer) -> bool {
+        let mut resized = None;
+        let since = self.generation;
+        let changed = screen
+            .sync_since(
+                since,
+                |width, height, order, pixels, changed, generation| {
+                    if width == 0 || height == 0 || generation == since {
+                        return false;
+                    }
+                    self.generation = generation;
+                    if (u32::from(width), u32::from(height)) != (self.width, self.height) {
+                        self.resized.clear();
+                        self.resized.extend_from_slice(pixels);
+                        resized = Some((u32::from(width), u32::from(height), order));
+                        return true;
+                    }
+                    match changed {
+                        Some(region) => {
+                            for &area in region.rects() {
+                                self.convert_area(area, order, pixels);
+                            }
+                        }
+                        None => self.convert_area(Rect::new(0, 0, width, height), order, pixels),
+                    }
+                    true
+                },
+            )
+            .unwrap_or(false);
+        // Scaling is slow, so the screen is not locked meanwhile.
+        if let Some((width, height, order)) = resized {
+            self.convert_scaled(width, height, order);
+        }
+        changed
+    }
+
+    /// Whether red and blue change places between the screen and the video.
+    fn swaps_red_and_blue(&self, order: OutputPixelOrder) -> bool {
+        (self.codec == RecordingCodec::RawBgr24) != (order == OutputPixelOrder::Bgra8)
+    }
+
+    /// Start of video line `y`; raw frames are stored bottom-up.
+    const fn line(&self, y: usize) -> usize {
+        match self.codec {
+            RecordingCodec::Mjpeg => y * self.stride,
+            RecordingCodec::RawBgr24 => (self.height as usize - 1 - y) * self.stride,
+        }
+    }
+
+    fn convert_area(&mut self, area: Rect, order: OutputPixelOrder, screen: &[u8]) {
+        if area.right() > self.width || area.bottom() > self.height {
+            return;
+        }
+        let swap = self.swaps_red_and_blue(order);
+        let (x, columns) = (usize::from(area.x), usize::from(area.width));
+        for y in usize::from(area.y)..area.bottom() as usize {
+            let from = (y * self.width as usize + x) * 4;
+            let to = self.line(y) + x * 3;
+            let source = screen[from..from + columns * 4].as_chunks::<4>().0;
+            let target = self.pixels[to..to + columns * 3].as_chunks_mut::<3>().0;
+            if swap {
+                for (out, &[a, b, c, _]) in target.iter_mut().zip(source) {
+                    *out = [c, b, a];
+                }
+            } else {
+                for (out, &[a, b, c, _]) in target.iter_mut().zip(source) {
+                    *out = [a, b, c];
+                }
+            }
+        }
+    }
+
+    /// Fits a screen of another size into the video, with black bars.
+    fn convert_scaled(&mut self, src_w: u32, src_h: u32, order: OutputPixelOrder) {
+        self.pixels.fill(0);
+        let swap = self.swaps_red_and_blue(order);
+        let (off_x, off_y, fit_w, fit_h) = fit_letterbox(src_w, src_h, self.width, self.height);
+        let (src_w, src_h) = (src_w as usize, src_h as usize);
+        for y in 0..fit_h {
+            let from = (y * src_h / fit_h) * src_w * 4;
+            let to = self.line(off_y + y) + off_x * 3;
+            let source = self.resized[from..from + src_w * 4].as_chunks::<4>().0;
+            let target = self.pixels[to..to + fit_w * 3].as_chunks_mut::<3>().0;
+            for (x, out) in target.iter_mut().enumerate() {
+                let [a, b, c, _] = source[x * src_w / fit_w];
+                *out = if swap { [c, b, a] } else { [a, b, c] };
+            }
+        }
+    }
+}
+
+/// Writes the frames of the `movi` list and remembers them for the index.
+struct FrameWriter {
+    file: BufWriter<File>,
+    chunk_id: &'static [u8; 4],
+    index: Vec<IndexEntry>,
+    /// Size of the `movi` list including its tag.
+    movi_bytes: u64,
+    largest_frame: u32,
+}
+
+impl FrameWriter {
+    /// Appends a frame. Players repeat the previous picture for an empty one.
+    fn push(&mut self, payload: &[u8]) -> std::io::Result<()> {
+        let size = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+        self.file.write_all(self.chunk_id)?;
+        self.file.write_all(&size.to_le_bytes())?;
+        self.file.write_all(payload)?;
+        let padding = u64::from(size & 1);
+        if padding == 1 {
+            self.file.write_all(&[0])?;
+        }
+        self.index.push(IndexEntry {
+            offset: u32::try_from(self.movi_bytes).unwrap_or(u32::MAX),
+            size,
+        });
+        self.largest_frame = self.largest_frame.max(size);
+        self.movi_bytes += 8 + u64::from(size) + padding;
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -261,23 +420,27 @@ fn record_avi_loop(
     frames_written: &AtomicU64,
     bytes_written: &AtomicU64,
 ) -> std::io::Result<Option<String>> {
-    let mut writer = BufWriter::with_capacity(256 * 1024, file);
-    let stride = (width * 3).div_ceil(4) * 4;
-    let raw_frame_size = stride * height;
-    let chunk_id: &[u8; 4] = match codec {
-        RecordingCodec::Mjpeg => b"00dc",
-        RecordingCodec::RawBgr24 => b"00db",
+    let mut frame = VideoFrame::new(codec, width, height);
+    let mut out = FrameWriter {
+        file: BufWriter::with_capacity(256 * 1024, file),
+        chunk_id: match codec {
+            RecordingCodec::Mjpeg => b"00dc",
+            RecordingCodec::RawBgr24 => b"00db",
+        },
+        index: Vec::with_capacity(1024),
+        movi_bytes: 4,
+        largest_frame: 0,
     };
 
     // Reserve fixed 224-byte RIFF/AVI header (patched on finalize with exact frame count & sizes).
     write_avi_headers_with_riff(
-        &mut writer,
+        &mut out.file,
         width,
         height,
         fps,
         codec,
         0,
-        raw_frame_size,
+        u32::try_from(frame.pixels.len()).unwrap_or(u32::MAX),
         4,
         0,
     )?;
@@ -287,145 +450,95 @@ fn record_avi_loop(
         usize::try_from((u64::from(target_bitrate_kbps) * 1_000 / 8) / u64::from(fps.max(1)))
             .unwrap_or(32_768)
             .max(2_048);
-
-    let mut bgr_frame = if codec == RecordingCodec::RawBgr24 {
-        vec![0u8; raw_frame_size as usize]
-    } else {
-        Vec::new()
-    };
-    let mut rgb_frame = if codec == RecordingCodec::Mjpeg {
-        vec![0u8; (width as usize) * (height as usize) * 3]
-    } else {
-        Vec::new()
-    };
     let mut jpeg_buf = Vec::with_capacity(64 * 1024);
     let mut quality = initial_quality;
-    let mut index_entries: Vec<IndexEntry> = Vec::with_capacity(1024);
-    let mut max_frame_bytes = 0u32;
-    let mut movi_data_bytes = 4u64; // includes 'movi' tag
+    // Quality of the picture in `jpeg_buf`.
+    let mut encoded_quality = None;
+    let mut last_payload_at: Option<Instant> = None;
     let mut stop_reason: Option<String> = None;
     let record_start = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
-        if let Some((sw, sh, rgba)) = framebuffer.snapshot_rgba() {
-            let payload: &[u8] = match codec {
-                RecordingCodec::RawBgr24 => {
-                    convert_rgba_to_bottom_up_bgr24(
-                        u32::from(sw),
-                        u32::from(sh),
-                        &rgba,
-                        width,
-                        height,
-                        stride,
-                        &mut bgr_frame,
-                    );
-                    &bgr_frame
-                }
-                RecordingCodec::Mjpeg => {
-                    convert_rgba_to_top_down_rgb24(
-                        u32::from(sw),
-                        u32::from(sh),
-                        &rgba,
-                        width,
-                        height,
-                        &mut rgb_frame,
-                    );
-                    jpeg_buf.clear();
-                    let w16 = u16::try_from(width).unwrap_or(u16::MAX);
-                    let h16 = u16::try_from(height).unwrap_or(u16::MAX);
-                    let enc = JpegEncoder::new(&mut jpeg_buf, quality);
-                    enc.encode(&rgb_frame, w16, h16, ColorType::Rgb)
-                        .map_err(|e| std::io::Error::other(format!("JPEG encode failed: {e}")))?;
-
-                    // Gentle closed-loop bitrate steering for MJPEG frames.
-                    if jpeg_buf.len() > target_frame_bytes && quality > 45 {
-                        quality = quality.saturating_sub(2);
-                    } else if jpeg_buf.len() * 2 < target_frame_bytes && quality < 92 {
-                        quality = quality.saturating_add(1);
-                    }
-                    &jpeg_buf
-                }
-            };
-
-            // Determine how many frame slots elapsed on the wall clock so playback timing stays
-            // accurate even if capture/encoding runs slower than target FPS.
-            let elapsed = record_start.elapsed();
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let target_frame_idx = (elapsed.as_secs_f64() * f64::from(fps)).floor() as usize + 1;
-            let slots_to_emit = target_frame_idx
-                .saturating_sub(index_entries.len())
-                .clamp(1, (fps as usize).max(1));
-
-            let payload_len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
-            let pad_byte = usize::from((payload_len & 1) != 0);
-            let rel_offset = u32::try_from(movi_data_bytes).unwrap_or(u32::MAX);
-
-            writer.write_all(chunk_id)?;
-            writer.write_all(&payload_len.to_le_bytes())?;
-            writer.write_all(payload)?;
-            if pad_byte == 1 {
-                writer.write_all(&[0u8])?;
+        let changed = frame.update(framebuffer);
+        let store = changed || last_payload_at.is_none_or(|at| at.elapsed() >= REPEAT_INTERVAL);
+        if codec == RecordingCodec::Mjpeg {
+            if store && (changed || encoded_quality != Some(quality)) {
+                jpeg_buf.clear();
+                let w16 = u16::try_from(width).unwrap_or(u16::MAX);
+                let h16 = u16::try_from(height).unwrap_or(u16::MAX);
+                JpegEncoder::new(&mut jpeg_buf, quality)
+                    .encode(&frame.pixels, w16, h16, ColorType::Rgb)
+                    .map_err(|e| std::io::Error::other(format!("JPEG encode failed: {e}")))?;
+                encoded_quality = Some(quality);
             }
-            index_entries.push(IndexEntry {
-                offset: rel_offset,
-                size: payload_len,
-            });
-            max_frame_bytes = max_frame_bytes.max(payload_len);
-            let chunk_total = 8u64 + u64::from(payload_len) + (pad_byte as u64);
-            movi_data_bytes = movi_data_bytes.saturating_add(chunk_total);
-
-            // Emit zero-length AVI repeat chunks for any missed wall-clock frame slots so
-            // players preserve real-time duration without multiplying disk usage.
-            for _ in 1..slots_to_emit {
-                let dup_offset = u32::try_from(movi_data_bytes).unwrap_or(u32::MAX);
-                writer.write_all(chunk_id)?;
-                writer.write_all(&0u32.to_le_bytes())?;
-                index_entries.push(IndexEntry {
-                    offset: dup_offset,
-                    size: 0,
-                });
-                movi_data_bytes = movi_data_bytes.saturating_add(8);
-            }
-
-            frames_written.store(index_entries.len() as u64, Ordering::Relaxed);
-            bytes_written.store(224 + movi_data_bytes, Ordering::Relaxed);
-
-            // Prevent overflowing 32-bit RIFF AVI file size limit (~3.8 GiB safety cap).
-            if movi_data_bytes > 3_800_000_000 {
-                stop_reason = Some(
-                    "Recording stopped automatically after reaching the 3.8 GiB AVI file size limit."
-                        .to_owned(),
-                );
-                break;
+            // Gentle closed-loop bitrate steering. A still picture costs next to nothing, so its
+            // next stored copy may look better.
+            if store && jpeg_buf.len() > target_frame_bytes && quality > 45 {
+                quality = quality.saturating_sub(2);
+            } else if jpeg_buf.len() * 2 < target_frame_bytes && quality < 92 {
+                quality = quality.saturating_add(1);
             }
         }
+
+        // Determine how many frame slots elapsed on the wall clock so playback timing stays
+        // accurate even if capture/encoding runs slower than target FPS.
+        let elapsed = record_start.elapsed();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let target_frame_idx = (elapsed.as_secs_f64() * f64::from(fps)).floor() as usize + 1;
+        let slots_to_emit = target_frame_idx
+            .saturating_sub(out.index.len())
+            .clamp(1, (fps as usize).max(1));
+        for slot in 0..slots_to_emit {
+            // Empty chunks keep the real-time duration without multiplying disk usage.
+            out.push(match codec {
+                _ if slot > 0 || !store => &[],
+                RecordingCodec::Mjpeg => &jpeg_buf,
+                RecordingCodec::RawBgr24 => &frame.pixels,
+            })?;
+        }
+        if store {
+            last_payload_at = Some(Instant::now());
+        }
+        frames_written.store(out.index.len() as u64, Ordering::Relaxed);
+        bytes_written.store(224 + out.movi_bytes, Ordering::Relaxed);
+
+        // Prevent overflowing 32-bit RIFF AVI file size limit (~3.8 GiB safety cap).
+        if out.movi_bytes > 3_800_000_000 {
+            stop_reason = Some(
+                "Recording stopped automatically after reaching the 3.8 GiB AVI file size limit."
+                    .to_owned(),
+            );
+            break;
+        }
         let next_due = record_start
-            + interval.saturating_mul(u32::try_from(index_entries.len()).unwrap_or(u32::MAX));
-        if let Some(rem) = next_due.checked_duration_since(Instant::now()) {
-            std::thread::sleep(rem);
+            + interval.saturating_mul(u32::try_from(out.index.len()).unwrap_or(u32::MAX));
+        while !stop.load(Ordering::Relaxed)
+            && let Some(rem) = next_due.checked_duration_since(Instant::now())
+        {
+            std::thread::park_timeout(rem);
         }
     }
 
     // Append `idx1` index chunk so media players support scrubbing.
-    let frame_count = u32::try_from(index_entries.len()).unwrap_or(u32::MAX);
+    let frame_count = u32::try_from(out.index.len()).unwrap_or(u32::MAX);
     let idx_bytes = frame_count.saturating_mul(16);
-    writer.write_all(b"idx1")?;
-    writer.write_all(&idx_bytes.to_le_bytes())?;
-    for entry in &index_entries {
-        writer.write_all(chunk_id)?;
-        writer.write_all(&0x0000_0010u32.to_le_bytes())?; // AVIIF_KEYFRAME
-        writer.write_all(&entry.offset.to_le_bytes())?;
-        writer.write_all(&entry.size.to_le_bytes())?;
+    out.file.write_all(b"idx1")?;
+    out.file.write_all(&idx_bytes.to_le_bytes())?;
+    for entry in &out.index {
+        out.file.write_all(out.chunk_id)?;
+        out.file.write_all(&0x0000_0010u32.to_le_bytes())?; // AVIIF_KEYFRAME
+        out.file.write_all(&entry.offset.to_le_bytes())?;
+        out.file.write_all(&entry.size.to_le_bytes())?;
     }
-    writer.flush()?;
+    out.file.flush()?;
 
     // Patch exact header sizes & frame counts at offset 0.
-    let mut inner = writer.into_inner().map_err(std::io::Error::other)?;
+    let mut inner = out.file.into_inner().map_err(std::io::Error::other)?;
     let file_len = inner.stream_position()?;
     inner.seek(SeekFrom::Start(0))?;
-    let movi_size = u32::try_from(movi_data_bytes).unwrap_or(u32::MAX);
+    let movi_size = u32::try_from(out.movi_bytes).unwrap_or(u32::MAX);
     let riff_size = u32::try_from(file_len.saturating_sub(8)).unwrap_or(u32::MAX);
-    let suggested_buf = max_frame_bytes.max(1024);
+    let suggested_buf = out.largest_frame.max(1024);
     write_avi_headers_with_riff(
         &mut inner,
         width,
@@ -460,77 +573,6 @@ fn fit_letterbox(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (usize, usiz
     let off_x = (dst_w as usize - fit_w) / 2;
     let off_y = (dst_h as usize - fit_h) / 2;
     (off_x, off_y, fit_w, fit_h)
-}
-
-fn convert_rgba_to_top_down_rgb24(
-    src_w: u32,
-    src_h: u32,
-    rgba: &[u8],
-    dst_w: u32,
-    dst_h: u32,
-    out: &mut [u8],
-) {
-    out.fill(0);
-    let (off_x, off_y, fit_w, fit_h) = fit_letterbox(src_w, src_h, dst_w, dst_h);
-    if fit_w == 0 || fit_h == 0 {
-        return;
-    }
-    let dst_stride = (dst_w as usize) * 3;
-    let src_stride = (src_w as usize) * 4;
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-    for dy in 0..fit_h {
-        let sy = (dy * sh) / fit_h;
-        let dst_row = (off_y + dy) * dst_stride;
-        let src_row = sy * src_stride;
-        for dx in 0..fit_w {
-            let sx = (dx * sw) / fit_w;
-            let sp = src_row + sx * 4;
-            let dp = dst_row + (off_x + dx) * 3;
-            if sp + 2 < rgba.len() && dp + 2 < out.len() {
-                out[dp] = rgba[sp];
-                out[dp + 1] = rgba[sp + 1];
-                out[dp + 2] = rgba[sp + 2];
-            }
-        }
-    }
-}
-
-fn convert_rgba_to_bottom_up_bgr24(
-    src_w: u32,
-    src_h: u32,
-    rgba: &[u8],
-    dst_w: u32,
-    dst_h: u32,
-    stride: u32,
-    out: &mut [u8],
-) {
-    out.fill(0);
-    let (off_x, off_y, fit_w, fit_h) = fit_letterbox(src_w, src_h, dst_w, dst_h);
-    if fit_w == 0 || fit_h == 0 {
-        return;
-    }
-    let src_stride = (src_w as usize) * 4;
-    let dst_stride = stride as usize;
-    let dh = dst_h as usize;
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-    for dy in 0..fit_h {
-        let sy = (dy * sh) / fit_h;
-        let target_y = off_y + dy;
-        let dst_row = (dh - 1 - target_y) * dst_stride;
-        let src_row = sy * src_stride;
-        for dx in 0..fit_w {
-            let sx = (dx * sw) / fit_w;
-            let sp = src_row + sx * 4;
-            let dp = dst_row + (off_x + dx) * 3;
-            if sp + 2 < rgba.len() && dp + 2 < out.len() {
-                out[dp] = rgba[sp + 2];
-                out[dp + 1] = rgba[sp + 1];
-                out[dp + 2] = rgba[sp];
-            }
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -627,8 +669,76 @@ fn write_avi_headers_with_riff<W: Write>(
 
 #[cfg(test)]
 mod tests {
+    use rfb_core::{PixelFormat, RfbError};
+    use rfb_framebuffer::{FullFramePixelBuffer, WritableFramebuffer};
+
     use super::*;
-    use rfb_framebuffer::OutputPixelOrder;
+
+    #[test]
+    fn video_frames_follow_changes_and_resizes() -> Result<(), RfbError> {
+        let order = OutputPixelOrder::Rgba8;
+        let screen = SharedFramebuffer::new(4, 2, order);
+        let mut source = FullFramePixelBuffer::new(4, 2, PixelFormat::rgba8888(), order)?;
+        let _ = source.take_dirty_region();
+        let mut rgb = VideoFrame::new(RecordingCodec::Mjpeg, 4, 2);
+        let mut bgr = VideoFrame::new(RecordingCodec::RawBgr24, 3, 2);
+        assert!(rgb.update(&screen) && bgr.update(&screen));
+        assert!(!rgb.update(&screen) && !bgr.update(&screen));
+
+        let area = Rect::new(1, 1, 2, 1);
+        source.fill_rect(area, [1, 2, 3, 255])?;
+        source.mark_dirty(area);
+        let damage = source.take_dirty_region();
+        screen.publish_dirty(&source, &damage);
+        assert!(rgb.update(&screen));
+        assert_eq!(rgb.pixels[..15], [0; 15]);
+        assert_eq!(rgb.pixels[15..], [1, 2, 3, 1, 2, 3, 0, 0, 0]);
+
+        // The screen becomes smaller than the video: scaled, with bars at both sides.
+        let mut small = FullFramePixelBuffer::new(1, 1, PixelFormat::rgba8888(), order)?;
+        small.fill_rect(Rect::new(0, 0, 1, 1), [7, 8, 9, 255])?;
+        small.mark_dirty(Rect::new(0, 0, 1, 1));
+        let damage = small.take_dirty_region();
+        screen.publish_dirty(&small, &damage);
+        assert!(rgb.update(&screen));
+        let row = [0, 0, 0, 7, 8, 9, 7, 8, 9, 0, 0, 0];
+        assert_eq!(rgb.pixels, [row, row].concat());
+
+        // Raw frames: blue first, bottom line first, lines padded to four bytes.
+        let mut exact = FullFramePixelBuffer::new(3, 2, PixelFormat::rgba8888(), order)?;
+        exact.fill_rect(Rect::new(0, 0, 3, 1), [4, 5, 6, 255])?;
+        exact.mark_dirty(Rect::new(0, 0, 3, 2));
+        let damage = exact.take_dirty_region();
+        screen.publish_dirty(&exact, &damage);
+        assert!(bgr.update(&screen));
+        assert_eq!(bgr.pixels[..12], [0; 12]);
+        assert_eq!(bgr.pixels[12..], [6, 5, 4, 6, 5, 4, 6, 5, 4, 0, 0, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn still_pictures_are_not_stored_again_for_every_frame()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("rustvnc_rec_still_{}", std::process::id()));
+        let config = RecorderConfig {
+            fps: 30,
+            codec: RecordingCodec::RawBgr24,
+            output_dir: dir.clone(),
+            ..RecorderConfig::default()
+        };
+        let screen = Arc::new(SharedFramebuffer::new(32, 24, OutputPixelOrder::Rgba8));
+        let recorder = ScreenRecorder::start(screen, &config, "still")?;
+        std::thread::sleep(Duration::from_millis(300));
+        let stats = recorder.stop();
+        std::fs::remove_dir_all(&dir)?;
+        assert!(stats.frames_written >= 5, "{}", stats.frames_written);
+        assert!(
+            stats.bytes_written < 2 * 32 * 24 * 3,
+            "{}",
+            stats.bytes_written
+        );
+        Ok(())
+    }
 
     #[test]
     fn screen_recorder_writes_valid_mjpeg_and_raw_riff_avi_files()

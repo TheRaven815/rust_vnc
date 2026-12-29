@@ -20,6 +20,7 @@ use rfb_framebuffer::OutputPixelOrder;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+use crate::encoder::JpegTiles;
 use crate::{
     CaptureBackendKind, CapturedFrame, MonitorInfo, ScreenCapturer, ServerError, TileDiffer,
 };
@@ -367,7 +368,8 @@ fn run(
             };
             if let Ok(mut slot) = latest.lock() {
                 if let Some(old) = slot.replace(frame) {
-                    spare = old.pixels;
+                    // Nobody else has seen a frame that is still in the slot.
+                    spare = std::sync::Arc::try_unwrap(old.pixels).unwrap_or_default();
                 }
                 if let Some(tx) = ready.take() {
                     let _ = tx.send(());
@@ -566,9 +568,10 @@ fn pack_transformed(
         height,
         origin: (0, 0),
         order,
-        pixels,
+        pixels: pixels.into(),
         move_rects: Vec::new(),
         dirty_rects: Vec::new(),
+        jpeg_tiles: JpegTiles::default(),
     })
 }
 
@@ -647,10 +650,10 @@ mod tests {
         let src = [1, 2, 3, 255, 0, 0, 0, 0, 4, 5, 6, 255];
         let frame = pack(VideoFormat::BGRx, size, -8, &src, vec![]).ok_or("valid rows")?;
         assert_eq!(frame.order, OutputPixelOrder::Bgra8);
-        assert_eq!(frame.pixels, [4, 5, 6, 255, 1, 2, 3, 255]);
+        assert_eq!(*frame.pixels, [4, 5, 6, 255, 1, 2, 3, 255]);
         let rgb = pack(VideoFormat::RGB, size, 8, &src, vec![]).ok_or("valid RGB24")?;
         assert_eq!(rgb.order, OutputPixelOrder::Rgba8);
-        assert_eq!(rgb.pixels, [1, 2, 3, 255, 4, 5, 6, 255]);
+        assert_eq!(*rgb.pixels, [1, 2, 3, 255, 4, 5, 6, 255]);
         assert!(pack(VideoFormat::RGBx, size, 8, &src[..11], vec![]).is_none());
         assert!(pack(VideoFormat::RGBx, size, 3, &src, vec![]).is_none());
         assert!(pack(VideoFormat::NV12, size, 4, &src, vec![]).is_none());

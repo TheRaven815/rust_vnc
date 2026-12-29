@@ -11,6 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rfb_client::{
@@ -64,6 +65,7 @@ use crate::address_book::{
 };
 use crate::annotation::AnnotationState;
 use crate::audio::AudioEngine;
+use crate::background::Worker;
 use crate::clipboard::{ClipboardRecipientInfo, LocalClipboard, select_clipboard_recipient};
 use crate::dialogs::{
     AuthDialogAction, AuthDialogState, ConnectingEntry, UpdateDialogAction, UpdateDialogState,
@@ -76,6 +78,7 @@ use crate::i18n::{Locale, TextKey, t, tr};
 use crate::inbound_ui::{InboundServerState, render_inbound_approval_modal};
 use crate::input::{KeyboardState, ScrollAccumulator, extended_mouse_button_bit, mouse_button_bit};
 use crate::recorder::RecorderConfig;
+use crate::screen_copy::ScreenCopy;
 use crate::session_state::{
     ChatMessage, MonitorSelection, PendingRedirect, ReconnectState, ScalingMode, SessionTab,
     ViewportLayout, apply_bump_scroll, current_hms_string, layout_viewport_to_framebuffer,
@@ -784,6 +787,14 @@ struct FbTexture {
     generation: u64,
 }
 
+const fn texture_extent(width: u16, height: u16) -> wgpu::Extent3d {
+    wgpu::Extent3d {
+        width: width as u32,
+        height: height as u32,
+        depth_or_array_layers: 1,
+    }
+}
+
 struct WindowSurface {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -793,6 +804,7 @@ struct WindowSurface {
     egui_renderer: egui_wgpu::Renderer,
     repaint_at: Option<Instant>,
     fb_textures: HashMap<u64, FbTexture>,
+    screen_copy: ScreenCopy,
     thumbnails: HashMap<String, egui::TextureHandle>,
     app_icon_tex: Option<egui::TextureHandle>,
     role: WindowRole,
@@ -882,6 +894,7 @@ impl WindowSurface {
             egui_renderer,
             repaint_at: None,
             fb_textures: HashMap::new(),
+            screen_copy: ScreenCopy::default(),
             thumbnails: HashMap::new(),
             app_icon_tex,
             role,
@@ -899,7 +912,6 @@ impl WindowSurface {
         self.surface.configure(device, &self.surface_config);
     }
 
-    #[allow(clippy::too_many_lines)]
     fn sync_framebuffer_texture(
         &mut self,
         device: &wgpu::Device,
@@ -907,59 +919,17 @@ impl WindowSurface {
         session_id: u64,
         fb: &SharedFramebuffer,
     ) -> Option<(egui::TextureId, u16, u16)> {
-        let mut recreate = None;
-        let mut uploads: Vec<(rfb_core::Rect, Vec<u8>)> = Vec::new();
-        let mut new_gen = 0u64;
-
-        let (cur_size, since_gen) = self
+        let known = self
             .fb_textures
             .get(&session_id)
-            .map_or((None, 0), |t| (Some(t.size), t.generation));
-
-        let _ = fb.sync_since(since_gen, |w, h, _order, pixels, dirty_opt, generation| {
-            new_gen = generation;
-            if w == 0 || h == 0 {
-                return;
-            }
-            if cur_size != Some((w, h)) {
-                recreate = Some((w, h, pixels.to_vec()));
-                return;
-            }
-            let Some(dirty) = dirty_opt else {
-                uploads.push((rfb_core::Rect::new(0, 0, w, h), pixels.to_vec()));
-                return;
-            };
-            if dirty.is_empty() {
-                return;
-            }
-            let stride = usize::from(w) * 4;
-            for &r in dirty.rects() {
-                if r.is_empty() {
-                    continue;
-                }
-                let rw = usize::from(r.width) * 4;
-                let rh = usize::from(r.height);
-                let mut patch = Vec::with_capacity(rw * rh);
-                for row in 0..rh {
-                    let start = (usize::from(r.y) + row) * stride + usize::from(r.x) * 4;
-                    let end = start + rw;
-                    if end <= pixels.len() {
-                        patch.extend_from_slice(&pixels[start..end]);
-                    }
-                }
-                uploads.push((r, patch));
-            }
-        });
-
-        if let Some((w, h, full_pixels)) = recreate {
-            if w > 0 && h > 0 {
+            .map(|t| (t.size, t.generation));
+        // The screen is locked only inside `read`, not during the upload.
+        if self.screen_copy.read(fb, known) {
+            let size = self.screen_copy.size;
+            if known.is_none_or(|(old_size, _)| old_size != size) {
                 let texture = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("rfb_framebuffer"),
-                    size: wgpu::Extent3d {
-                        width: u32::from(w),
-                        height: u32::from(h),
-                        depth_or_array_layers: 1,
-                    },
+                    size: texture_extent(size.0, size.1),
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
@@ -968,71 +938,45 @@ impl WindowSurface {
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                 });
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &full_pixels,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(u32::from(w) * 4),
-                        rows_per_image: Some(u32::from(h)),
-                    },
-                    wgpu::Extent3d {
-                        width: u32::from(w),
-                        height: u32::from(h),
-                        depth_or_array_layers: 1,
-                    },
-                );
                 let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
                 let id = self.egui_renderer.register_native_texture(
                     device,
                     &view,
                     wgpu::FilterMode::Linear,
                 );
-                if let Some(old) = self.fb_textures.insert(
-                    session_id,
-                    FbTexture {
-                        texture,
-                        id,
-                        size: (w, h),
-                        generation: new_gen,
-                    },
-                ) {
+                let created = FbTexture {
+                    texture,
+                    id,
+                    size,
+                    generation: 0,
+                };
+                if let Some(old) = self.fb_textures.insert(session_id, created) {
                     self.egui_renderer.free_texture(&old.id);
                 }
             }
-        } else if let Some(fb_tex) = self.fb_textures.get_mut(&session_id) {
-            for (r, patch) in uploads {
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &fb_tex.texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d {
-                            x: u32::from(r.x),
-                            y: u32::from(r.y),
-                            z: 0,
+            if let Some(fb_tex) = self.fb_textures.get_mut(&session_id) {
+                for (area, pixels) in self.screen_copy.areas() {
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &fb_tex.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: u32::from(area.x),
+                                y: u32::from(area.y),
+                                z: 0,
+                            },
+                            aspect: wgpu::TextureAspect::All,
                         },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &patch,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(u32::from(r.width) * 4),
-                        rows_per_image: Some(u32::from(r.height)),
-                    },
-                    wgpu::Extent3d {
-                        width: u32::from(r.width),
-                        height: u32::from(r.height),
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
-            if new_gen != 0 {
-                fb_tex.generation = new_gen;
+                        pixels,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(u32::from(area.width) * 4),
+                            rows_per_image: Some(u32::from(area.height)),
+                        },
+                        texture_extent(area.width, area.height),
+                    );
+                }
+                fb_tex.generation = self.screen_copy.generation;
             }
         }
 
@@ -1041,24 +985,175 @@ impl WindowSurface {
             .map(|t| (t.id, t.size.0, t.size.1))
     }
 
-    fn reload_thumbnails(&mut self, store: &AppStore) {
-        self.thumbnails.clear();
-        if let Ok(items) = store.list_thumbnails() {
-            for (id, png_bytes) in items {
-                if let Ok((w, h, rgba)) = decode_rgba_png(&png_bytes) {
-                    let img =
-                        egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-                    let tex = self.egui_ctx.load_texture(
-                        format!("thumb_{id}"),
-                        img,
-                        egui::TextureOptions::LINEAR,
-                    );
-                    self.thumbnails.insert(id, tex);
-                }
-            }
+    fn show_thumbnails(&mut self, images: Vec<(String, egui::ColorImage)>) {
+        self.thumbnails = images
+            .into_iter()
+            .map(|(id, image)| {
+                let name = format!("thumb_{id}");
+                let texture = self
+                    .egui_ctx
+                    .load_texture(name, image, egui::TextureOptions::LINEAR);
+                (id, texture)
+            })
+            .collect();
+    }
+}
+
+/// Reads and decodes the previews of the address book.
+fn load_thumbnails(store: &AppStore) -> Vec<(String, egui::ColorImage)> {
+    store
+        .list_thumbnails()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(id, png)| {
+            let (w, h, rgba) = decode_rgba_png(&png).ok()?;
+            let size = [w as usize, h as usize];
+            Some((id, egui::ColorImage::from_rgba_unmultiplied(size, &rgba)))
+        })
+        .collect()
+}
+
+/// Saves a preview of `screen` for the address book entries of `host:port`.
+fn save_thumbnail(store: &AppStore, screen: &SharedFramebuffer, host: &str, port: u16) {
+    let Some((w, h, rgba)) = screen.snapshot_rgba() else {
+        return;
+    };
+    let saved = encode_rgba_thumbnail_png(u32::from(w), u32::from(h), &rgba, 320, 180)
+        .and_then(|png| store.save_thumbnail_for_target(host, port, &png));
+    if let Err(err) = saved {
+        tracing::warn!(target: "Viewer", %err, "Failed to save session thumbnail");
+    }
+}
+
+/// Servers whose identity or security exceptions are remembered.
+#[derive(Default)]
+struct KnownServers {
+    identities: Vec<TofuIdentityRecord>,
+    unencrypted_approvals: Vec<UnencryptedApprovalRecord>,
+    /// Hosts known only from encrypted sessions.
+    encrypted_only: Vec<String>,
+}
+
+impl KnownServers {
+    fn load(store: &AppStore) -> Self {
+        let identities = store.list_tofu_identities().unwrap_or_default();
+        let unencrypted_approvals = store.list_unencrypted_approvals().unwrap_or_default();
+        let mut encrypted_only = store.list_encrypted_hosts().unwrap_or_default();
+        encrypted_only.retain(|host| {
+            !identities
+                .iter()
+                .any(|id| id.host_port.eq_ignore_ascii_case(host))
+                && !unencrypted_approvals
+                    .iter()
+                    .any(|u| u.host_port.eq_ignore_ascii_case(host))
+        });
+        Self {
+            identities,
+            unencrypted_approvals,
+            encrypted_only,
         }
     }
 }
+
+/// The password store, which may wait for the user or a system service. It lives on its own
+/// thread; the window works with [`CredentialStatus`].
+struct PasswordStore {
+    credentials: CredentialManager<OsKeyringStore>,
+    store: Arc<AppStore>,
+}
+
+/// State of the password store after its last job.
+#[derive(Debug, Clone, Copy)]
+struct CredentialStatus {
+    backend: SecretBackend,
+    remember_passwords_allowed: bool,
+    vault: VaultStatus,
+    vault_timeout_secs: u64,
+    auto_lock_deadline: Option<Instant>,
+}
+
+impl CredentialStatus {
+    fn read(credentials: &mut CredentialManager<OsKeyringStore>) -> Self {
+        let vault = if !credentials.vault_exists() {
+            VaultStatus::NotCreated
+        } else if credentials.vault_is_unlocked() {
+            VaultStatus::Unlocked {
+                entry_count: credentials.vault_entry_count(),
+            }
+        } else {
+            VaultStatus::Locked
+        };
+        Self {
+            backend: credentials.backend(),
+            remember_passwords_allowed: credentials.remember_passwords_allowed(),
+            vault,
+            vault_timeout_secs: credentials.vault_timeout_secs(),
+            auto_lock_deadline: credentials.auto_lock_deadline(),
+        }
+    }
+
+    fn active_vault_is_locked(&self) -> bool {
+        self.backend == SecretBackend::MasterVault && self.vault == VaultStatus::Locked
+    }
+}
+
+/// Writes `bm` as a new `.vnc` profile and returns the message for the user.
+fn export_vnc_profile(bm: &BookmarkEntry, locale: Locale) -> Result<String, String> {
+    let paths = AppPaths::resolve_default().map_err(|err| {
+        format!(
+            "{}: {err}",
+            t(
+                locale,
+                "Ayar klasörü bulunamadı",
+                "Could not resolve config directory"
+            )
+        )
+    })?;
+    paths.ensure_dirs().map_err(|err| {
+        format!(
+            "{}: {err}",
+            t(
+                locale,
+                ".vnc profil klasörü oluşturulamadı",
+                "Failed to create .vnc profile directory"
+            )
+        )
+    })?;
+    let base = sanitize_vnc_export_stem(&bm.friendly_name);
+    let first = paths.config_dir.join(format!("{base}.vnc"));
+    let file_path = std::iter::once(first.clone())
+        .chain((2..10_000).map(|n| paths.config_dir.join(format!("{base}_{n}.vnc"))))
+        .find(|path| !path.exists())
+        .unwrap_or(first);
+    let vnc = VncConnectionFile {
+        host: bm.host.clone(),
+        port: Some(bm.port),
+        friendly_name: Some(bm.friendly_name.clone()),
+        username: bm.username.clone(),
+        encryption: Some(bm.encryption.clone()),
+        view_only: Some(bm.view_only),
+        shared: Some(bm.shared),
+        ..VncConnectionFile::default()
+    };
+    match std::fs::write(&file_path, format_vnc_file(&vnc, false)) {
+        Ok(()) => Ok(format!(
+            "{}: {}",
+            t(locale, ".vnc profili kaydedildi", ".vnc profile exported"),
+            file_path.display()
+        )),
+        Err(err) => Err(format!(
+            "{}: {err}",
+            t(
+                locale,
+                ".vnc profili kaydedilemedi",
+                "Failed to export .vnc profile"
+            )
+        )),
+    }
+}
+
+/// Limit for reading every known server.
+const ALL_RECENTS: usize = 10_000;
 
 /// Maximum time a background handshake waits for the user to answer a security prompt.
 const SECURITY_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -1087,6 +1182,8 @@ enum VaultOpKind {
     UnlockForSettings,
     UnlockForModal,
     ChangeMasterPassword,
+    /// Not a key derivation: passwords move to the other store.
+    MovePasswords,
 }
 
 /// Output delivered from a background Argon2id worker thread.
@@ -1098,19 +1195,27 @@ enum VaultOpResult {
 
 /// Pending action paused while the Master Password vault is locked.
 enum PendingVaultAction {
-    Connect {
-        opts: LaunchOptions,
-        replace_session_id: Option<u64>,
-        is_redirect: bool,
-    },
-    Save {
-        host: String,
-        port: u16,
-        username: Option<String>,
-        password: Zeroizing<String>,
-        legacy_key_to_migrate: Option<String>,
-        target_display: String,
-    },
+    Connect(PendingConnect),
+    Save(PasswordToSave),
+}
+
+/// Arguments of a connection that waits for the password store.
+struct PendingConnect {
+    opts: LaunchOptions,
+    replace_session_id: Option<u64>,
+    is_redirect: bool,
+}
+
+/// Password of a server for the active password store.
+struct PasswordToSave {
+    host: String,
+    port: u16,
+    username: Option<String>,
+    password: Zeroizing<String>,
+    legacy_key_to_migrate: Option<String>,
+    target_display: String,
+    /// Whether to tell the user that it was saved.
+    announce: bool,
 }
 
 /// Custom events pushed from background async tasks to the `winit` event loop.
@@ -1173,6 +1278,16 @@ enum UserEvent {
     ExternalTarget(String),
     /// System shortcut that was kept away from the local desktop.
     SystemKey(GrabbedKey),
+    /// Applies the result of a background job.
+    Apply(Box<dyn FnOnce(&mut ViewerApp) + Send>),
+}
+
+/// Runs `apply` on the window thread.
+fn send_apply(
+    proxy: &EventLoopProxy<UserEvent>,
+    apply: impl FnOnce(&mut ViewerApp) + Send + 'static,
+) {
+    let _ = proxy.send_event(UserEvent::Apply(Box::new(apply)));
 }
 
 /// Bridges `rfb-crypto`'s synchronous [`VerificationCallback`] to the `egui` modal queue
@@ -1365,8 +1480,24 @@ pub fn run_app_window(
         }
     }
 
-    let credentials =
-        CredentialManager::from_store(OsKeyringStore::default(), vault_path, &store, &config_reg);
+    let mut credentials = CredentialManager::from_store(
+        OsKeyringStore::default(),
+        vault_path.clone(),
+        &store,
+        &config_reg,
+    );
+    let credential_status = CredentialStatus::read(&mut credentials);
+    let password_state = PasswordStore {
+        credentials,
+        store: Arc::clone(&store),
+    };
+    let store_state = Arc::clone(&store);
+    let thread_error = |err| format!("failed to start a background thread: {err}");
+    let password_worker =
+        Worker::start("rfb-passwords", move || password_state).map_err(thread_error)?;
+    let store_worker = Worker::start("rfb-database", move || store_state).map_err(thread_error)?;
+    let clipboard_worker =
+        Worker::start("rfb-clipboard", LocalClipboard::new).map_err(thread_error)?;
     let inbound_server = InboundServerState::load_from_store(&store);
 
     let mut app = ViewerApp {
@@ -1375,7 +1506,10 @@ pub fn run_app_window(
         bus,
         _instance_guard: instance_guard,
         store,
-        credentials,
+        store_worker,
+        password_worker,
+        credential_status,
+        vault_path,
         vault_op_generation: 0,
         vault_op_in_flight: None,
         vault_error: None,
@@ -1383,16 +1517,15 @@ pub fn run_app_window(
         vault_unlock_dialog: None,
         pending_vault_action: None,
         pending_vault_queue: VecDeque::new(),
-        local_clipboard: LocalClipboard::new(),
+        clipboard_worker,
+        clipboard_poll_running: Arc::new(AtomicBool::new(false)),
         last_clipboard_poll: Instant::now(),
         locale: saved_locale,
         theme_pref: saved_theme,
         system_theme: None,
         bookmarks,
         recents,
-        known_identities: Vec::new(),
-        unencrypted_approvals: Vec::new(),
-        encrypted_only_hosts: Vec::new(),
+        known_servers: KnownServers::default(),
         discovered: Vec::new(),
         mdns_scanning: false,
         update_checking: false,
@@ -1558,7 +1691,11 @@ struct ViewerApp {
     bus: Arc<EventBus>,
     _instance_guard: Option<SingleInstanceGuard>,
     store: Arc<AppStore>,
-    credentials: CredentialManager<OsKeyringStore>,
+    /// Runs database work in order; see [`ViewerApp::store_job`].
+    store_worker: Worker<Arc<AppStore>>,
+    password_worker: Worker<PasswordStore>,
+    credential_status: CredentialStatus,
+    vault_path: PathBuf,
     vault_op_generation: u64,
     vault_op_in_flight: Option<VaultOpKind>,
     vault_error: Option<String>,
@@ -1566,16 +1703,16 @@ struct ViewerApp {
     vault_unlock_dialog: Option<VaultUnlockDialogState>,
     pending_vault_action: Option<PendingVaultAction>,
     pending_vault_queue: VecDeque<PendingVaultAction>,
-    local_clipboard: LocalClipboard,
+    clipboard_worker: Worker<LocalClipboard>,
+    /// A slow clipboard owner must not make polls pile up.
+    clipboard_poll_running: Arc<AtomicBool>,
     last_clipboard_poll: Instant,
     locale: Locale,
     theme_pref: ThemePreference,
     system_theme: Option<WinitTheme>,
     bookmarks: Vec<BookmarkEntry>,
     recents: Vec<RecentEntry>,
-    known_identities: Vec<TofuIdentityRecord>,
-    unencrypted_approvals: Vec<UnencryptedApprovalRecord>,
-    encrypted_only_hosts: Vec<String>,
+    known_servers: KnownServers,
     discovered: Vec<DiscoveredServer>,
     mdns_scanning: bool,
     update_checking: bool,
@@ -1626,73 +1763,127 @@ struct ViewerApp {
 }
 
 impl ViewerApp {
-    fn export_diagnostics_bundle(&mut self) {
-        let Ok(paths) = AppPaths::resolve_default() else {
-            self.last_error = Some(tr(self.locale, TextKey::ErrResolveDataDir).to_owned());
-            return;
-        };
-        let _ = paths.ensure_dirs();
+    /// Runs `job` on the database thread, after the jobs that were given before, and `done` with
+    /// its result on the window thread.
+    fn store_job<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&AppStore) -> R + Send + 'static,
+        done: impl FnOnce(&mut Self, R) + Send + 'static,
+    ) {
+        let proxy = self.proxy.clone();
+        self.store_worker.run(move |store| {
+            let result = job(store);
+            send_apply(&proxy, move |app| done(app, result));
+        });
+    }
 
-        let mut reg = ConfigRegistry::with_standard_defaults();
-        if let Ok(raw_toml) = std::fs::read_to_string(paths.config_toml_path()) {
-            let _ = reg.load_toml_str(&raw_toml, ConfigPriority::UserSetting, "config.toml");
-        }
-        let config_summary = reg.export_user_toml().unwrap_or_default();
+    /// Like [`Self::store_job`] for the password store.
+    fn password_job<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut CredentialManager<OsKeyringStore>, &AppStore) -> R + Send + 'static,
+        done: impl FnOnce(&mut Self, R) + Send + 'static,
+    ) {
+        let proxy = self.proxy.clone();
+        self.password_worker.run(move |passwords| {
+            let result = job(&mut passwords.credentials, &passwords.store);
+            let status = CredentialStatus::read(&mut passwords.credentials);
+            send_apply(&proxy, move |app| {
+                app.credential_status = status;
+                done(app, result);
+            });
+        });
+    }
 
-        let mut log_bytes = Vec::new();
-        let _ = self.log_buf.snapshot_into(
-            &mut log_bytes,
-            &current_hostname(),
-            branding::APP_NAME,
-            std::process::id(),
-        );
-        let logs_text = String::from_utf8_lossy(&log_bytes).into_owned();
-        let bookmarks_json =
-            serde_json::to_string_pretty(&self.bookmarks).unwrap_or_else(|_| "[]".to_owned());
+    /// Runs `job`, which needs neither store, in the background.
+    fn background_job<R: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> R + Send + 'static,
+        done: impl FnOnce(&mut Self, R) + Send + 'static,
+    ) {
+        let proxy = self.proxy.clone();
+        self.rt_handle.spawn_blocking(move || {
+            let result = job();
+            send_apply(&proxy, move |app| done(app, result));
+        });
+    }
+
+    /// Runs `export` in the background and shows its message.
+    fn export_in_background(
+        &self,
+        export: impl FnOnce() -> Result<String, String> + Send + 'static,
+    ) {
+        self.background_job(export, |app, result| match result {
+            Ok(note) => app.info_note = Some(note),
+            Err(err) => app.last_error = Some(err),
+        });
+    }
+
+    fn export_diagnostics_bundle(&self) {
+        let locale = self.locale;
+        let log_buf = self.log_buf.clone();
+        let bookmarks = self.bookmarks.clone();
         let hardening_report_json = serde_json::to_string(&self.hardening_report).ok();
+        self.export_in_background(move || {
+            let paths = AppPaths::resolve_default()
+                .map_err(|_| tr(locale, TextKey::ErrResolveDataDir).to_owned())?;
+            let _ = paths.ensure_dirs();
 
-        let stamp = time::OffsetDateTime::now_utc().unix_timestamp();
-        let out_path = paths
-            .data_dir
-            .join(format!("rustvnc-diagnostics-{stamp}.zip"));
+            let mut reg = ConfigRegistry::with_standard_defaults();
+            if let Ok(raw_toml) = std::fs::read_to_string(paths.config_toml_path()) {
+                let _ = reg.load_toml_str(&raw_toml, ConfigPriority::UserSetting, "config.toml");
+            }
+            let config_summary = reg.export_user_toml().unwrap_or_default();
 
-        let input = DiagnosticsBundleInput {
-            app_version: branding::APP_VERSION.to_owned(),
-            os: std::env::consts::OS.to_owned(),
-            arch: std::env::consts::ARCH.to_owned(),
-            hardening_report_json,
-            config_summary,
-            logs_text,
-            bookmarks_json,
-            build_features: vec![
-                format!("turbojpeg={}", cfg!(feature = "turbojpeg")),
-                format!("h264={}", cfg!(feature = "h264")),
-            ],
-        };
+            let mut log_bytes = Vec::new();
+            let _ = log_buf.snapshot_into(
+                &mut log_bytes,
+                &current_hostname(),
+                branding::APP_NAME,
+                std::process::id(),
+            );
+            let logs_text = String::from_utf8_lossy(&log_bytes).into_owned();
+            let bookmarks_json =
+                serde_json::to_string_pretty(&bookmarks).unwrap_or_else(|_| "[]".to_owned());
 
-        match write_redacted_diagnostics_zip(&out_path, &input) {
-            Ok(bytes) => {
-                self.info_note = Some(format!(
+            let stamp = time::OffsetDateTime::now_utc().unix_timestamp();
+            let out_path = paths
+                .data_dir
+                .join(format!("rustvnc-diagnostics-{stamp}.zip"));
+
+            let input = DiagnosticsBundleInput {
+                app_version: branding::APP_VERSION.to_owned(),
+                os: std::env::consts::OS.to_owned(),
+                arch: std::env::consts::ARCH.to_owned(),
+                hardening_report_json,
+                config_summary,
+                logs_text,
+                bookmarks_json,
+                build_features: vec![
+                    format!("turbojpeg={}", cfg!(feature = "turbojpeg")),
+                    format!("h264={}", cfg!(feature = "h264")),
+                ],
+            };
+
+            match write_redacted_diagnostics_zip(&out_path, &input) {
+                Ok(bytes) => Ok(format!(
                     "{}: {} ({bytes} B)",
                     t(
-                        self.locale,
+                        locale,
                         "Tanılama paketi oluşturuldu",
                         "Diagnostics bundle written"
                     ),
                     out_path.display()
-                ));
-            }
-            Err(err) => {
-                self.last_error = Some(format!(
+                )),
+                Err(err) => Err(format!(
                     "{}: {err}",
                     t(
-                        self.locale,
+                        locale,
                         "Tanılama paketi oluşturulamadı",
                         "Failed to export diagnostics"
                     )
-                ));
+                )),
             }
-        }
+        });
     }
 
     fn is_dark(&self) -> bool {
@@ -1713,80 +1904,78 @@ impl ViewerApp {
         }
     }
 
-    fn persist_setting(&mut self, key: &str, value: &str) {
-        if let Err(err) = self.store.set_setting(key, value) {
-            tracing::warn!(target: "Viewer", key, %err, "Failed to persist setting");
-            self.last_error = Some(format!(
-                "{} ({key}): {err}",
-                t(self.locale, "Ayar kaydedilemedi", "Failed to save setting")
-            ));
-        }
+    fn persist_setting(&self, key: &'static str, value: &str) {
+        self.persist_settings(vec![(key, value.to_owned())]);
     }
 
-    fn persist_connection_defaults(&mut self) {
-        let q = self.quick_form.clone();
-        let quality_str = match q.quality_mode {
+    fn persist_settings(&self, settings: Vec<(&'static str, String)>) {
+        let proxy = self.proxy.clone();
+        self.store_worker.run(move |store| {
+            for (key, value) in settings {
+                if let Err(err) = store.set_setting(key, &value) {
+                    tracing::warn!(target: "Viewer", key, %err, "Failed to persist setting");
+                    send_apply(&proxy, move |app| {
+                        app.last_error = Some(format!(
+                            "{} ({key}): {err}",
+                            t(app.locale, "Ayar kaydedilemedi", "Failed to save setting")
+                        ));
+                    });
+                }
+            }
+        });
+    }
+
+    fn persist_connection_defaults(&self) {
+        let q = &self.quick_form;
+        let quality = match q.quality_mode {
             QualityMode::High => "High",
             QualityMode::Medium => "Medium",
             QualityMode::Low => "Low",
             QualityMode::Auto | QualityMode::Custom => "Auto",
         };
-        self.persist_setting("default_encryption", &format!("{:?}", q.encryption));
-        self.persist_setting("default_encoding", q.encoding.as_storage_str());
-        self.persist_setting("default_quality", quality_str);
-        self.persist_setting("default_scaling", &q.scaling.to_bookmark_str());
-        self.persist_setting("default_proxy", q.proxy_setting.trim());
-        self.persist_setting("default_shared", if q.shared { "true" } else { "false" });
-        self.persist_setting(
-            "default_view_only",
-            if q.view_only { "true" } else { "false" },
-        );
+        self.persist_settings(vec![
+            ("default_encryption", format!("{:?}", q.encryption)),
+            ("default_encoding", q.encoding.as_storage_str().to_owned()),
+            ("default_quality", quality.to_owned()),
+            ("default_scaling", q.scaling.to_bookmark_str()),
+            ("default_proxy", q.proxy_setting.trim().to_owned()),
+            ("default_shared", q.shared.to_string()),
+            ("default_view_only", q.view_only.to_string()),
+        ]);
     }
 
-    fn export_uri_registration(&mut self) {
-        let exe = match std::env::current_exe() {
-            Ok(p) => p,
-            Err(err) => {
-                self.last_error = Some(format!("Failed to locate executable: {err}"));
-                return;
-            }
-        };
-        let paths = match AppPaths::resolve_default() {
-            Ok(p) => p,
-            Err(err) => {
-                self.last_error = Some(format!("Failed to resolve config directory: {err}"));
-                return;
-            }
-        };
-        if let Err(err) = paths.ensure_dirs() {
-            self.last_error = Some(format!("Failed to create config directory: {err}"));
-            return;
-        }
-        let reg = generate_windows_registration_reg(&exe.display().to_string());
-        let reg_path = paths.config_dir.join("register_rustvnc.reg");
-        match std::fs::write(&reg_path, reg) {
-            Ok(()) => {
-                self.info_note = Some(format!(
+    fn export_uri_registration(&self) {
+        let locale = self.locale;
+        self.export_in_background(move || {
+            let exe = std::env::current_exe()
+                .map_err(|err| format!("Failed to locate executable: {err}"))?;
+            let paths = AppPaths::resolve_default()
+                .map_err(|err| format!("Failed to resolve config directory: {err}"))?;
+            paths
+                .ensure_dirs()
+                .map_err(|err| format!("Failed to create config directory: {err}"))?;
+            let reg = generate_windows_registration_reg(&exe.display().to_string());
+            let reg_path = paths.config_dir.join("register_rustvnc.reg");
+            match std::fs::write(&reg_path, reg) {
+                Ok(()) => Ok(format!(
                     "{}: {}",
                     t(
-                        self.locale,
+                        locale,
                         "Kayıt dosyası oluşturuldu",
                         "Registration file written"
                     ),
                     reg_path.display()
-                ));
-            }
-            Err(err) => {
-                self.last_error = Some(format!(
+                )),
+                Err(err) => Err(format!(
                     "{}: {err}",
                     t(
-                        self.locale,
+                        locale,
                         "Kayıt dosyası yazılamadı",
                         "Failed to write registration file"
                     )
-                ));
+                )),
             }
-        }
+        });
     }
 
     fn request_redraw_all(&self) {
@@ -1817,7 +2006,9 @@ impl ViewerApp {
             height: ((f64::from(phys.height) / scale).round() as u32).clamp(420, 2160),
             maximized,
         };
-        let _ = self.store.save_window_placement("main", placement);
+        self.store_worker.run(move |store| {
+            let _ = store.save_window_placement("main", placement);
+        });
     }
 
     fn shutdown_all(&mut self) {
@@ -1858,36 +2049,43 @@ impl ViewerApp {
                 .await;
             });
         }
+        // What the user saved last must reach the disk. A password store that waits for an
+        // answer of the user must not keep the program open.
+        self.password_worker.finish(Duration::from_secs(3));
+        self.store_worker.finish(Duration::from_secs(6));
+        self.clipboard_worker.finish(Duration::from_secs(1));
     }
 
-    fn reload_store_lists(&mut self) {
-        self.bookmarks = self.store.list_bookmarks().unwrap_or_default();
-        self.recents = self.store.list_recents(25).unwrap_or_default();
-        self.reload_known_servers();
+    /// Reads the address book again.
+    fn reload_store_lists(&self) {
+        self.store_job(
+            |store| {
+                (
+                    store.list_bookmarks().unwrap_or_default(),
+                    store.list_recents(25).unwrap_or_default(),
+                    KnownServers::load(store),
+                    load_thumbnails(store),
+                )
+            },
+            |app, (bookmarks, recents, known_servers, thumbnails)| {
+                app.bookmarks = bookmarks;
+                app.recents = recents;
+                app.known_servers = known_servers;
+                app.show_thumbnails(thumbnails);
+            },
+        );
+    }
+
+    fn reload_known_servers(&self) {
+        self.store_job(KnownServers::load, |app, known| app.known_servers = known);
+    }
+
+    fn show_thumbnails(&mut self, images: Vec<(String, egui::ColorImage)>) {
         if let Some(main_id) = self.main_window_id
             && let Some(surf) = self.windows.get_mut(&main_id)
         {
-            surf.reload_thumbnails(&self.store);
+            surf.show_thumbnails(images);
         }
-    }
-
-    fn reload_known_servers(&mut self) {
-        self.known_identities = self.store.list_tofu_identities().unwrap_or_default();
-        self.unencrypted_approvals = self.store.list_unencrypted_approvals().unwrap_or_default();
-        let all_encrypted = self.store.list_encrypted_hosts().unwrap_or_default();
-        self.encrypted_only_hosts = all_encrypted
-            .into_iter()
-            .filter(|host| {
-                !self
-                    .known_identities
-                    .iter()
-                    .any(|id| id.host_port.eq_ignore_ascii_case(host))
-                    && !self
-                        .unencrypted_approvals
-                        .iter()
-                        .any(|u| u.host_port.eq_ignore_ascii_case(host))
-            })
-            .collect();
     }
 
     fn enqueue_vault_unlock_action(&mut self, action: PendingVaultAction) {
@@ -1900,11 +2098,13 @@ impl ViewerApp {
 
     fn open_vault_unlock_for(&mut self, action: PendingVaultAction) {
         let purpose = match &action {
-            PendingVaultAction::Connect { opts, .. } => VaultUnlockPurpose::Connect {
-                target: opts.target.clone(),
-            },
-            PendingVaultAction::Save { target_display, .. } => VaultUnlockPurpose::Save {
-                target: target_display.clone(),
+            PendingVaultAction::Connect(PendingConnect { opts, .. }) => {
+                VaultUnlockPurpose::Connect {
+                    target: opts.target.clone(),
+                }
+            }
+            PendingVaultAction::Save(save) => VaultUnlockPurpose::Save {
+                target: save.target_display.clone(),
             },
         };
         self.pending_vault_action = Some(action);
@@ -1922,7 +2122,7 @@ impl ViewerApp {
         while self.vault_unlock_dialog.is_none()
             && let Some(next) = self.pending_vault_queue.pop_front()
         {
-            if self.credentials.active_vault_is_locked() {
+            if self.credential_status.active_vault_is_locked() {
                 self.open_vault_unlock_for(next);
                 return;
             }
@@ -1933,7 +2133,7 @@ impl ViewerApp {
     /// Continues requests that waited for the vault once nothing is left to unlock, for example
     /// after it was unlocked, wiped or replaced by the keyring in Settings.
     fn resume_after_vault_change(&mut self) {
-        if self.vault_unlock_dialog.is_none() || self.credentials.active_vault_is_locked() {
+        if self.vault_unlock_dialog.is_none() || self.credential_status.active_vault_is_locked() {
             return;
         }
         self.vault_unlock_dialog = None;
@@ -1951,106 +2151,73 @@ impl ViewerApp {
         }
     }
 
-    /// Every known server: `self.recents` holds only the entries shown in the address book.
-    fn all_recents(&self) -> Vec<RecentEntry> {
-        self.store
-            .list_recents(10_000)
-            .unwrap_or_else(|_| self.recents.clone())
-    }
-
     fn execute_pending_vault_action(&mut self, action: PendingVaultAction) {
         match action {
-            PendingVaultAction::Connect {
+            PendingVaultAction::Connect(PendingConnect {
                 opts,
                 replace_session_id,
                 is_redirect,
-            } => {
+            }) => {
                 self.start_connect(opts, replace_session_id, is_redirect);
             }
-            PendingVaultAction::Save {
-                host,
-                port,
-                username,
-                password,
-                legacy_key_to_migrate,
-                target_display,
-            } => {
-                match self.credentials.save_after_connect(
-                    &host,
-                    port,
-                    username.as_deref(),
-                    password.as_str(),
-                    legacy_key_to_migrate.as_deref(),
-                    &self.store,
-                ) {
-                    Ok(Some(warn)) => {
-                        self.info_note = Some(format!(
-                            "{} ({target_display}): {warn}",
-                            t(
-                                self.locale,
-                                "Parola kaydedildi ancak eski kayıt silinemedi",
-                                "Password saved, but removing old entry failed",
-                            )
-                        ));
-                    }
-                    Ok(None) => {
-                        self.info_note = Some(format!(
-                            "{}: {target_display}",
-                            t(self.locale, "Parola kaydedildi", "Password saved")
-                        ));
-                    }
-                    Err(ConfigError::VaultLocked) => {
-                        self.enqueue_vault_unlock_action(PendingVaultAction::Save {
-                            host,
-                            port,
-                            username,
-                            password,
-                            legacy_key_to_migrate,
-                            target_display,
-                        });
-                    }
-                    Err(err) => {
-                        self.last_error = Some(format!(
-                            "{}: {}",
-                            t(
-                                self.locale,
-                                "Parola kaydedilemedi",
-                                "Could not save password"
-                            ),
-                            format_vault_error(self.locale, &err)
-                        ));
-                    }
-                }
-            }
+            PendingVaultAction::Save(save) => self.save_password(save),
         }
     }
 
-    fn prefill_saved_password(
-        &mut self,
-        opts: &mut LaunchOptions,
-        is_redirect: bool,
-    ) -> CredentialPrefillOutcome {
-        if !opts.password.is_empty() || opts.skip_credential_lookup {
-            return CredentialPrefillOutcome::Proceed;
-        }
-        let Ok((host, port)) = parse_target(&opts.target, branding::DEFAULT_RFB_PORT) else {
-            return CredentialPrefillOutcome::Proceed;
-        };
-        let lookup_user = if is_redirect {
-            opts.redirect_prefill_username.as_deref()
-        } else {
-            (!opts.username.trim().is_empty()).then_some(opts.username.trim())
-        };
-        let recents = self.all_recents();
-        let lookup = self.credentials.resolve_for_connect(
-            &host,
-            port,
-            lookup_user,
-            &self.bookmarks,
-            &recents,
-            &self.store,
+    /// Saves a password in the background; asks to unlock the vault if that is needed.
+    fn save_password(&self, save: PasswordToSave) {
+        self.password_job(
+            move |credentials, store| {
+                let result = credentials.save_after_connect(
+                    &save.host,
+                    save.port,
+                    save.username.as_deref(),
+                    save.password.as_str(),
+                    save.legacy_key_to_migrate.as_deref(),
+                    store,
+                );
+                (save, result)
+            },
+            |app, (save, result)| match result {
+                Ok(Some(warn)) => {
+                    app.info_note = Some(format!(
+                        "{} ({}): {warn}",
+                        t(
+                            app.locale,
+                            "Parola kaydedildi ancak eski kayıt silinemedi",
+                            "Password saved, but removing old entry failed",
+                        ),
+                        save.target_display
+                    ));
+                }
+                Ok(None) => {
+                    if save.announce {
+                        app.info_note = Some(format!(
+                            "{}: {}",
+                            t(app.locale, "Parola kaydedildi", "Password saved"),
+                            save.target_display
+                        ));
+                    }
+                }
+                Err(ConfigError::VaultLocked) => {
+                    app.enqueue_vault_unlock_action(PendingVaultAction::Save(PasswordToSave {
+                        announce: true,
+                        ..save
+                    }));
+                }
+                Err(err) => {
+                    app.last_error = Some(format!(
+                        "{}: {}",
+                        t(
+                            app.locale,
+                            "Parola kaydedilemedi",
+                            "Could not save password"
+                        ),
+                        format_vault_error(app.locale, &err)
+                    ));
+                }
+            },
         );
-        apply_credential_lookup_to_launch_options(opts, lookup, is_redirect, self.locale)
     }
 
     fn connect_from_bookmark(&mut self, bm: &BookmarkEntry) {
@@ -2124,13 +2291,19 @@ impl ViewerApp {
         }
         // 2. Check `file://` URI (passed by Linux file managers via `%u`) or `.vnc` profile path
         let path = parse_file_uri(trimmed).unwrap_or_else(|| PathBuf::from(trimmed));
-        if path.exists()
-            && let Ok(content) = std::fs::read_to_string(&path)
-            && let Ok(vnc) = parse_vnc_file(&content)
-        {
+        let target = trimmed.to_owned();
+        self.background_job(
+            move || parse_vnc_file(&std::fs::read_to_string(path).ok()?).ok(),
+            move |app, profile| app.connect_external_profile(target, profile),
+        );
+    }
+
+    /// Connects to a `.vnc` profile, or to `target` as `host:port` if it is not a profile.
+    fn connect_external_profile(&mut self, target: String, profile: Option<VncConnectionFile>) {
+        let opts = if let Some(vnc) = profile {
             let requested_enc = vnc.encryption.as_deref().and_then(EncryptionLevel::parse);
             let encryption = self.sanitize_external_encryption(requested_enc, ".vnc");
-            let opts = LaunchOptions {
+            LaunchOptions {
                 target: vnc.effective_target(),
                 username: vnc.username.unwrap_or_default(),
                 password: vnc
@@ -2140,14 +2313,12 @@ impl ViewerApp {
                 view_only: vnc.view_only.unwrap_or(false),
                 shared: vnc.shared.unwrap_or(true),
                 ..LaunchOptions::default()
-            };
-            self.start_connect(opts, None, false);
-            return;
-        }
-        // 3. Fallback: treat as host:port
-        let opts = LaunchOptions {
-            target: trimmed.to_owned(),
-            ..LaunchOptions::default()
+            }
+        } else {
+            LaunchOptions {
+                target,
+                ..LaunchOptions::default()
+            }
         };
         self.start_connect(opts, None, false);
     }
@@ -2218,7 +2389,6 @@ impl ViewerApp {
         self.dismiss_prompts_for_attempt(attempt_id);
     }
 
-    #[allow(clippy::too_many_lines)]
     fn start_connect(
         &mut self,
         mut opts: LaunchOptions,
@@ -2268,22 +2438,6 @@ impl ViewerApp {
         }
         opts.target.clone_from(&target);
 
-        let mut prefill_warning = None;
-        match self.prefill_saved_password(&mut opts, is_redirect) {
-            CredentialPrefillOutcome::Proceed => {}
-            CredentialPrefillOutcome::ProceedWithWarning(warn) => {
-                prefill_warning = Some(warn);
-            }
-            CredentialPrefillOutcome::NeedsVaultUnlock => {
-                self.enqueue_vault_unlock_action(PendingVaultAction::Connect {
-                    opts,
-                    replace_session_id,
-                    is_redirect,
-                });
-                return;
-            }
-        }
-
         let proxy_cfg = match ProxyConfig::parse_setting(&opts.proxy_setting) {
             Ok(p) => p,
             Err(err) => {
@@ -2295,17 +2449,115 @@ impl ViewerApp {
             }
         };
 
+        self.last_error = None;
+        self.info_note = None;
         let attempt_id = self.alloc_connect_attempt_id();
+        self.connecting.push(ConnectingTask {
+            attempt_id,
+            replace_session_id,
+            target,
+            stage: ConnectStage::ConnectingTcp,
+            cancel: CancellationToken::new(),
+        });
+        self.request_redraw_all();
+
+        if opts.password.is_empty()
+            && !opts.skip_credential_lookup
+            && let Ok(address) = parse_target(&opts.target, branding::DEFAULT_RFB_PORT)
+        {
+            let retry = PendingConnect {
+                opts,
+                replace_session_id,
+                is_redirect,
+            };
+            self.dial_with_saved_password(attempt_id, address, proxy_cfg, retry);
+        } else {
+            self.dial(attempt_id, opts, proxy_cfg, replace_session_id);
+        }
+    }
+
+    /// Looks up the saved password of `address` and dials. The password store may be slow or
+    /// wait for the user, so this is a job.
+    fn dial_with_saved_password(
+        &self,
+        attempt_id: u64,
+        (host, port): (String, u16),
+        proxy_cfg: ProxyConfig,
+        mut request: PendingConnect,
+    ) {
+        let user = if request.is_redirect {
+            request.opts.redirect_prefill_username.clone()
+        } else {
+            Some(request.opts.username.trim().to_owned()).filter(|u| !u.is_empty())
+        };
+        let bookmarks = self.bookmarks.clone();
+        let shown_recents = self.recents.clone();
+        self.password_job(
+            move |credentials, store| {
+                // Every known server; the address book shows only the latest ones.
+                let recents = store.list_recents(ALL_RECENTS).unwrap_or(shown_recents);
+                credentials.resolve_for_connect(
+                    &host,
+                    port,
+                    user.as_deref(),
+                    &bookmarks,
+                    &recents,
+                    store,
+                )
+            },
+            move |app, lookup| {
+                if !app.is_attempt_active(attempt_id) {
+                    // Cancelled meanwhile.
+                    return;
+                }
+                match apply_credential_lookup_to_launch_options(
+                    &mut request.opts,
+                    lookup,
+                    request.is_redirect,
+                    app.locale,
+                ) {
+                    CredentialPrefillOutcome::Proceed => {}
+                    CredentialPrefillOutcome::ProceedWithWarning(warning) => {
+                        app.last_error = Some(warning);
+                    }
+                    CredentialPrefillOutcome::NeedsVaultUnlock => {
+                        app.take_active_attempt(attempt_id);
+                        app.enqueue_vault_unlock_action(PendingVaultAction::Connect(request));
+                        return;
+                    }
+                }
+                app.dial(
+                    attempt_id,
+                    request.opts,
+                    proxy_cfg,
+                    request.replace_session_id,
+                );
+            },
+        );
+    }
+
+    /// Opens the connection of `attempt_id`, whose credentials are known.
+    fn dial(
+        &mut self,
+        attempt_id: u64,
+        opts: LaunchOptions,
+        proxy_cfg: ProxyConfig,
+        replace_session_id: Option<u64>,
+    ) {
+        let Some(cancel) = self
+            .connecting
+            .iter()
+            .find(|c| c.attempt_id == attempt_id)
+            .map(|c| c.cancel.clone())
+        else {
+            return;
+        };
         let session_id = replace_session_id.unwrap_or_else(|| {
             let id = self.next_session_id;
             self.next_session_id += 1;
             id
         });
-
-        self.last_error = prefill_warning;
-        self.info_note = None;
-
-        let cancel = CancellationToken::new();
+        let target = opts.target.clone();
         let cancel_bg = cancel.clone();
 
         let mut cfg = SessionConfig::new(target.clone());
@@ -2318,7 +2570,7 @@ impl ViewerApp {
                 proxy: self.proxy.clone(),
                 rt_handle: self.rt_handle.clone(),
                 attempt_id,
-                cancel: cancel.clone(),
+                cancel,
                 timeout: SECURITY_PROMPT_TIMEOUT,
             }),
         );
@@ -2328,14 +2580,6 @@ impl ViewerApp {
         cfg.encodings = opts.encoding.to_encoding_list();
         cfg.quality_mode = opts.quality_mode;
         cfg.output_order = OutputPixelOrder::Rgba8;
-
-        self.connecting.push(ConnectingTask {
-            attempt_id,
-            replace_session_id,
-            target: target.clone(),
-            stage: ConnectStage::ConnectingTcp,
-            cancel,
-        });
 
         let _ = self.bus.emit(CoreEvent::SessionConnecting {
             session_id,
@@ -2695,52 +2939,29 @@ impl ViewerApp {
         let canonical = parse_target(&opts.target, branding::DEFAULT_RFB_PORT)
             .map_or_else(|_| opts.target.clone(), |(h, p)| canonical_host_port(&h, p));
         let user_opt = (!opts.username.trim().is_empty()).then(|| opts.username.trim().to_owned());
-        let _ = self.store.record_recent(&canonical, user_opt.as_deref());
-        if let Ok((host, port)) = parse_target(&opts.target, branding::DEFAULT_RFB_PORT) {
-            let _ = self.store.touch_bookmark_connected(&host, port);
-            if opts.remember_password && !opts.password.is_empty() {
-                match self.credentials.save_after_connect(
-                    &host,
-                    port,
-                    user_opt.as_deref(),
-                    opts.password.as_str(),
-                    opts.legacy_key_to_migrate.as_deref(),
-                    &self.store,
-                ) {
-                    Ok(Some(warn)) => {
-                        self.info_note = Some(format!(
-                            "{} ({canonical}): {warn}",
-                            t(
-                                self.locale,
-                                "Parola kaydedildi ancak eski kayıt silinemedi",
-                                "Password saved, but removing old entry failed",
-                            )
-                        ));
-                    }
-                    Ok(None) | Err(ConfigError::RememberPasswordsDisabled) => {}
-                    Err(ConfigError::VaultLocked) => {
-                        self.enqueue_vault_unlock_action(PendingVaultAction::Save {
-                            host,
-                            port,
-                            username: user_opt.clone(),
-                            password: opts.password.clone(),
-                            legacy_key_to_migrate: opts.legacy_key_to_migrate.clone(),
-                            target_display: canonical.clone(),
-                        });
-                    }
-                    Err(err) => {
-                        self.last_error = Some(format!(
-                            "{}: {}",
-                            t(
-                                self.locale,
-                                "Parola kaydedilemedi",
-                                "Could not save password"
-                            ),
-                            format_vault_error(self.locale, &err)
-                        ));
-                    }
-                }
+        let address = parse_target(&opts.target, branding::DEFAULT_RFB_PORT).ok();
+        let recent = (canonical.clone(), user_opt.clone(), address.clone());
+        self.store_worker.run(move |store| {
+            let (canonical, user, address) = recent;
+            let _ = store.record_recent(&canonical, user.as_deref());
+            if let Some((host, port)) = address {
+                let _ = store.touch_bookmark_connected(&host, port);
             }
+        });
+        if let Some((host, port)) = address
+            && opts.remember_password
+            && !opts.password.is_empty()
+            && self.credential_status.remember_passwords_allowed
+        {
+            self.save_password(PasswordToSave {
+                host,
+                port,
+                username: user_opt,
+                password: opts.password.clone(),
+                legacy_key_to_migrate: opts.legacy_key_to_migrate.clone(),
+                target_display: canonical,
+                announce: false,
+            });
         }
         if opts.clear_quick_form_password_on_success {
             self.quick_form.password.zeroize();
@@ -2754,7 +2975,8 @@ impl ViewerApp {
         let session_pw = (!opts.password.is_empty()).then(|| opts.password.clone());
 
         // A reconnected/redirected server has not seen the current clipboard text yet.
-        self.local_clipboard.forget_session(session_id);
+        self.clipboard_worker
+            .run(move |clipboard| clipboard.forget_session(session_id));
         let connection_gen = if let Some(existing_id) = replace_session_id
             && let Some(tab) = self.sessions.iter().find(|s| s.id == existing_id)
         {
@@ -2890,7 +3112,8 @@ impl ViewerApp {
     }
 
     fn close_session(&mut self, session_id: u64) {
-        self.local_clipboard.forget_session(session_id);
+        self.clipboard_worker
+            .run(move |clipboard| clipboard.forget_session(session_id));
         let cancel_attempts: Vec<u64> = self
             .connecting
             .iter()
@@ -2967,15 +3190,32 @@ impl ViewerApp {
         select_clipboard_recipient(Some(session_id), &recipients)
     }
 
-    fn sync_clipboard_for_focused_session(&mut self) {
+    fn sync_clipboard_for_focused_session(&self) {
         let target = self.focused_clipboard_session_id();
-        if let Some((sid, text)) = self.local_clipboard.next_send_for_focused(target)
-            && let Some(s) = self.sessions.iter().find(|s| s.id == sid)
-            && s.input_tx
-                .send(SessionInput::SetClipboardText(text))
-                .is_ok()
-        {
-            self.local_clipboard.mark_delivered(sid);
+        if target.is_none() {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        self.clipboard_worker.run(move |clipboard| {
+            if let Some((sid, text)) = clipboard.next_send_for_focused(target) {
+                clipboard.mark_delivered(sid);
+                send_apply(&proxy, move |app| app.deliver_clipboard(sid, text));
+            }
+        });
+    }
+
+    /// Sends local clipboard text to session `sid`, unless it lost the focus or the permission
+    /// while the clipboard was read.
+    fn deliver_clipboard(&self, sid: u64, text: String) {
+        let delivered = self.focused_clipboard_session_id() == Some(sid)
+            && self.sessions.iter().find(|s| s.id == sid).is_some_and(|s| {
+                s.input_tx
+                    .send(SessionInput::SetClipboardText(text))
+                    .is_ok()
+            });
+        if !delivered {
+            self.clipboard_worker
+                .run(move |clipboard| clipboard.forget_session(sid));
         }
     }
 
@@ -2993,16 +3233,27 @@ impl ViewerApp {
         }
 
         // 0. Idle auto-lock for Master Password vault (wipes key & entries while idle)
-        if self.credentials.tick_auto_lock() {
-            self.vault_notice = Some(
-                t(
-                    self.locale,
-                    "Ana Parola Kasası boşta kalma süresi dolduğu için otomatik kilitlendi.",
-                    "Master Password Vault auto-locked due to inactivity.",
-                )
-                .to_owned(),
+        if self
+            .credential_status
+            .auto_lock_deadline
+            .is_some_and(|at| now >= at)
+        {
+            self.credential_status.auto_lock_deadline = None;
+            self.password_job(
+                |credentials, _| credentials.tick_auto_lock(),
+                |app, locked| {
+                    if locked {
+                        app.vault_notice = Some(
+                            t(
+                                app.locale,
+                                "Ana Parola Kasası boşta kalma süresi dolduğu için otomatik kilitlendi.",
+                                "Master Password Vault auto-locked due to inactivity.",
+                            )
+                            .to_owned(),
+                        );
+                    }
+                },
             );
-            self.request_redraw_all();
         }
 
         if self.prune_expired_prompts() {
@@ -3012,12 +3263,18 @@ impl ViewerApp {
         // 1. OS Clipboard sync for the single currently focused session
         if now.saturating_duration_since(self.last_clipboard_poll) >= Duration::from_millis(400) {
             self.last_clipboard_poll = now;
-            self.sync_clipboard_for_focused_session();
+            if !self.clipboard_poll_running.swap(true, Ordering::Relaxed) {
+                self.sync_clipboard_for_focused_session();
+                let running = Arc::clone(&self.clipboard_poll_running);
+                self.clipboard_worker
+                    .run(move |_| running.store(false, Ordering::Relaxed));
+            }
         }
 
         // 2. Debounced auto-resize + auto-thumbnail capture + auto-reconnect countdown
         let mut trigger_reconnects: Vec<(u64, LaunchOptions)> = Vec::new();
-        let mut thumbnails_updated = false;
+        let mut thumbnail_sources = Vec::new();
+        let mut local_files_changed = false;
 
         for s in &mut self.sessions {
             // Debounced SetDesktopSize
@@ -3038,21 +3295,12 @@ impl ViewerApp {
                 && !s.thumbnail_saved
                 && s.closed_reason.is_none()
                 && s.connected_at.elapsed() >= Duration::from_millis(1500)
-                && let Some((w, h, rgba)) = s.framebuffer.snapshot_rgba()
-                && w > 0
-                && h > 0
+                && let (1.., 1.., _) = s.framebuffer.dimensions_and_generation()
             {
-                if let Ok(png) =
-                    encode_rgba_thumbnail_png(u32::from(w), u32::from(h), &rgba, 320, 180)
-                    && let Ok((host, port)) = parse_target(&s.target, branding::DEFAULT_RFB_PORT)
-                {
-                    if let Err(err) = self.store.save_thumbnail_for_target(&host, port, &png) {
-                        tracing::warn!(target: "Viewer", %err, "Failed to save session thumbnail");
-                    } else {
-                        thumbnails_updated = true;
-                    }
-                }
                 s.thumbnail_saved = true;
+                if let Ok(address) = parse_target(&s.target, branding::DEFAULT_RFB_PORT) {
+                    thumbnail_sources.push((Arc::clone(&s.framebuffer), address));
+                }
             }
 
             // Detect early recording stop (I/O error or 3.8 GiB RIFF/AVI cap) and inform user.
@@ -3067,6 +3315,7 @@ impl ViewerApp {
                 s.status_note = Some(reason);
             }
 
+            local_files_changed |= s.file_manager.poll_disk();
             s.file_manager.pump_uploads(&s.input_tx);
 
             // Check auto-reconnect backoff deadline
@@ -3102,12 +3351,17 @@ impl ViewerApp {
             }
         }
 
-        if thumbnails_updated
-            && let Some(main_id) = self.main_window_id
-            && let Some(main) = self.windows.get_mut(&main_id)
-        {
-            main.reload_thumbnails(&self.store);
-            main.window.request_redraw();
+        for (screen, (host, port)) in thumbnail_sources {
+            self.store_job(
+                move |store| {
+                    save_thumbnail(store, &screen, &host, port);
+                    load_thumbnails(store)
+                },
+                Self::show_thumbnails,
+            );
+        }
+        if local_files_changed {
+            self.request_redraw_all();
         }
 
         for (sid, opts) in trigger_reconnects {
@@ -3360,13 +3614,24 @@ impl ViewerApp {
                 let _ = s.input_tx.send(SessionInput::SetClipboardConfig(cfg));
                 clipboard_policy_changed = true;
             }
-            if actions.type_clipboard
-                && let Some(text) = self.local_clipboard.read_text()
-                && !text.is_empty()
-            {
-                let _ = s
-                    .input_tx
-                    .send(SessionInput::TypeText(Zeroizing::new(text)));
+            if actions.type_clipboard {
+                let proxy = self.proxy.clone();
+                let connection_gen = s.connection_gen;
+                self.clipboard_worker.run(move |clipboard| {
+                    let Some(text) = clipboard.read_text().map(Zeroizing::new) else {
+                        return;
+                    };
+                    send_apply(&proxy, move |app| {
+                        // Not into another server that took over the tab meanwhile.
+                        if let Some(s) = app
+                            .sessions
+                            .iter()
+                            .find(|s| s.id == session_id && s.connection_gen == connection_gen)
+                        {
+                            let _ = s.input_tx.send(SessionInput::TypeText(text));
+                        }
+                    });
+                });
             }
             if actions.type_password
                 && let Some(pw) = s.session_password.clone()
@@ -3451,9 +3716,7 @@ impl ViewerApp {
     fn apply_address_book_actions(&mut self, actions: AddressBookActions) {
         if actions.cycle_theme {
             self.theme_pref = self.theme_pref.next();
-            let _ = self
-                .store
-                .set_setting("theme", self.theme_pref.as_storage_str());
+            self.persist_setting("theme", self.theme_pref.as_storage_str());
             self.apply_theme_to_all_windows();
         }
         if actions.open_about {
@@ -3480,15 +3743,14 @@ impl ViewerApp {
                 self.start_update_check(false);
             }
         }
-        if actions.inbound.save_settings
-            && let Err(err) = self.inbound_server.save_to_store(&self.store)
-        {
-            self.inbound_server.last_error = Some(err);
+        if actions.inbound.save_settings || actions.inbound.start_server {
+            self.store_job(self.inbound_server.save_settings(), |app, saved| {
+                if let Err(err) = saved {
+                    app.inbound_server.last_error = Some(err);
+                }
+            });
         }
         if actions.inbound.start_server {
-            if let Err(err) = self.inbound_server.save_to_store(&self.store) {
-                self.inbound_server.last_error = Some(err);
-            }
             self.inbound_server.start(&self.rt_handle);
         }
         if actions.inbound.stop_server {
@@ -3498,149 +3760,71 @@ impl ViewerApp {
             self.inbound_server.apply_live_privacy();
         }
         if let Some((bm, maybe_pw)) = actions.save_bookmark {
-            if let Err(err) = self.store.upsert_bookmark(&bm) {
-                self.last_error = Some(err.to_string());
-            } else {
-                self.reload_store_lists();
-                if let Some(pw) = maybe_pw {
-                    match self.credentials.save_bookmark_password(
-                        &bm.host,
-                        bm.port,
-                        bm.username.as_deref(),
-                        pw.as_str(),
-                        &self.store,
-                    ) {
-                        Ok(()) => {}
-                        Err(ConfigError::VaultLocked) => {
-                            self.enqueue_vault_unlock_action(PendingVaultAction::Save {
-                                host: bm.host.clone(),
-                                port: bm.port,
-                                username: bm.username.clone(),
-                                password: pw,
-                                legacy_key_to_migrate: None,
-                                target_display: bm.target_string(),
-                            });
-                        }
-                        Err(err) => {
-                            self.last_error = Some(format!(
-                                "{}: {}",
-                                t(
-                                    self.locale,
-                                    "Parola kaydedilemedi",
-                                    "Could not save password"
-                                ),
-                                format_vault_error(self.locale, &err)
-                            ));
-                        }
+            self.store_job(
+                move |store| {
+                    let saved = store.upsert_bookmark(&bm);
+                    (bm, saved)
+                },
+                |app, (bm, saved)| {
+                    if let Err(err) = saved {
+                        app.last_error = Some(err.to_string());
+                        return;
                     }
-                }
-            }
+                    app.reload_store_lists();
+                    if let Some(password) = maybe_pw {
+                        app.save_password(PasswordToSave {
+                            target_display: bm.target_string(),
+                            host: bm.host,
+                            port: bm.port,
+                            username: bm.username,
+                            password,
+                            legacy_key_to_migrate: None,
+                            announce: false,
+                        });
+                    }
+                },
+            );
         }
         if let Some(id) = actions.toggle_favorite
             && let Some(mut bm) = self.bookmarks.iter().find(|b| b.id == id).cloned()
         {
             bm.favorite = !bm.favorite;
-            let _ = self.store.upsert_bookmark(&bm);
+            self.store_worker.run(move |store| {
+                let _ = store.upsert_bookmark(&bm);
+            });
             self.reload_store_lists();
         }
         if let Some((id, forget_pw)) = actions.delete_bookmark {
-            let forgotten =
-                if forget_pw && let Some(bm) = self.bookmarks.iter().find(|b| b.id == id) {
-                    self.credentials
-                        .delete_for_bookmark(bm, &self.bookmarks, &self.store)
-                } else {
-                    Ok(())
-                };
-            match forgotten {
-                Ok(()) => {
-                    let _ = self.store.delete_bookmark(&id);
-                    self.reload_store_lists();
-                }
-                // Keep the bookmark: without it the user could not reach the password any more.
-                Err(err) => {
-                    self.last_error = Some(format!(
-                        "{}: {}",
-                        t(
-                            self.locale,
-                            "Kayıtlı parola silinemedi, kayıt yerinde bırakıldı",
-                            "Could not delete the saved password, so the entry was kept"
-                        ),
-                        format_vault_error(self.locale, &err)
-                    ));
-                }
+            if forget_pw && let Some(bm) = self.bookmarks.iter().find(|b| b.id == id).cloned() {
+                let bookmarks = self.bookmarks.clone();
+                self.password_job(
+                    move |credentials, store| {
+                        credentials.delete_for_bookmark(&bm, &bookmarks, store)
+                    },
+                    |app, forgotten| match forgotten {
+                        Ok(()) => app.delete_bookmark(id),
+                        // Keep the bookmark: without it the user could not reach the password
+                        // any more.
+                        Err(err) => {
+                            app.last_error = Some(format!(
+                                "{}: {}",
+                                t(
+                                    app.locale,
+                                    "Kayıtlı parola silinemedi, kayıt yerinde bırakıldı",
+                                    "Could not delete the saved password, so the entry was kept"
+                                ),
+                                format_vault_error(app.locale, &err)
+                            ));
+                        }
+                    },
+                );
+            } else {
+                self.delete_bookmark(id);
             }
         }
         if let Some(bm) = actions.export_vnc_file {
-            match AppPaths::resolve_default() {
-                Ok(paths) => {
-                    if let Err(err) = paths.ensure_dirs() {
-                        self.last_error = Some(format!(
-                            "{}: {err}",
-                            t(
-                                self.locale,
-                                ".vnc profil klasörü oluşturulamadı",
-                                "Failed to create .vnc profile directory"
-                            )
-                        ));
-                    } else {
-                        let base = sanitize_vnc_export_stem(&bm.friendly_name);
-                        let mut file_path = paths.config_dir.join(format!("{base}.vnc"));
-                        if file_path.exists() {
-                            for suffix in 2u32..10_000 {
-                                let candidate =
-                                    paths.config_dir.join(format!("{base}_{suffix}.vnc"));
-                                if !candidate.exists() {
-                                    file_path = candidate;
-                                    break;
-                                }
-                            }
-                        }
-                        let vnc = VncConnectionFile {
-                            host: bm.host.clone(),
-                            port: Some(bm.port),
-                            friendly_name: Some(bm.friendly_name.clone()),
-                            username: bm.username.clone(),
-                            encryption: Some(bm.encryption.clone()),
-                            view_only: Some(bm.view_only),
-                            shared: Some(bm.shared),
-                            ..VncConnectionFile::default()
-                        };
-                        match std::fs::write(&file_path, format_vnc_file(&vnc, false)) {
-                            Ok(()) => {
-                                self.info_note = Some(format!(
-                                    "{}: {}",
-                                    t(
-                                        self.locale,
-                                        ".vnc profili kaydedildi",
-                                        ".vnc profile exported"
-                                    ),
-                                    file_path.display()
-                                ));
-                            }
-                            Err(err) => {
-                                self.last_error = Some(format!(
-                                    "{}: {err}",
-                                    t(
-                                        self.locale,
-                                        ".vnc profili kaydedilemedi",
-                                        "Failed to export .vnc profile"
-                                    )
-                                ));
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    self.last_error = Some(format!(
-                        "{}: {err}",
-                        t(
-                            self.locale,
-                            "Ayar klasörü bulunamadı",
-                            "Could not resolve config directory"
-                        )
-                    ));
-                }
-            }
+            let locale = self.locale;
+            self.export_in_background(move || export_vnc_profile(&bm, locale));
         }
         if let Some(bm) = actions.connect_bookmark {
             self.connect_from_bookmark(&bm);
@@ -3657,6 +3841,13 @@ impl ViewerApp {
             opts.clear_quick_form_password_on_success = true;
             self.start_connect(opts, None, false);
         }
+    }
+
+    fn delete_bookmark(&self, id: String) {
+        self.store_worker.run(move |store| {
+            let _ = store.delete_bookmark(&id);
+        });
+        self.reload_store_lists();
     }
 
     fn spawn_vault_create(&mut self, master_password: Zeroizing<String>) {
@@ -3686,7 +3877,7 @@ impl ViewerApp {
             self.vault_error = None;
             self.vault_notice = None;
         }
-        let path = self.credentials.vault_path().to_path_buf();
+        let path = self.vault_path.clone();
         let proxy = self.proxy.clone();
         self.rt_handle.spawn_blocking(move || {
             let res = MasterPasswordVault::prepare_unlock(&path, master_password.as_str());
@@ -3710,7 +3901,7 @@ impl ViewerApp {
         self.vault_op_in_flight = Some(VaultOpKind::ChangeMasterPassword);
         self.vault_error = None;
         self.vault_notice = None;
-        let path = self.credentials.vault_path().to_path_buf();
+        let path = self.vault_path.clone();
         let proxy = self.proxy.clone();
         self.rt_handle.spawn_blocking(move || {
             let res = MasterPasswordVault::prepare_change_master_password(
@@ -3729,47 +3920,75 @@ impl ViewerApp {
         self.request_redraw_all();
     }
 
-    fn switch_credential_backend(&mut self, target: SecretBackend, migrate_passwords: bool) {
+    /// Starts a job that moves passwords or replaces the vault. Results of vault operations
+    /// that are still running no longer count.
+    fn begin_vault_change(&mut self, kind: Option<VaultOpKind>) -> u64 {
         self.vault_op_generation = self.vault_op_generation.wrapping_add(1);
-        self.vault_op_in_flight = None;
-        let from = self.credentials.backend();
-        let mut notice_parts = Vec::new();
-        if migrate_passwords {
-            let recents = self.all_recents();
-            match self.credentials.migrate_known_passwords(
-                from,
-                target,
-                &self.bookmarks,
-                &recents,
-                &self.store,
-            ) {
-                Ok(report) => {
-                    notice_parts.push(format_migration_report(self.locale, &report));
-                }
-                Err(err) => {
-                    self.vault_error = Some(format_vault_error(self.locale, &err));
-                    return;
-                }
-            }
+        self.vault_op_in_flight = kind;
+        self.vault_op_generation
+    }
+
+    /// Ends operation `generation` unless a newer one took its place.
+    fn end_vault_op(&mut self, generation: u64) {
+        if self.vault_op_generation == generation {
+            self.vault_op_in_flight = None;
         }
-        if let Err(err) = self.credentials.set_backend(target, &self.store) {
-            self.vault_error = Some(format_vault_error(self.locale, &err));
-        } else {
-            let msg = match (self.locale, target) {
-                (Locale::Tr, SecretBackend::OsKeyring) => {
-                    "Etkin depo OS Anahtarlığı olarak değiştirildi."
-                }
-                (Locale::En, SecretBackend::OsKeyring) => "Switched active backend to OS Keyring.",
-                (Locale::Tr, SecretBackend::MasterVault) => {
-                    "Etkin depo Ana Parola Kasası olarak değiştirildi."
-                }
-                (Locale::En, SecretBackend::MasterVault) => {
-                    "Switched active backend to Master Password Vault."
-                }
-            };
-            notice_parts.insert(0, msg.to_owned());
-            self.vault_notice = Some(notice_parts.join(" "));
+    }
+
+    /// Shows the outcome of a vault job and continues what waited for it.
+    fn finish_vault_change(&mut self, outcome: Result<Option<String>, ConfigError>) {
+        match outcome {
+            Ok(Some(notice)) => self.vault_notice = Some(notice),
+            Ok(None) => {}
+            Err(err) => self.vault_error = Some(format_vault_error(self.locale, &err)),
         }
+        self.resume_after_vault_change();
+    }
+
+    fn switch_credential_backend(&mut self, target: SecretBackend, migrate_passwords: bool) {
+        let generation = self.begin_vault_change(Some(VaultOpKind::MovePasswords));
+        let bookmarks = self.bookmarks.clone();
+        let shown_recents = self.recents.clone();
+        self.password_job(
+            move |credentials, store| {
+                let report = if migrate_passwords {
+                    let recents = store.list_recents(ALL_RECENTS).unwrap_or(shown_recents);
+                    let from = credentials.backend();
+                    Some(
+                        credentials
+                            .migrate_known_passwords(from, target, &bookmarks, &recents, store)?,
+                    )
+                } else {
+                    None
+                };
+                credentials.set_backend(target, store)?;
+                Ok(report)
+            },
+            move |app, switched: Result<_, ConfigError>| {
+                app.end_vault_op(generation);
+                let locale = app.locale;
+                app.finish_vault_change(switched.map(|report| {
+                    let msg = match target {
+                        SecretBackend::OsKeyring => t(
+                            locale,
+                            "Etkin depo OS Anahtarlığı olarak değiştirildi.",
+                            "Switched active backend to OS Keyring.",
+                        ),
+                        SecretBackend::MasterVault => t(
+                            locale,
+                            "Etkin depo Ana Parola Kasası olarak değiştirildi.",
+                            "Switched active backend to Master Password Vault.",
+                        ),
+                    };
+                    Some(match report {
+                        Some(report) => {
+                            format!("{msg} {}", format_migration_report(locale, &report))
+                        }
+                        None => msg.to_owned(),
+                    })
+                }));
+            },
+        );
     }
 
     fn apply_vault_settings_action(&mut self, action: VaultSettingsAction) {
@@ -3780,21 +3999,22 @@ impl ViewerApp {
                 migrate_passwords,
             } => self.switch_credential_backend(target, migrate_passwords),
             VaultSettingsAction::MigratePasswords { from, to } => {
-                let recents = self.all_recents();
-                match self.credentials.migrate_known_passwords(
-                    from,
-                    to,
-                    &self.bookmarks,
-                    &recents,
-                    &self.store,
-                ) {
-                    Ok(report) => {
-                        self.vault_notice = Some(format_migration_report(self.locale, &report));
-                    }
-                    Err(err) => {
-                        self.vault_error = Some(format_vault_error(self.locale, &err));
-                    }
-                }
+                let generation = self.begin_vault_change(Some(VaultOpKind::MovePasswords));
+                let bookmarks = self.bookmarks.clone();
+                let shown_recents = self.recents.clone();
+                self.password_job(
+                    move |credentials, store| {
+                        let recents = store.list_recents(ALL_RECENTS).unwrap_or(shown_recents);
+                        credentials.migrate_known_passwords(from, to, &bookmarks, &recents, store)
+                    },
+                    move |app, moved| {
+                        app.end_vault_op(generation);
+                        let locale = app.locale;
+                        app.finish_vault_change(
+                            moved.map(|report| Some(format_migration_report(locale, &report))),
+                        );
+                    },
+                );
             }
             VaultSettingsAction::CreateVault { master_password } => {
                 self.spawn_vault_create(master_password);
@@ -3803,16 +4023,17 @@ impl ViewerApp {
                 self.spawn_vault_unlock(master_password, VaultOpKind::UnlockForSettings);
             }
             VaultSettingsAction::LockVault => {
-                self.vault_op_generation = self.vault_op_generation.wrapping_add(1);
-                self.vault_op_in_flight = None;
-                self.credentials.lock_vault();
-                self.vault_notice = Some(
-                    t(
-                        self.locale,
-                        "Kasa kilitlendi ve anahtar bellekten silindi.",
-                        "Vault locked and key wiped from memory.",
-                    )
-                    .to_owned(),
+                self.begin_vault_change(None);
+                self.password_job(
+                    |credentials, _| credentials.lock_vault(),
+                    |app, ()| {
+                        let notice = t(
+                            app.locale,
+                            "Kasa kilitlendi ve anahtar bellekten silindi.",
+                            "Vault locked and key wiped from memory.",
+                        );
+                        app.finish_vault_change(Ok(Some(notice.to_owned())));
+                    },
                 );
             }
             VaultSettingsAction::ChangeMasterPassword {
@@ -3822,28 +4043,24 @@ impl ViewerApp {
                 self.spawn_vault_change_password(current, new_password);
             }
             VaultSettingsAction::SetTimeoutSecs(secs) => {
-                if let Err(err) = self.credentials.set_vault_timeout_secs(secs, &self.store) {
-                    self.vault_error = Some(format_vault_error(self.locale, &err));
-                }
+                self.password_job(
+                    move |credentials, store| credentials.set_vault_timeout_secs(secs, store),
+                    |app, changed| app.finish_vault_change(changed.map(|()| None)),
+                );
             }
             VaultSettingsAction::WipeVault => {
-                self.vault_op_generation = self.vault_op_generation.wrapping_add(1);
-                self.vault_op_in_flight = None;
-                match self.credentials.wipe_vault() {
-                    Ok(()) => {
-                        self.vault_notice = Some(
-                            t(
-                                self.locale,
-                                "Ana Parola Kasası ve kayıtlı parolaları silindi.",
-                                "Master Password Vault and its stored passwords were wiped.",
-                            )
-                            .to_owned(),
+                self.begin_vault_change(None);
+                self.password_job(
+                    |credentials, _| credentials.wipe_vault(),
+                    |app, wiped| {
+                        let notice = t(
+                            app.locale,
+                            "Ana Parola Kasası ve kayıtlı parolaları silindi.",
+                            "Master Password Vault and its stored passwords were wiped.",
                         );
-                    }
-                    Err(err) => {
-                        self.vault_error = Some(format_vault_error(self.locale, &err));
-                    }
-                }
+                        app.finish_vault_change(wiped.map(|()| Some(notice.to_owned())));
+                    },
+                );
             }
         }
         if self.vault_op_in_flight != Some(VaultOpKind::UnlockForModal)
@@ -3851,8 +4068,61 @@ impl ViewerApp {
         {
             dlg.busy = false;
         }
-        self.resume_after_vault_change();
         self.request_redraw_all();
+    }
+
+    /// Hands the result of a key derivation to the password store. The operation stays in
+    /// flight until the store has taken it over.
+    fn commit_vault_op(&mut self, generation: u64, kind: VaultOpKind, result: VaultOpResult) {
+        let notice = match kind {
+            VaultOpKind::Create => t(
+                self.locale,
+                "Ana Parola Kasası oluşturuldu ve açıldı.",
+                "Master Password Vault created and unlocked.",
+            ),
+            VaultOpKind::ChangeMasterPassword => t(
+                self.locale,
+                "Ana parola güncellendi.",
+                "Master password updated.",
+            ),
+            _ => t(self.locale, "Kasa kilidi açıldı.", "Vault unlocked."),
+        };
+        self.password_job(
+            move |credentials, _| match result {
+                VaultOpResult::Created(prepared) => credentials.commit_vault_initialize(prepared?),
+                VaultOpResult::Unlocked(data) => {
+                    credentials.apply_vault_unlocked(data?);
+                    Ok(())
+                }
+                VaultOpResult::PasswordChanged(prepared) => {
+                    credentials.commit_vault_password_change(prepared?)
+                }
+            },
+            move |app, committed| {
+                if generation != app.vault_op_generation {
+                    return;
+                }
+                app.vault_op_in_flight = None;
+                if kind != VaultOpKind::UnlockForModal {
+                    if committed.is_ok() {
+                        app.vault_error = None;
+                    }
+                    app.finish_vault_change(committed.map(|()| Some(notice.to_owned())));
+                } else if let Err(err) = committed {
+                    let msg = format_vault_error(app.locale, &err);
+                    if let Some(ref mut dlg) = app.vault_unlock_dialog {
+                        dlg.busy = false;
+                        dlg.error = Some(msg);
+                    }
+                } else {
+                    app.vault_unlock_dialog = None;
+                    if let Some(action) = app.pending_vault_action.take() {
+                        app.execute_pending_vault_action(action);
+                    }
+                    app.drain_next_vault_unlock_action();
+                }
+            },
+        );
     }
 
     fn apply_settings_actions(&mut self, actions: SettingsActions) {
@@ -3894,33 +4164,39 @@ impl ViewerApp {
             self.export_diagnostics_bundle();
         }
         if actions.clear_thumbnails {
-            let _ = self.store.clear_all_thumbnails();
-            self.reload_store_lists();
-            self.info_note = Some(tr(self.locale, TextKey::SettingsThumbnailsCleared).to_owned());
+            self.store_job(
+                |store| (store.clear_all_thumbnails(), load_thumbnails(store)),
+                |app, (cleared, thumbnails)| {
+                    app.show_thumbnails(thumbnails);
+                    match cleared {
+                        Ok(()) => {
+                            app.info_note =
+                                Some(tr(app.locale, TextKey::SettingsThumbnailsCleared).to_owned());
+                        }
+                        Err(err) => app.last_error = Some(err.to_string()),
+                    }
+                },
+            );
         }
         if let Some(removal) = actions.remove_known_server {
-            match removal {
-                KnownServerRemoval::Identity { host_port, kind } => {
-                    let _ = self.store.delete_tofu_identity(&host_port, &kind);
-                }
-                KnownServerRemoval::UnencryptedApproval { host_port } => {
-                    let _ = self.store.delete_unencrypted_approval(&host_port);
-                }
-                KnownServerRemoval::EncryptedHistory { host_port } => {
-                    let _ = self.store.delete_encrypted_host(&host_port);
-                }
-            }
+            self.store_worker.run(move |store| {
+                let _ = match removal {
+                    KnownServerRemoval::Identity { host_port, kind } => {
+                        store.delete_tofu_identity(&host_port, &kind)
+                    }
+                    KnownServerRemoval::UnencryptedApproval { host_port } => {
+                        store.delete_unencrypted_approval(&host_port)
+                    }
+                    KnownServerRemoval::EncryptedHistory { host_port } => {
+                        store.delete_encrypted_host(&host_port)
+                    }
+                };
+            });
             self.reload_known_servers();
             self.request_redraw_all();
         }
         if let Some(vault_action) = actions.vault_action {
             self.apply_vault_settings_action(vault_action);
-        }
-        if actions.export_uri_registration
-            || actions.export_diagnostics_zip
-            || actions.clear_thumbnails
-        {
-            self.request_redraw_all();
         }
         if actions.close {
             self.close_settings_window();
@@ -4037,18 +4313,13 @@ impl ViewerApp {
         let mut update_action = UpdateDialogAction::None;
         let mut close_tab_id = None;
 
-        let active_backend = self.credentials.backend();
-        let remember_passwords_allowed = self.credentials.remember_passwords_allowed();
-        let vault_status = if !self.credentials.vault_exists() {
-            VaultStatus::NotCreated
-        } else if self.credentials.vault_is_unlocked() {
-            VaultStatus::Unlocked {
-                entry_count: self.credentials.vault_entry_count(),
-            }
-        } else {
-            VaultStatus::Locked
-        };
-        let vault_timeout_secs = self.credentials.vault_timeout_secs();
+        let CredentialStatus {
+            backend: active_backend,
+            remember_passwords_allowed,
+            vault: vault_status,
+            vault_timeout_secs,
+            ..
+        } = self.credential_status;
 
         let prev_active_tab = self.active_tab;
         let ctx = &egui_ctx;
@@ -4182,9 +4453,9 @@ impl ViewerApp {
                         .available_update
                         .as_ref()
                         .map(|u| u.latest_version.as_str()),
-                    known_identities: &self.known_identities,
-                    unencrypted_approvals: &self.unencrypted_approvals,
-                    encrypted_only_hosts: &self.encrypted_only_hosts,
+                    known_identities: &self.known_servers.identities,
+                    unencrypted_approvals: &self.known_servers.unencrypted_approvals,
+                    encrypted_only_hosts: &self.known_servers.encrypted_only,
                     password_storage: PasswordStorageView {
                         active_backend,
                         remember_passwords_allowed,
@@ -4402,22 +4673,23 @@ impl ViewerApp {
                 self.vault_unlock_dialog = None;
                 if let Some(pending) = self.pending_vault_action.take() {
                     match pending {
-                        PendingVaultAction::Connect {
+                        PendingVaultAction::Connect(PendingConnect {
                             mut opts,
                             replace_session_id,
                             is_redirect,
-                        } => {
+                        }) => {
                             opts.skip_credential_lookup = true;
                             self.start_connect(opts, replace_session_id, is_redirect);
                         }
-                        PendingVaultAction::Save { target_display, .. } => {
+                        PendingVaultAction::Save(save) => {
                             self.info_note = Some(format!(
-                                "{} ({target_display})",
+                                "{} ({})",
                                 t(
                                     self.locale,
                                     "Kasa kilitli kaldı; parola kaydedilmedi",
                                     "Vault stayed locked; password was not saved",
-                                )
+                                ),
+                                save.target_display
                             ));
                         }
                     }
@@ -4429,11 +4701,11 @@ impl ViewerApp {
                 self.vault_unlock_dialog = None;
                 if let Some(pending) = self.pending_vault_action.take() {
                     match pending {
-                        PendingVaultAction::Connect {
+                        PendingVaultAction::Connect(PendingConnect {
                             opts,
                             replace_session_id,
                             ..
-                        } => {
+                        }) => {
                             self.address_book.direct_target.clone_from(&opts.target);
                             let msg = format!(
                                 "{}: {}",
@@ -4451,14 +4723,15 @@ impl ViewerApp {
                                 tab.status_note = Some(msg);
                             }
                         }
-                        PendingVaultAction::Save { target_display, .. } => {
+                        PendingVaultAction::Save(save) => {
                             self.info_note = Some(format!(
-                                "{} ({target_display})",
+                                "{} ({})",
                                 t(
                                     self.locale,
                                     "Kasa kilitli kaldı; parola kaydedilmedi",
                                     "Vault remained locked; password was not saved",
-                                )
+                                ),
+                                save.target_display
                             ));
                         }
                     }
@@ -4920,14 +5193,14 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                     WindowRole::Main,
                     dark,
                 ) {
-                    Ok(mut surf) => {
-                        surf.reload_thumbnails(&self.store);
+                    Ok(surf) => {
                         surf.window.request_redraw();
                         if surf.window.has_focus() {
                             self.focused_window = Some(wid);
                         }
                         self.windows.insert(wid, surf);
                         self.main_window_id = Some(wid);
+                        self.store_job(load_thumbnails, Self::show_thumbnails);
                     }
                     Err(err) => {
                         tracing::error!(target: "Viewer", %err, "Failed to initialize GPU surface");
@@ -4970,6 +5243,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
     #[allow(clippy::too_many_lines)]
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
+            UserEvent::Apply(apply) => apply(self),
             UserEvent::ConnectStageChanged { attempt_id, stage } => {
                 if let Some(conn) = self
                     .connecting
@@ -5034,7 +5308,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                         password: Zeroizing::new(String::new()),
                         show_password: false,
                         remember_password: opts.remember_password
-                            && self.credentials.remember_passwords_allowed(),
+                            && self.credential_status.remember_passwords_allowed,
                         hint: Some(detail),
                     });
                     self.auth_dialog_opts = Some(opts);
@@ -5077,87 +5351,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                     // Stale result from a cancelled dialog, wiped vault, or switched backend: drop.
                     return;
                 }
-                self.vault_op_in_flight = None;
-                match (kind, result) {
-                    (VaultOpKind::Create, VaultOpResult::Created(res)) => match res {
-                        Ok(prepared) => match self.credentials.commit_vault_initialize(prepared) {
-                            Ok(()) => {
-                                self.vault_error = None;
-                                self.vault_notice = Some(
-                                    t(
-                                        self.locale,
-                                        "Ana Parola Kasası oluşturuldu ve açıldı.",
-                                        "Master Password Vault created and unlocked.",
-                                    )
-                                    .to_owned(),
-                                );
-                            }
-                            Err(err) => {
-                                self.vault_error = Some(format_vault_error(self.locale, &err));
-                            }
-                        },
-                        Err(err) => {
-                            self.vault_error = Some(format_vault_error(self.locale, &err));
-                        }
-                    },
-                    (VaultOpKind::UnlockForSettings, VaultOpResult::Unlocked(res)) => match res {
-                        Ok(data) => {
-                            self.credentials.apply_vault_unlocked(data);
-                            self.vault_error = None;
-                            self.vault_notice = Some(
-                                t(self.locale, "Kasa kilidi açıldı.", "Vault unlocked.").to_owned(),
-                            );
-                            self.resume_after_vault_change();
-                        }
-                        Err(err) => {
-                            self.vault_error = Some(format_vault_error(self.locale, &err));
-                        }
-                    },
-                    (VaultOpKind::UnlockForModal, VaultOpResult::Unlocked(res)) => match res {
-                        Ok(data) => {
-                            self.credentials.apply_vault_unlocked(data);
-                            self.vault_unlock_dialog = None;
-                            if let Some(action) = self.pending_vault_action.take() {
-                                self.execute_pending_vault_action(action);
-                            }
-                            self.drain_next_vault_unlock_action();
-                        }
-                        Err(err) => {
-                            let msg = format_vault_error(self.locale, &err);
-                            if let Some(ref mut dlg) = self.vault_unlock_dialog {
-                                dlg.busy = false;
-                                dlg.error = Some(msg);
-                            }
-                        }
-                    },
-                    (VaultOpKind::ChangeMasterPassword, VaultOpResult::PasswordChanged(res)) => {
-                        match res {
-                            Ok(prepared) => {
-                                match self.credentials.commit_vault_password_change(prepared) {
-                                    Ok(()) => {
-                                        self.vault_error = None;
-                                        self.vault_notice = Some(
-                                            t(
-                                                self.locale,
-                                                "Ana parola güncellendi.",
-                                                "Master password updated.",
-                                            )
-                                            .to_owned(),
-                                        );
-                                    }
-                                    Err(err) => {
-                                        self.vault_error =
-                                            Some(format_vault_error(self.locale, &err));
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                self.vault_error = Some(format_vault_error(self.locale, &err));
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                self.commit_vault_op(generation, kind, result);
             }
             UserEvent::ReverseListening(addr) => {
                 self.listening_addr = Some(addr);
@@ -5425,7 +5619,8 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                             s.bell_until = Some(Instant::now() + Duration::from_secs(3));
                         }
                         SessionEvent::ClipboardText(text) => {
-                            self.local_clipboard.apply_remote_text(&text);
+                            self.clipboard_worker
+                                .run(move |clipboard| clipboard.apply_remote_text(&text));
                         }
                         SessionEvent::XvpStatus(code) => {
                             s.status_note = Some(format!(
@@ -5608,6 +5803,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                     || s.bell_flash_active()
                     || s.annotation.is_active()
                     || s.file_manager.has_active_uploads()
+                    || s.file_manager.is_waiting_for_disk()
                     || (s.fullscreen && s.toolbar_revealed_until.is_some())
             });
         let now = Instant::now();
@@ -5617,7 +5813,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
             || self.tray.is_some()
             || self.placement_dirty_at.is_some())
         .then(|| now + Duration::from_millis(200));
-        if let Some(deadline) = self.credentials.auto_lock_deadline() {
+        if let Some(deadline) = self.credential_status.auto_lock_deadline {
             wake_at = Some(wake_at.map_or(deadline, |other| other.min(deadline)));
         }
         if let Some(deadline) = self.pending_prompts.iter().map(|p| p.deadline).min() {
@@ -5684,6 +5880,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
                     if s.file_manager.remote_supported {
                         s.file_manager.open = true;
+                        s.file_manager.refresh_local();
                         if let Err(err) = s.file_manager.enqueue_upload(path) {
                             s.file_manager.status_message = Some(err);
                         }

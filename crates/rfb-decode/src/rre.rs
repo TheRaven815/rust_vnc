@@ -76,6 +76,7 @@ impl RreDecoder {
             fb.fill_rect(sub, color)?;
         }
 
+        fb.mark_dirty(rect);
         Ok(())
     }
 }
@@ -149,6 +150,7 @@ impl CoRreDecoder {
             fb.fill_rect(sub, color)?;
         }
 
+        fb.mark_dirty(rect);
         Ok(())
     }
 }

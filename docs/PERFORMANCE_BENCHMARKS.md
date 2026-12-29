@@ -32,6 +32,32 @@ cargo bench -p rfb-decode --bench decode_bench -- --quick --noplot
 | `zlib` (persistent `zlib-rs` stream) | **8.69 ms** | **106.1 Mpx/s** | ~115 FPS |
 | `tight_copy_zlib` (3-byte `TPIXEL` + `zlib-rs`) | **12.59 ms** | **73.2 Mpx/s** | ~79 FPS |
 
+### 3. Performance Pass: Release Profile, Row Conversion, Reused Buffers
+
+Old and new programs were run alternately on the same machine, because its speed changes by up to
+2x with temperature and load. Median of five rounds (`--quick`); the two rows marked with `*` are
+the middle of three rounds with 40 samples. Compare the columns, not the absolute times above.
+
+| Benchmark | Before | After | Change |
+|---|---:|---:|---|
+| `tight_copy_zlib` 720p | 8.83 ms | **3.53 ms** | 2.5x faster |
+| `indexed8_to_rgba8` 1080p `*` | 6.81 ms | **4.37 ms** | 1.6x faster |
+| `zlib` 720p | 6.68 ms | **5.89 ms** | 1.1x faster |
+| `hextile` 720p | 1.33 ms | **1.22 ms** | 1.1x faster |
+| `bgra8888_to_rgba8` 1080p | 4.42 ms | **3.92 ms** | 1.1x faster |
+| `raw`, `zrle` `*`, `rgba8888`, `rgb565`, `copy_rect`, `region` | | | no measurable change |
+
+`[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = true`) alone made `indexed8` slower,
+because the generic per-pixel path was compiled differently. Palette rows now have their own loop.
+
+Size of a full 640x360 update from the server encoder (test `updates_are_smaller_than_plain_zlib`):
+
+| Picture | zlib (before) | Tight | ZRLE |
+|---|---:|---:|---:|
+| Flat colours | 3,044 B | **148 B** | **35 B** |
+| Text | 26,569 B | **10,949 B** | **13,229 B** |
+| Icons | 40,818 B | **22,716 B** | **22,992 B** |
+
 ## Target Production SLAs
 
 | Metric | Target | Current Architecture Support |

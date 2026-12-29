@@ -23,6 +23,7 @@ clap.workspace = true
 directories.workspace = true
 flate2.workspace = true
 hex.workspace = true
+jpeg-encoder.workspace = true
 rand.workspace = true
 rcgen.workspace = true
 rfb-core.workspace = true

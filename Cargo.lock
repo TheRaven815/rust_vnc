@@ -4536,6 +4536,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "jpeg-encoder",
  "libc",
  "pipewire",
  "rand 0.10.5",

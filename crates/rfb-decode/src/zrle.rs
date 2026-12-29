@@ -3,7 +3,7 @@
 
 use flate2::Decompress;
 use rfb_core::{PixelFormat, Rect, RfbError};
-use rfb_framebuffer::{ColorConverter, ColourMap, WritableFramebuffer};
+use rfb_framebuffer::{ColorConverter, ColourMap, WritableFramebuffer, expand_3byte_row};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::zlib::{MAX_COMPRESSED_RECT_BYTES, MAX_DECOMPRESSED_RECT_BYTES, inflate_bounded};
@@ -80,6 +80,32 @@ impl CpixelLayout {
     }
 }
 
+impl CpixelLayout {
+    /// Converts a row of `CPIXEL`s to 32-bit framebuffer pixels.
+    fn convert_row(self, src: &[u8], dst: &mut [u8], conv: &ColorConverter, cmap: &ColourMap) {
+        if let Self::Full(_) = self {
+            conv.convert_row(src, dst, cmap);
+            return;
+        }
+        // With whole bytes per channel, converting only moves bytes. See where each one goes.
+        let pf = conv.src_format();
+        if (pf.red_max, pf.green_max, pf.blue_max) == (255, 255, 255)
+            && let [a @ 1..=3, b @ 1..=3, c @ 1..=3, _] = self.convert(&[1, 2, 3], conv, cmap)
+        {
+            expand_3byte_row(src, dst, [a, b, c].map(|v| usize::from(v) - 1));
+            return;
+        }
+        for (src, dst) in src
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0)
+        {
+            *dst = self.convert(src, conv, cmap);
+        }
+    }
+}
+
 /// In-memory cursor for parsing TRLE/ZRLE tile data without async overhead.
 struct SliceReader<'a> {
     data: &'a [u8],
@@ -139,6 +165,7 @@ fn decode_tiles_from_slice(
     rect: Rect,
     tile_dim: u16,
     allow_palette_reuse: bool,
+    tile_pixels: &mut Vec<u8>,
     fb: &mut dyn WritableFramebuffer,
 ) -> Result<(), RfbError> {
     rect.validate_bounds(fb.width(), fb.height())?;
@@ -153,7 +180,7 @@ fn decode_tiles_from_slice(
     let mut reader = SliceReader::new(data);
     let mut palette = [[0u8; 4]; MAX_PALETTE_SIZE];
     let mut palette_len = 0usize;
-    let mut tile_pixels = vec![0u8; usize::from(tile_dim) * usize::from(tile_dim) * 4];
+    tile_pixels.resize(usize::from(tile_dim) * usize::from(tile_dim) * 4, 0);
 
     let mut ty: u16 = 0;
     while ty < rect.height {
@@ -173,7 +200,7 @@ fn decode_tiles_from_slice(
                 allow_palette_reuse,
                 &mut palette,
                 &mut palette_len,
-                &mut tile_pixels,
+                tile_pixels,
                 fb,
             )?;
 
@@ -207,16 +234,8 @@ fn decode_single_tile(
         // Raw tile
         0 => {
             let raw = reader.read_exact(tile_count * cpixel_len)?;
-            let conv = fb.converter();
-            let cmap = fb.colour_map();
-            for (src, dst) in raw.chunks_exact(cpixel_len).zip(
-                tile_pixels[..tile_count * 4]
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut(),
-            ) {
-                *dst = cpixel.convert(src, conv, cmap);
-            }
+            let pixels = &mut tile_pixels[..tile_count * 4];
+            cpixel.convert_row(raw, pixels, fb.converter(), fb.colour_map());
             write_tile_rows(tile_rect, &tile_pixels[..tile_count * 4], fb)
         }
         // Solid colour tile
@@ -402,6 +421,7 @@ pub struct ZrleDecoder {
     decompressor: Decompress,
     compressed_buf: Vec<u8>,
     inflated_buf: Vec<u8>,
+    tile_pixels: Vec<u8>,
 }
 
 impl std::fmt::Debug for ZrleDecoder {
@@ -427,6 +447,7 @@ impl ZrleDecoder {
             decompressor: Decompress::new(true),
             compressed_buf: Vec::new(),
             inflated_buf: Vec::new(),
+            tile_pixels: Vec::new(),
         }
     }
 
@@ -474,9 +495,17 @@ impl ZrleDecoder {
             &mut self.decompressor,
             &self.compressed_buf,
             &mut self.inflated_buf,
+            self.compressed_buf.len() * 4,
             MAX_DECOMPRESSED_RECT_BYTES,
         )?;
-        decode_tiles_from_slice(&self.inflated_buf, rect, ZRLE_TILE_DIM, false, fb)
+        decode_tiles_from_slice(
+            &self.inflated_buf,
+            rect,
+            ZRLE_TILE_DIM,
+            false,
+            &mut self.tile_pixels,
+            fb,
+        )
     }
 }
 
@@ -484,6 +513,7 @@ impl ZrleDecoder {
 #[derive(Debug, Default)]
 pub struct TrleDecoder {
     tile_buf: Vec<u8>,
+    tile_pixels: Vec<u8>,
 }
 
 impl TrleDecoder {
@@ -492,6 +522,7 @@ impl TrleDecoder {
     pub const fn new() -> Self {
         Self {
             tile_buf: Vec::new(),
+            tile_pixels: Vec::new(),
         }
     }
 
@@ -510,7 +541,14 @@ impl TrleDecoder {
         self.tile_buf.clear();
         let cpixel_len = CpixelLayout::from_pixel_format(fb.converter().src_format()).byte_len();
         read_trle_rect_bytes(reader, rect, cpixel_len, &mut self.tile_buf).await?;
-        decode_tiles_from_slice(&self.tile_buf, rect, TRLE_TILE_DIM, true, fb)
+        decode_tiles_from_slice(
+            &self.tile_buf,
+            rect,
+            TRLE_TILE_DIM,
+            true,
+            &mut self.tile_pixels,
+            fb,
+        )
     }
 }
 

@@ -6,7 +6,7 @@ use rfb_core::{PixelFormat, Rect, RfbError};
 use rfb_framebuffer::{ColorConverter, ColourMap, WritableFramebuffer};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::jpeg::decode_jpeg_into_rect;
+use crate::jpeg::{JpegBuffers, decode_jpeg_into_rect};
 use crate::zlib::{MAX_COMPRESSED_RECT_BYTES, inflate_exact};
 
 /// Minimum uncompressed byte length required before Tight applies zlib compression.
@@ -89,6 +89,7 @@ pub struct TightDecoder {
     comp_buf: Vec<u8>,
     raw_buf: Vec<u8>,
     row_out: Vec<u8>,
+    jpeg: JpegBuffers,
 }
 
 impl std::fmt::Debug for TightDecoder {
@@ -127,6 +128,7 @@ impl TightDecoder {
             comp_buf: Vec::new(),
             raw_buf: Vec::new(),
             row_out: Vec::new(),
+            jpeg: JpegBuffers::new(),
         }
     }
 
@@ -186,7 +188,9 @@ impl TightDecoder {
             return Ok(());
         }
         let px = convert_tpixel(&px_raw[..tlen], fb.converter(), fb.colour_map());
-        fb.fill_rect(rect, px)
+        fb.fill_rect(rect, px)?;
+        fb.mark_dirty(rect);
+        Ok(())
     }
 
     async fn decode_jpeg<R: AsyncRead + Unpin + Send>(
@@ -207,7 +211,7 @@ impl TightDecoder {
         if jpeg_len > 0 {
             reader.read_exact(&mut self.comp_buf).await?;
         }
-        decode_jpeg_into_rect(&self.comp_buf, rect, fb)
+        decode_jpeg_into_rect(&self.comp_buf, rect, &mut self.jpeg, fb)
     }
 
     async fn decode_basic<R: AsyncRead + Unpin + Send>(
@@ -299,15 +303,11 @@ impl TightDecoder {
         for dy in 0..rect.height {
             let src_start = usize::from(dy) * row_tbytes;
             let src_row = &self.raw_buf[src_start..src_start + row_tbytes];
-            {
-                let conv = fb.converter();
-                let cmap = fb.colour_map();
-                for (src_px, dst_px) in src_row
-                    .chunks_exact(tlen)
-                    .zip(self.row_out.as_chunks_mut::<4>().0.iter_mut())
-                {
-                    *dst_px = convert_tpixel(src_px, conv, cmap);
-                }
+            if uses_3byte_tpixel(pf) {
+                fb.output_order().pack_rgb_row(src_row, &mut self.row_out);
+            } else {
+                fb.converter()
+                    .convert_row(src_row, &mut self.row_out, fb.colour_map());
             }
             fb.write_converted_row(rect.x, rect.y + dy, &self.row_out)?;
         }
@@ -329,16 +329,20 @@ impl TightDecoder {
 
         let pf = fb.converter().src_format();
         let tlen = tpixel_len(pf);
-        let mut pal_raw = vec![0u8; num_colors * tlen];
-        reader.read_exact(&mut pal_raw).await?;
+        let mut pal_raw = [0u8; 256 * 4];
+        let pal_raw = &mut pal_raw[..num_colors * tlen];
+        reader.read_exact(pal_raw).await?;
 
-        let mut palette = Vec::with_capacity(num_colors);
+        let mut palette = [[0u8; 4]; 256];
         {
             let conv = fb.converter();
             let cmap = fb.colour_map();
-            for chunk in pal_raw.chunks_exact(tlen) {
-                palette.push(convert_tpixel(chunk, conv, cmap));
+            for (slot, chunk) in palette.iter_mut().zip(pal_raw.chunks_exact(tlen)) {
+                *slot = convert_tpixel(chunk, conv, cmap);
             }
+        }
+        if num_colors == 1 {
+            palette[1] = palette[0];
         }
 
         let w = usize::from(rect.width);
@@ -356,20 +360,20 @@ impl TightDecoder {
             let src_start = usize::from(dy) * row_bytes;
             let src_row = &self.raw_buf[src_start..src_start + row_bytes];
             if num_colors <= 2 {
-                for col in 0..w {
-                    let bit = (src_row[col / 8] >> (7 - (col % 8))) & 1;
-                    let px = palette.get(usize::from(bit)).copied().unwrap_or(palette[0]);
-                    self.row_out[col * 4..(col + 1) * 4].copy_from_slice(&px);
+                for (bits, pixels) in src_row.iter().zip(self.row_out.chunks_mut(8 * 4)) {
+                    for (col, dst) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        *dst = palette[usize::from((bits >> (7 - col)) & 1)];
+                    }
                 }
             } else {
-                for (col, &entry) in src_row.iter().enumerate().take(w) {
-                    let idx = usize::from(entry);
-                    let px = palette.get(idx).copied().ok_or_else(|| {
-                        RfbError::ProtocolViolation(format!(
-                            "Tight palette index {idx} out of range (len={num_colors})"
-                        ))
-                    })?;
-                    self.row_out[col * 4..(col + 1) * 4].copy_from_slice(&px);
+                let highest = usize::from(src_row.iter().copied().max().unwrap_or(0));
+                if highest >= num_colors {
+                    return Err(RfbError::ProtocolViolation(format!(
+                        "Tight palette index {highest} out of range (len={num_colors})"
+                    )));
+                }
+                for (&index, dst) in src_row.iter().zip(self.row_out.as_chunks_mut::<4>().0) {
+                    *dst = palette[usize::from(index)];
                 }
             }
             fb.write_converted_row(rect.x, rect.y + dy, &self.row_out)?;
@@ -403,48 +407,44 @@ impl TightDecoder {
         }
 
         let order = fb.output_order();
-        let mut prev_row = vec![0u8; width * 3];
-        let mut curr_row = vec![0u8; width * 3];
+        let stride = width * 3;
         self.row_out.resize(width * 4, 0);
-
-        for dy in 0..rect.height {
-            let src_start = usize::from(dy) * width * 3;
-            let diffs = &self.raw_buf[src_start..src_start + width * 3];
-
-            for col in 0..width {
-                for ch in 0..3 {
-                    let idx = col * 3 + ch;
-                    let left = if col > 0 {
-                        i32::from(curr_row[idx - 3])
-                    } else {
-                        0
-                    };
-                    let above = if dy > 0 { i32::from(prev_row[idx]) } else { 0 };
-                    let top_left = if col > 0 && dy > 0 {
-                        i32::from(prev_row[idx - 3])
-                    } else {
-                        0
-                    };
-                    let est = (left + above - top_left).clamp(0, 255);
-                    let val = (est + i32::from(diffs[idx])) & 0xFF;
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    {
-                        curr_row[idx] = val as u8;
-                    }
-                }
-                let red = curr_row[col * 3];
-                let green = curr_row[col * 3 + 1];
-                let blue = curr_row[col * 3 + 2];
-                self.row_out[col * 4..(col + 1) * 4]
-                    .copy_from_slice(&order.pack_rgb(red, green, blue));
-            }
-
-            fb.write_converted_row(rect.x, rect.y + dy, &self.row_out)?;
-            std::mem::swap(&mut prev_row, &mut curr_row);
+        for (row, y) in (rect.y..rect.y + rect.height).enumerate() {
+            let (finished, current) = self.raw_buf.split_at_mut(row * stride);
+            let current = &mut current[..stride];
+            undo_gradient(&finished[row.saturating_sub(1) * stride..], current);
+            order.pack_rgb_row(current, &mut self.row_out);
+            fb.write_converted_row(rect.x, y, &self.row_out)?;
         }
 
         fb.mark_dirty(rect);
         Ok(())
+    }
+}
+
+/// Turns differences from the prediction in `row` into colours. `above` is the finished row
+/// before it, or empty.
+fn undo_gradient(above: &[u8], row: &mut [u8]) {
+    let row = row.as_chunks_mut::<3>().0;
+    let mut left = [0u8; 3];
+    if above.is_empty() {
+        for pixel in row {
+            for (value, left) in pixel.iter_mut().zip(left) {
+                *value = value.wrapping_add(left);
+            }
+            left = *pixel;
+        }
+        return;
+    }
+    let mut above_left = [0u8; 3];
+    for (pixel, &above) in row.iter_mut().zip(above.as_chunks::<3>().0) {
+        for i in 0..3 {
+            let sum = i16::from(left[i]) + i16::from(above[i]) - i16::from(above_left[i]);
+            let expected = u8::try_from(sum.clamp(0, 255)).unwrap_or(0);
+            pixel[i] = pixel[i].wrapping_add(expected);
+        }
+        left = *pixel;
+        above_left = above;
     }
 }
 

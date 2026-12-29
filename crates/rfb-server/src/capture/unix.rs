@@ -185,9 +185,10 @@ impl ScreenCapturer for UnixScreenCapturer {
                 height,
                 origin: (0, 0),
                 order: OutputPixelOrder::Rgba8,
-                pixels,
+                pixels: pixels.into(),
                 move_rects: Vec::new(),
                 dirty_rects,
+                jpeg_tiles: crate::encoder::JpegTiles::default(),
             }))
         }
     }

@@ -1811,6 +1811,9 @@ async fn handle_telemetry_tick(
     Ok(())
 }
 
+/// Rectangles of one update are handed to the decoder whenever this much has arrived.
+const PARTIAL_UPDATE_BYTES: usize = 1024 * 1024;
+
 #[allow(clippy::too_many_lines)]
 async fn handle_framebuffer_update(
     stream: &mut BufferedStream,
@@ -1823,6 +1826,7 @@ async fn handle_framebuffer_update(
     let rect_count = usize::from(stream.read_u16_be().await?);
     let mut frame_rects: Vec<(RectHeader, Vec<u8>)> = Vec::with_capacity(rect_count.min(1024));
     let mut total_bytes_received = 4usize;
+    let mut pending_bytes = 0usize;
     let mut request_full_refresh = false;
     let mut resized_this_update = false;
 
@@ -1837,9 +1841,9 @@ async fn handle_framebuffer_update(
             EncodingId::Pseudo(PseudoEncoding::LastRect) => break,
             EncodingId::Pseudo(PseudoEncoding::DesktopSize) => {
                 if !frame_rects.is_empty() {
-                    pipeline.send(DecodeJob::FrameBatch {
-                        rects: std::mem::take(&mut frame_rects),
-                    })?;
+                    pipeline
+                        .send_rects(std::mem::take(&mut frame_rects), true)
+                        .await?;
                 }
                 state.fb_width = header.rect.width;
                 state.fb_height = header.rect.height;
@@ -1864,9 +1868,9 @@ async fn handle_framebuffer_update(
                         || header.rect.height != state.fb_height)
                 {
                     if !frame_rects.is_empty() {
-                        pipeline.send(DecodeJob::FrameBatch {
-                            rects: std::mem::take(&mut frame_rects),
-                        })?;
+                        pipeline
+                            .send_rects(std::mem::take(&mut frame_rects), true)
+                            .await?;
                     }
                     state.fb_width = header.rect.width;
                     state.fb_height = header.rect.height;
@@ -1984,6 +1988,13 @@ async fn handle_framebuffer_update(
                 if let EncodingId::Encoding(enc) = header.encoding {
                     state.last_encoding = Some(enc);
                 }
+                // Decode what has arrived while the rest is still on its way.
+                if pending_bytes >= PARTIAL_UPDATE_BYTES {
+                    pending_bytes = 0;
+                    pipeline
+                        .send_rects(std::mem::take(&mut frame_rects), false)
+                        .await?;
+                }
                 let payload = read_rect_payload(
                     header,
                     stream,
@@ -1993,6 +2004,7 @@ async fn handle_framebuffer_update(
                 )
                 .await?;
                 total_bytes_received += payload.len();
+                pending_bytes += payload.len();
                 frame_rects.push((header, payload));
             }
         }
@@ -2004,7 +2016,7 @@ async fn handle_framebuffer_update(
 
     if !frame_rects.is_empty() {
         state.frames_since_tick = state.frames_since_tick.saturating_add(1);
-        pipeline.send(DecodeJob::FrameBatch { rects: frame_rects })?;
+        pipeline.send_rects(frame_rects, true).await?;
     }
 
     // Apply any pending pixel format switch cleanly at the frame boundary when not streaming
@@ -2411,6 +2423,7 @@ mod tests {
         // Publish frame 1 (rect r1). Window A consumes it immediately; Window B does not yet.
         let r1 = Rect::new(0, 0, 2, 2);
         src.fill_rect(r1, [10, 20, 30, 255])?;
+        src.mark_dirty(r1);
         let d1 = src.take_dirty_region();
         fb.publish_dirty(&src, &d1);
 
@@ -2423,6 +2436,7 @@ mod tests {
         // Publish frame 2 (rect r2). Window A sees only r2; Window B sees BOTH r1 and r2!
         let r2 = Rect::new(4, 4, 2, 2);
         src.fill_rect(r2, [40, 50, 60, 255])?;
+        src.mark_dirty(r2);
         let d2 = src.take_dirty_region();
         fb.publish_dirty(&src, &d2);
 
@@ -2449,6 +2463,7 @@ mod tests {
         for i in 0..=DIRTY_HISTORY_LIMIT {
             let x = u16::try_from(i % 8).unwrap_or(0);
             src.fill_rect(Rect::new(x, 0, 1, 1), [1, 2, 3, 255])?;
+            src.mark_dirty(Rect::new(x, 0, 1, 1));
             let d = src.take_dirty_region();
             fb.publish_dirty(&src, &d);
         }

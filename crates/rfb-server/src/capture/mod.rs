@@ -5,6 +5,8 @@
 //! - **macOS:** `ScreenCaptureKit` backend selector
 //! - **Synthetic:** Deterministic offscreen test capturer for CI & headless benchmarks
 
+#[cfg(windows)]
+mod pool;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod unix;
 #[cfg(windows)]
@@ -12,10 +14,12 @@ pub mod windows;
 #[cfg(target_os = "linux")]
 mod x11;
 
+use std::sync::Arc;
+
 use rfb_core::{Rect, Screen};
 use rfb_framebuffer::OutputPixelOrder;
 
-use crate::encoder::{MoveRect, TileDiffer};
+use crate::encoder::{JpegTiles, MoveRect, TileDiffer};
 use crate::error::ServerError;
 use crate::input::ScreenArea;
 
@@ -95,7 +99,7 @@ pub struct CapturedCursor {
 }
 
 /// Single captured desktop frame with pixel data and damage metadata.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CapturedFrame {
     /// Frame width in pixels.
     pub width: u16,
@@ -106,11 +110,15 @@ pub struct CapturedFrame {
     /// Byte order of `pixels` (`Bgra8` on Windows DXGI/GDI, `Rgba8` on synthetic).
     pub order: OutputPixelOrder,
     /// Tightly-packed 32-bit pixels (`width * height * 4` bytes, row-major).
-    pub pixels: Vec<u8>,
+    ///
+    /// Shared, so that a capturer can use the buffer again once nobody reads it anymore.
+    pub pixels: Arc<Vec<u8>>,
     /// Regions moved without redrawing (emitted as RFB `CopyRect` before `dirty_rects`).
     pub move_rects: Vec<MoveRect>,
     /// Damaged regions to encode and transmit to viewers.
     pub dirty_rects: Vec<Rect>,
+    /// JPEG images of parts of this frame, compressed once for all viewers.
+    pub jpeg_tiles: JpegTiles,
 }
 
 impl CapturedFrame {
@@ -310,9 +318,10 @@ impl ScreenCapturer for SyntheticCapturer {
             height: self.height,
             origin: (0, 0),
             order: OutputPixelOrder::Rgba8,
-            pixels: self.pixels.clone(),
+            pixels: self.pixels.clone().into(),
             move_rects: Vec::new(),
             dirty_rects: dirty,
+            jpeg_tiles: JpegTiles::default(),
         }))
     }
 }

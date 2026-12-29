@@ -10,12 +10,29 @@ use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::zlib::MAX_COMPRESSED_RECT_BYTES;
 
+/// Buffers for decoded JPEG pixels, kept between rectangles.
+#[derive(Debug, Default)]
+pub(crate) struct JpegBuffers {
+    pixels: Vec<u8>,
+    row: Vec<u8>,
+}
+
+impl JpegBuffers {
+    pub(crate) const fn new() -> Self {
+        Self {
+            pixels: Vec::new(),
+            row: Vec::new(),
+        }
+    }
+}
+
 /// Decodes a JPEG byte slice into RGB pixels and blits them into `fb` at `rect`.
 ///
 /// Uses pure-Rust `zune-jpeg` by default (zero C/CMake/NASM dependencies).
 pub(crate) fn decode_jpeg_into_rect(
     jpeg_bytes: &[u8],
     rect: Rect,
+    JpegBuffers { pixels, row }: &mut JpegBuffers,
     fb: &mut dyn WritableFramebuffer,
 ) -> Result<(), RfbError> {
     rect.validate_bounds(fb.width(), fb.height())?;
@@ -43,47 +60,29 @@ pub(crate) fn decode_jpeg_into_rect(
         )));
     }
 
-    let pixels = decoder
-        .decode()
+    let rgb = w * h * 3;
+    let size = decoder.output_buffer_size().unwrap_or(0);
+    if size != rgb && size != w * h {
+        return Err(RfbError::ProtocolViolation(format!(
+            "unexpected JPEG output size {size} for {w}x{h} pixels"
+        )));
+    }
+    pixels.resize(size, 0);
+    decoder
+        .decode_into(pixels)
         .map_err(|err| RfbError::ProtocolViolation(format!("JPEG decode failed: {err}")))?;
 
     let order = fb.output_order();
-    let mut row_out = vec![0u8; w * 4];
-    let expected_rgb = w.saturating_mul(h).saturating_mul(3);
-    let expected_luma = w.saturating_mul(h);
-
-    if pixels.len() >= expected_rgb {
-        let row_rgb_len = w * 3;
-        for dy in 0..rect.height {
-            let src_start = usize::from(dy) * row_rgb_len;
-            let src_row = &pixels[src_start..src_start + row_rgb_len];
-            for (src_px, dst_px) in src_row
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .zip(row_out.as_chunks_mut::<4>().0.iter_mut())
-            {
-                *dst_px = order.pack_rgb(src_px[0], src_px[1], src_px[2]);
+    row.resize(w * 4, 0);
+    for (y, src) in (rect.y..).zip(pixels.chunks_exact(size / h)) {
+        if size == rgb {
+            order.pack_rgb_row(src, row);
+        } else {
+            for (&luma, dst) in src.iter().zip(row.as_chunks_mut::<4>().0) {
+                *dst = [luma, luma, luma, 0xFF];
             }
-            fb.write_converted_row(rect.x, rect.y + dy, &row_out)?;
         }
-    } else if pixels.len() == expected_luma {
-        for dy in 0..rect.height {
-            let src_start = usize::from(dy) * w;
-            let src_row = &pixels[src_start..src_start + w];
-            for (&luma, dst_px) in src_row
-                .iter()
-                .zip(row_out.as_chunks_mut::<4>().0.iter_mut())
-            {
-                *dst_px = order.pack_rgb(luma, luma, luma);
-            }
-            fb.write_converted_row(rect.x, rect.y + dy, &row_out)?;
-        }
-    } else {
-        return Err(RfbError::ProtocolViolation(format!(
-            "JPEG output truncated: expected {expected_rgb} (RGB) or {expected_luma} (Luma) bytes, got {}",
-            pixels.len()
-        )));
+        fb.write_converted_row(rect.x, y, row)?;
     }
 
     fb.mark_dirty(rect);
@@ -94,13 +93,17 @@ pub(crate) fn decode_jpeg_into_rect(
 #[derive(Debug, Default)]
 pub struct JpegDecoder {
     buf: Vec<u8>,
+    buffers: JpegBuffers,
 }
 
 impl JpegDecoder {
     /// Creates a new standalone `JPEG (21)` decoder.
     #[must_use]
     pub const fn new() -> Self {
-        Self { buf: Vec::new() }
+        Self {
+            buf: Vec::new(),
+            buffers: JpegBuffers::new(),
+        }
     }
 
     /// Reads a standalone `JPEG (21)` rectangle from `reader` and writes pixels into `fb`.
@@ -134,7 +137,7 @@ impl JpegDecoder {
             reader.read_exact(&mut self.buf).await?;
         }
 
-        decode_jpeg_into_rect(&self.buf, rect, fb)
+        decode_jpeg_into_rect(&self.buf, rect, &mut self.buffers, fb)
     }
 }
 
@@ -320,6 +323,8 @@ impl H264Decoder {
             ));
         }
 
-        self.backend.decode_frame(rect, &self.buf, fb)
+        self.backend.decode_frame(rect, &self.buf, fb)?;
+        fb.mark_dirty(rect);
+        Ok(())
     }
 }
