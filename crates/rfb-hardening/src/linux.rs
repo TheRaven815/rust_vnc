@@ -302,25 +302,53 @@ fn add_landlock_path_rule(ruleset_fd: i32, target: &File, access: u64) {
     }
 }
 
-#[allow(unsafe_code)]
-fn apply_seccomp_denylist() -> PolicyOutcome {
-    // Minimal classic BPF filter blocking dangerous privileged/kernel-attack syscalls while
-    // permitting all normal GUI, GPU, socket, and thread syscalls.
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct SockFilter {
-        code: u16,
-        jt: u8,
-        jf: u8,
-        k: u32,
-    }
+// Privileged and kernel-attack syscalls. All normal GUI, GPU, socket and thread syscalls stay allowed.
+const BLOCKED_SYSCALLS: &[i64] = &[
+    libc::SYS_ptrace,
+    libc::SYS_kexec_load,
+    libc::SYS_mount,
+    libc::SYS_umount2,
+    libc::SYS_init_module,
+    libc::SYS_finit_module,
+    libc::SYS_delete_module,
+    libc::SYS_reboot,
+    libc::SYS_swapon,
+    libc::SYS_swapoff,
+    libc::SYS_bpf,
+];
 
-    #[repr(C)]
-    struct SockFprog {
-        len: u16,
-        filter: *const SockFilter,
-    }
+// Validate `seccomp_data.arch` (offset 4) so 32-bit compatibility syscalls (e.g. x86 int 0x80
+// on x86_64) cannot bypass the syscall number denylist.
+#[cfg(target_arch = "x86_64")]
+const EXPECTED_AUDIT_ARCH: Option<u32> = Some(0xC000_003E);
+#[cfg(target_arch = "aarch64")]
+const EXPECTED_AUDIT_ARCH: Option<u32> = Some(0xC000_00B7);
+#[cfg(target_arch = "x86")]
+const EXPECTED_AUDIT_ARCH: Option<u32> = Some(0x4000_0003);
+#[cfg(target_arch = "arm")]
+const EXPECTED_AUDIT_ARCH: Option<u32> = Some(0x4000_0028);
+#[cfg(target_arch = "riscv64")]
+const EXPECTED_AUDIT_ARCH: Option<u32> = Some(0xC000_00F3);
+#[cfg(not(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "x86",
+    target_arch = "arm",
+    target_arch = "riscv64"
+)))]
+const EXPECTED_AUDIT_ARCH: Option<u32> = None;
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SockFilter {
+    code: u16,
+    jt: u8,
+    jf: u8,
+    k: u32,
+}
+
+/// Classic BPF program: every blocked syscall and every foreign-architecture syscall returns EPERM.
+fn seccomp_program(expected_arch: u32) -> Vec<SockFilter> {
     const BPF_LD: u16 = 0x00;
     const BPF_W: u16 = 0x00;
     const BPF_ABS: u16 = 0x20;
@@ -330,55 +358,8 @@ fn apply_seccomp_denylist() -> PolicyOutcome {
     const BPF_RET: u16 = 0x06;
     const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
     const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0000 | (libc::EPERM as u32);
-    const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
 
-    let blocked_syscalls: &[i64] = &[
-        libc::SYS_ptrace,
-        libc::SYS_kexec_load,
-        libc::SYS_mount,
-        libc::SYS_umount2,
-        libc::SYS_init_module,
-        libc::SYS_finit_module,
-        libc::SYS_delete_module,
-        libc::SYS_reboot,
-        libc::SYS_swapon,
-        libc::SYS_swapoff,
-        libc::SYS_bpf,
-    ];
-
-    // Validate `seccomp_data.arch` (offset 4) so 32-bit compatibility syscalls (e.g. x86 int 0x80
-    // on x86_64) cannot bypass the syscall number denylist.
-    #[cfg(target_arch = "x86_64")]
-    const EXPECTED_AUDIT_ARCH: Option<u32> = Some(0xC000_003E);
-    #[cfg(target_arch = "aarch64")]
-    const EXPECTED_AUDIT_ARCH: Option<u32> = Some(0xC000_00B7);
-    #[cfg(target_arch = "x86")]
-    const EXPECTED_AUDIT_ARCH: Option<u32> = Some(0x4000_0003);
-    #[cfg(target_arch = "arm")]
-    const EXPECTED_AUDIT_ARCH: Option<u32> = Some(0x4000_0028);
-    #[cfg(target_arch = "riscv64")]
-    const EXPECTED_AUDIT_ARCH: Option<u32> = Some(0xC000_00F3);
-    #[cfg(not(any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "x86",
-        target_arch = "arm",
-        target_arch = "riscv64"
-    )))]
-    const EXPECTED_AUDIT_ARCH: Option<u32> = None;
-
-    let Some(expected_arch) = EXPECTED_AUDIT_ARCH else {
-        return PolicyOutcome {
-            name: "linux.seccomp_bpf".to_owned(),
-            status: PolicyStatus::Unsupported,
-            detail: format!(
-                "Seccomp-BPF audit arch constant not defined for {}",
-                std::env::consts::ARCH
-            ),
-        };
-    };
-
-    let mut prog = Vec::with_capacity(blocked_syscalls.len() + 6);
+    let mut prog = Vec::with_capacity(BLOCKED_SYSCALLS.len() + 6);
     // Load `seccomp_data.arch` (offset 4).
     prog.push(SockFilter {
         code: BPF_LD | BPF_W | BPF_ABS,
@@ -406,11 +387,11 @@ fn apply_seccomp_denylist() -> PolicyOutcome {
         jf: 0,
         k: 0,
     });
-    for (idx, &nr) in blocked_syscalls.iter().enumerate() {
+    for (idx, &nr) in BLOCKED_SYSCALLS.iter().enumerate() {
         let Ok(nr_u32) = u32::try_from(nr) else {
             continue;
         };
-        let remaining = blocked_syscalls.len().saturating_sub(idx + 1);
+        let remaining = BLOCKED_SYSCALLS.len().saturating_sub(idx + 1);
         // If matched, jump past remaining checks + ALLOW to the ERRNO return instruction.
         let jt = u8::try_from(remaining + 1).unwrap_or(0);
         prog.push(SockFilter {
@@ -434,7 +415,31 @@ fn apply_seccomp_denylist() -> PolicyOutcome {
         jf: 0,
         k: SECCOMP_RET_ERRNO_EPERM,
     });
+    prog
+}
 
+#[allow(unsafe_code)]
+fn apply_seccomp_denylist() -> PolicyOutcome {
+    #[repr(C)]
+    struct SockFprog {
+        len: u16,
+        filter: *const SockFilter,
+    }
+
+    const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
+
+    let Some(expected_arch) = EXPECTED_AUDIT_ARCH else {
+        return PolicyOutcome {
+            name: "linux.seccomp_bpf".to_owned(),
+            status: PolicyStatus::Unsupported,
+            detail: format!(
+                "Seccomp-BPF audit arch constant not defined for {}",
+                std::env::consts::ARCH
+            ),
+        };
+    };
+
+    let prog = seccomp_program(expected_arch);
     let fprog = SockFprog {
         len: u16::try_from(prog.len()).unwrap_or(0),
         filter: prog.as_ptr(),
@@ -457,7 +462,7 @@ fn apply_seccomp_denylist() -> PolicyOutcome {
             status: PolicyStatus::Applied,
             detail: format!(
                 "Seccomp-BPF denylist active ({} privileged syscalls blocked)",
-                blocked_syscalls.len()
+                BLOCKED_SYSCALLS.len()
             ),
         }
     } else {

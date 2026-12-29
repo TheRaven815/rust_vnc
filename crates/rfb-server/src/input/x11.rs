@@ -1,6 +1,6 @@
 //! Native Linux X11 input injection via `x11rb` (`XTest` extension).
 //!
-//! Replaces per-event `xdotool` process spawning, supports F1–F24, Insert, CapsLock, NumPad,
+//! Replaces per-event `xdotool` process spawning, supports F1–F24, Insert, Caps Lock, the number pad,
 //! modifiers, and Unicode keysyms, and tracks pressed keys/buttons for `release_all()`.
 
 use std::collections::{HashMap, HashSet};
@@ -228,9 +228,11 @@ impl InputInjector for X11InputInjector {
     }
 }
 
-fn load_keyboard_mapping(
-    conn: &RustConnection,
-) -> Result<(HashMap<u32, (u8, bool)>, Option<u8>), ServerError> {
+/// Keycode for each keysym, and whether it needs Shift.
+type KeyMap = HashMap<u32, (u8, bool)>;
+
+/// Returns the keyboard mapping and the keycode of the left Shift key.
+fn load_keyboard_mapping(conn: &RustConnection) -> Result<(KeyMap, Option<u8>), ServerError> {
     let min_kc = conn.setup().min_keycode;
     let max_kc = conn.setup().max_keycode;
     let count = max_kc.saturating_sub(min_kc).saturating_add(1);
@@ -241,7 +243,7 @@ fn load_keyboard_mapping(
         .map_err(|e| ServerError::Input(format!("GetKeyboardMapping reply failed: {e}")))?;
 
     let per_kc = usize::from(reply.keysyms_per_keycode).max(1);
-    let mut map: HashMap<u32, (u8, bool)> = HashMap::new();
+    let mut map = KeyMap::new();
     let mut shift_kc = None;
 
     for offset in 0..usize::from(count) {

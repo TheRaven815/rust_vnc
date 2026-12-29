@@ -119,6 +119,7 @@ pub(super) async fn open(auth: &AuthConfig) -> Result<Backends, ServerError> {
     }
 }
 
+#[allow(clippy::too_many_lines)] // One portal conversation, step by step.
 async fn request(
     required: DeviceType,
     restore_token: Option<String>,

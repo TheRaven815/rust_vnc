@@ -6,7 +6,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use rfb_core::file_transfer::{
@@ -446,7 +446,7 @@ impl ServerFileTransfer {
             let mut drives = Vec::new();
             for letter in b'A'..=b'Z' {
                 let root = format!("{}:\\", char::from(letter));
-                if Path::new(&root).exists() {
+                if std::path::Path::new(&root).exists() {
                     drives.push(root);
                 }
             }

@@ -522,25 +522,21 @@ fn open_default_os_output(ring: Arc<Mutex<SharedAudioRing>>) -> Result<OsAudioOu
         ),
     ];
 
-    let mut spawned = None;
-    let mut chosen_name = String::new();
-    for &(bin, args) in candidates {
-        if let Ok(child) = Command::new(bin)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            chosen_name = bin.to_owned();
-            spawned = Some(child);
-            break;
-        }
-    }
-
-    let mut child = spawned.ok_or_else(|| {
-        "no Linux audio playback command found (tried pw-cat, paplay, aplay)".to_owned()
-    })?;
+    let (chosen_name, mut child) = candidates
+        .iter()
+        .find_map(|&(bin, args)| {
+            let child = Command::new(bin)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            Some((bin.to_owned(), child))
+        })
+        .ok_or_else(|| {
+            "no Linux audio playback command found (tried pw-cat, paplay, aplay)".to_owned()
+        })?;
     let mut stdin = child
         .stdin
         .take()

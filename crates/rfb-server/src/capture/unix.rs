@@ -70,7 +70,7 @@ impl UnixScreenCapturer {
     }
 
     #[cfg(target_os = "macos")]
-    fn capture_macos_image(&self) -> Result<(u16, u16, Vec<u8>), ServerError> {
+    fn capture_macos_image() -> Result<(u16, u16, Vec<u8>), ServerError> {
         let failed = |detail: &dyn std::fmt::Display| {
             ServerError::Capture(format!(
                 "`screencapture` could not capture the screen: {detail}"
@@ -171,7 +171,7 @@ impl ScreenCapturer for UnixScreenCapturer {
         }
         #[cfg(target_os = "macos")]
         {
-            let (width, height, pixels) = self.capture_macos_image()?;
+            let (width, height, pixels) = Self::capture_macos_image()?;
             self.size = (width, height);
             let mut dirty_rects = self.differ.diff(width, height, &pixels);
             if force_full {

@@ -79,8 +79,9 @@ impl InputInjector for UnixInputInjector {
         }
         #[cfg(target_os = "macos")]
         {
-            self.mac
-                .inject_pointer(button_mask, ext_buttons, x, y, area)
+            let _ = ext_buttons;
+            self.mac.inject_pointer(button_mask, x, y, area);
+            Ok(())
         }
     }
 
@@ -99,7 +100,9 @@ impl InputInjector for UnixInputInjector {
         }
         #[cfg(target_os = "macos")]
         {
-            self.mac.inject_key(down, keysym, xt_scancode)
+            let _ = xt_scancode;
+            self.mac.inject_key(down, keysym);
+            Ok(())
         }
     }
 
@@ -113,7 +116,8 @@ impl InputInjector for UnixInputInjector {
         }
         #[cfg(target_os = "macos")]
         {
-            self.mac.inject_sas()
+            // macOS has no secure attention sequence.
+            Ok(())
         }
     }
 }
@@ -125,7 +129,6 @@ mod macos {
 
     use rfb_core::pointer_buttons;
 
-    use crate::error::ServerError;
     use crate::input::{ScreenArea, keysym_to_unicode};
 
     #[repr(C)]
@@ -176,7 +179,8 @@ mod macos {
             units: u32,
             wheel_count: u32,
             wheel1: i32,
-            wheel2: i32,
+            // The other wheels are variadic arguments, which Apple Silicon passes differently.
+            ...
         ) -> *mut c_void;
         fn CGEventPost(tap: u32, event: *mut c_void);
     }
@@ -194,7 +198,7 @@ mod macos {
     }
 
     impl MacOsInputInjector {
-        fn post_mouse(&self, ev_type: u32, pos: CGPoint, button: u32) {
+        fn post_mouse(ev_type: u32, pos: CGPoint, button: u32) {
             // SAFETY: CoreGraphics mouse event creation, posting, and CFRelease.
             unsafe {
                 let ev = CGEventCreateMouseEvent(std::ptr::null(), ev_type, pos, button);
@@ -232,13 +236,13 @@ mod macos {
                 y: self.last_pos.1,
             };
             if (self.last_buttons & pointer_buttons::LEFT) != 0 {
-                self.post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, pos, K_CG_MOUSE_BUTTON_LEFT);
+                Self::post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, pos, K_CG_MOUSE_BUTTON_LEFT);
             }
             if (self.last_buttons & pointer_buttons::RIGHT) != 0 {
-                self.post_mouse(K_CG_EVENT_RIGHT_MOUSE_UP, pos, K_CG_MOUSE_BUTTON_RIGHT);
+                Self::post_mouse(K_CG_EVENT_RIGHT_MOUSE_UP, pos, K_CG_MOUSE_BUTTON_RIGHT);
             }
             if (self.last_buttons & pointer_buttons::MIDDLE) != 0 {
-                self.post_mouse(K_CG_EVENT_OTHER_MOUSE_UP, pos, K_CG_MOUSE_BUTTON_CENTER);
+                Self::post_mouse(K_CG_EVENT_OTHER_MOUSE_UP, pos, K_CG_MOUSE_BUTTON_CENTER);
             }
             self.last_buttons = 0;
             let keys: Vec<u16> = self.pressed_keycodes.drain().collect();
@@ -247,14 +251,7 @@ mod macos {
             }
         }
 
-        pub(super) fn inject_pointer(
-            &mut self,
-            button_mask: u8,
-            _ext_buttons: u8,
-            x: u16,
-            y: u16,
-            area: ScreenArea,
-        ) -> Result<(), ServerError> {
+        pub(super) fn inject_pointer(&mut self, button_mask: u8, x: u16, y: u16, area: ScreenArea) {
             let pos = CGPoint {
                 x: f64::from(area.x) + f64::from(x),
                 y: f64::from(area.y) + f64::from(y),
@@ -288,7 +285,7 @@ mod macos {
                 let now = (button_mask & bit) != 0;
                 if now != was {
                     button_changed = true;
-                    self.post_mouse(if now { down_ev } else { up_ev }, pos, btn);
+                    Self::post_mouse(if now { down_ev } else { up_ev }, pos, btn);
                 }
             }
 
@@ -302,7 +299,7 @@ mod macos {
                 } else {
                     (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
                 };
-                self.post_mouse(ev_type, pos, btn);
+                Self::post_mouse(ev_type, pos, btn);
             }
 
             let dy = if (button_mask & pointer_buttons::WHEEL_UP) != 0 {
@@ -335,25 +332,14 @@ mod macos {
                     }
                 }
             }
-            Ok(())
         }
 
-        pub(super) fn inject_key(
-            &mut self,
-            down: bool,
-            keysym: u32,
-            _xt_scancode: Option<u32>,
-        ) -> Result<(), ServerError> {
+        pub(super) fn inject_key(&mut self, down: bool, keysym: u32) {
             if let Some(vk) = keysym_to_macos_vk(keysym) {
                 self.post_key(vk, down, None);
             } else if let Some(ch) = keysym_to_unicode(keysym) {
                 self.post_key(0, down, Some(ch));
             }
-            Ok(())
-        }
-
-        pub(super) fn inject_sas(&mut self) -> Result<(), ServerError> {
-            Ok(())
         }
     }
 

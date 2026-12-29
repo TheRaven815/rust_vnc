@@ -52,21 +52,17 @@ impl ShmSegment {
             }
             return None;
         }
-        let seg_id = match conn.generate_id() {
-            Ok(id) => id,
-            Err(_) => {
-                // SAFETY: Detach and destroy unused SysV segment.
-                unsafe {
-                    libc::shmdt(addr);
-                    libc::shmctl(shm_id, libc::IPC_RMID, ptr::null_mut());
-                }
-                return None;
+        let Ok(seg_id) = conn.generate_id() else {
+            // SAFETY: Detach and destroy unused SysV segment.
+            unsafe {
+                libc::shmdt(addr);
+                libc::shmctl(shm_id, libc::IPC_RMID, ptr::null_mut());
             }
+            return None;
         };
         let attach_ok = conn
             .shm_attach(seg_id, shm_id.cast_unsigned(), false)
-            .and_then(|cookie| cookie.check())
-            .is_ok();
+            .is_ok_and(|cookie| cookie.check().is_ok());
         // Mark for automatic removal once both X server and this process detach.
         // SAFETY: `IPC_RMID` is safe while attached on Linux.
         unsafe {
@@ -155,7 +151,7 @@ impl X11Capturer {
         let height = screen.height_in_pixels;
         let (red_shift, green_shift, blue_shift) = find_root_visual_shifts(screen);
 
-        let shm_available = shm::query_version(&conn).and_then(|c| c.reply()).is_ok();
+        let shm_available = shm::query_version(&conn).is_ok_and(|c| c.reply().is_ok());
         let shm = if shm_available {
             ShmSegment::create(&conn, width, height)
         } else {
@@ -233,8 +229,7 @@ impl X11Capturer {
                     shm.seg_id,
                     0,
                 )
-                .and_then(|c| c.reply())
-                .is_ok()
+                .is_ok_and(|c| c.reply().is_ok())
         {
             unpack_x11_32bpp(
                 shm.as_slice(),

@@ -9,7 +9,7 @@ pub fn apply(_config: &HardeningConfig) -> Vec<PolicyOutcome> {
         rlim_max: 0,
     };
     // SAFETY: `lim` is a valid initialized `libc::rlimit` struct for `RLIMIT_CORE`.
-    let rc = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &lim) };
+    let rc = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const lim) };
     let outcome = if rc == 0 {
         PolicyOutcome {
             name: "unix.disable_core_dumps".to_owned(),

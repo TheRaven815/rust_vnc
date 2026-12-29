@@ -34,8 +34,7 @@ pub fn open_url_in_browser(url: &str) -> Result<(), String> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let owned = url.to_owned();
-        spawn_linux_desktop_worker("open-url", move || open_url_linux(&owned));
-        Ok(())
+        spawn_linux_desktop_worker("open-url", move || open_url_linux(&owned))
     }
 }
 
@@ -61,8 +60,7 @@ pub fn open_folder_in_file_manager(dir: &Path) -> Result<(), String> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let abs = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        spawn_linux_desktop_worker("open-folder", move || open_folder_linux(&abs));
-        Ok(())
+        spawn_linux_desktop_worker("open-folder", move || open_folder_linux(&abs))
     }
 }
 
@@ -109,14 +107,19 @@ pub fn file_uri_from_unix_bytes(path_bytes: &[u8]) -> String {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn spawn_linux_desktop_worker(name: &str, f: impl FnOnce() -> Result<(), String> + Send + 'static) {
-    let _ = std::thread::Builder::new()
+fn spawn_linux_desktop_worker(
+    name: &str,
+    f: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    std::thread::Builder::new()
         .name(format!("rustvnc-{name}"))
         .spawn(move || {
             if let Err(err) = f() {
                 tracing::warn!(target: "Desktop", %err, "Failed to launch Linux desktop handler");
             }
-        });
+        })
+        .map(|_| ())
+        .map_err(|err| format!("failed to start {name}: {err}"))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]

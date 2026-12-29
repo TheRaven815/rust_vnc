@@ -1,8 +1,6 @@
 //! `PipeWire` runs on its own loop. Keep only the newest mapped frame; never block the
 //! compositor on RFB encoding or let an idle/slow viewer build up a video queue.
 
-#![allow(unsafe_code)]
-
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -211,48 +209,61 @@ impl VideoTransform {
             _ => Self::None,
         }
     }
+
+    /// Size of a `width` x `height` picture after the transform.
+    const fn output_size(self, width: usize, height: usize) -> (usize, usize) {
+        match self {
+            Self::None | Self::Rotate180 | Self::Flipped | Self::Flipped180 => (width, height),
+            Self::Rotate90 | Self::Rotate270 | Self::Flipped90 | Self::Flipped270 => {
+                (height, width)
+            }
+        }
+    }
+
+    /// Where pixel (`x`, `y`) of a `width` x `height` picture ends up.
+    const fn output_position(
+        self,
+        (x, y): (usize, usize),
+        (width, height): (usize, usize),
+    ) -> (usize, usize) {
+        match self {
+            Self::None => (x, y),
+            Self::Rotate90 => (height - 1 - y, x),
+            Self::Rotate180 => (width - 1 - x, height - 1 - y),
+            Self::Rotate270 => (y, width - 1 - x),
+            Self::Flipped => (width - 1 - x, y),
+            Self::Flipped90 => (height - 1 - y, width - 1 - x),
+            Self::Flipped180 => (x, height - 1 - y),
+            Self::Flipped270 => (y, x),
+        }
+    }
+}
+
+/// Transform metadata as `PipeWire` stores it.
+#[repr(transparent)]
+struct MetaTransform(spa::sys::spa_meta_videotransform);
+
+impl spa::buffer::meta::Metadata for MetaTransform {
+    const META_TYPE: u32 = spa::sys::SPA_META_VideoTransform;
 }
 
 fn read_buffer_meta(buffer: &pw::buffer::Buffer) -> (Option<CropRect>, VideoTransform) {
-    // SAFETY: `buffer.as_raw()` returns a valid `pw_buffer` whose `buffer` points to `spa_buffer`
-    // for the lifetime of `buffer`.
-    unsafe {
-        let pw_buf = buffer.as_raw();
-        if pw_buf.is_null() {
-            return (None, VideoTransform::None);
-        }
-        let spa_buf = (*pw_buf).buffer;
-        if spa_buf.is_null() {
-            return (None, VideoTransform::None);
-        }
-        let mut crop = None;
-        let mut transform = VideoTransform::None;
-        let metas = std::slice::from_raw_parts((*spa_buf).metas, (*spa_buf).n_metas as usize);
-        for meta in metas {
-            if meta.data.is_null() {
-                continue;
-            }
-            if meta.type_ == spa::sys::SPA_META_VideoCrop
-                && (meta.size as usize) >= std::mem::size_of::<spa::sys::spa_meta_region>()
-            {
-                let reg = &*(meta.data.cast::<spa::sys::spa_meta_region>());
-                if reg.region.size.width > 0 && reg.region.size.height > 0 {
-                    crop = Some(CropRect {
-                        x: usize::try_from(reg.region.position.x.max(0)).unwrap_or(0),
-                        y: usize::try_from(reg.region.position.y.max(0)).unwrap_or(0),
-                        width: reg.region.size.width as usize,
-                        height: reg.region.size.height as usize,
-                    });
-                }
-            } else if meta.type_ == spa::sys::SPA_META_VideoTransform
-                && (meta.size as usize) >= std::mem::size_of::<spa::sys::spa_meta_videotransform>()
-            {
-                let tf = &*(meta.data.cast::<spa::sys::spa_meta_videotransform>());
-                transform = VideoTransform::from_spa(tf.transform);
-            }
-        }
-        (crop, transform)
-    }
+    let crop = buffer
+        .find_meta::<spa::buffer::meta::MetaVideoCrop>()
+        .map(|meta| meta.meta_region().region())
+        .filter(|region| region.size.width > 0 && region.size.height > 0)
+        .map(|region| CropRect {
+            x: usize::try_from(region.position.x).unwrap_or(0),
+            y: usize::try_from(region.position.y).unwrap_or(0),
+            width: region.size.width as usize,
+            height: region.size.height as usize,
+        });
+    let transform = buffer
+        .find_meta::<MetaTransform>()
+        .map_or(VideoTransform::None, |meta| {
+            VideoTransform::from_spa(meta.0.transform)
+        });
+    (crop, transform)
 }
 
 fn read_frame(
@@ -482,26 +493,23 @@ fn pack_transformed(
         _ => (0, 0, full_w, full_h),
     };
 
-    let (out_w_usize, out_h_usize) = match transform {
-        VideoTransform::None
-        | VideoTransform::Rotate180
-        | VideoTransform::Flipped
-        | VideoTransform::Flipped180 => (crop_w, crop_h),
-        VideoTransform::Rotate90
-        | VideoTransform::Rotate270
-        | VideoTransform::Flipped90
-        | VideoTransform::Flipped270 => (crop_h, crop_w),
-    };
-    let width = u16::try_from(out_w_usize).ok()?;
-    let height = u16::try_from(out_h_usize).ok()?;
+    let (out_row, out_rows) = transform.output_size(crop_w, crop_h);
+    let width = u16::try_from(out_row).ok()?;
+    let height = u16::try_from(out_rows).ok()?;
     if !(1..=MAX_FRAMEBUFFER_DIM).contains(&width) || !(1..=MAX_FRAMEBUFFER_DIM).contains(&height) {
         return None;
     }
 
-    let out_bytes = out_w_usize.checked_mul(out_h_usize)?.checked_mul(4)?;
+    let out_bytes = out_row.checked_mul(out_rows)?.checked_mul(4)?;
     pixels.clear();
     pixels.try_reserve_exact(out_bytes).ok()?;
 
+    // Where a row of the cropped picture starts in `src`. A negative stride means bottom-up.
+    let row_start = |y: usize| {
+        let row = crop_y + y;
+        let row = if stride < 0 { full_h - 1 - row } else { row };
+        row * pitch + crop_x * bpp
+    };
     if transform == VideoTransform::None
         && crop_x == 0
         && crop_y == 0
@@ -514,13 +522,7 @@ fn pack_transformed(
         pixels.extend_from_slice(&src[..full_row * full_h]);
     } else if transform == VideoTransform::None {
         for y in 0..crop_h {
-            let src_y = crop_y + y;
-            let row_idx = if stride < 0 {
-                full_h - 1 - src_y
-            } else {
-                src_y
-            };
-            let start = row_idx * pitch + crop_x * bpp;
+            let start = row_start(y);
             let line = &src[start..start + crop_w * bpp];
             if bpp == 4 {
                 pixels.extend_from_slice(line);
@@ -533,31 +535,16 @@ fn pack_transformed(
     } else {
         pixels.resize(out_bytes, 0);
         for y in 0..crop_h {
-            let src_y = crop_y + y;
-            let row_idx = if stride < 0 {
-                full_h - 1 - src_y
-            } else {
-                src_y
-            };
-            let row_start = row_idx * pitch + crop_x * bpp;
+            let start = row_start(y);
             for x in 0..crop_w {
-                let off = row_start + x * bpp;
+                let off = start + x * bpp;
                 let px = if bpp == 4 {
                     [src[off], src[off + 1], src[off + 2], src[off + 3]]
                 } else {
                     [src[off], src[off + 1], src[off + 2], 255]
                 };
-                let (dx, dy) = match transform {
-                    VideoTransform::None => (x, y),
-                    VideoTransform::Rotate90 => (crop_h - 1 - y, x),
-                    VideoTransform::Rotate180 => (crop_w - 1 - x, crop_h - 1 - y),
-                    VideoTransform::Rotate270 => (y, crop_w - 1 - x),
-                    VideoTransform::Flipped => (crop_w - 1 - x, y),
-                    VideoTransform::Flipped90 => (crop_h - 1 - y, crop_w - 1 - x),
-                    VideoTransform::Flipped180 => (x, crop_h - 1 - y),
-                    VideoTransform::Flipped270 => (y, x),
-                };
-                let dst_off = (dy * out_w_usize + dx) * 4;
+                let (dx, dy) = transform.output_position((x, y), (crop_w, crop_h));
+                let dst_off = (dy * out_row + dx) * 4;
                 pixels[dst_off..dst_off + 4].copy_from_slice(&px);
             }
         }
