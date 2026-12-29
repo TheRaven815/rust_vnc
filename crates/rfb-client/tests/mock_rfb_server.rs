@@ -71,10 +71,10 @@ async fn read_client_msg<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Resul
             raw.extend_from_slice(&body);
         }
         7 => {
-            let mut hdr = [0u8; 7];
+            let mut hdr = [0u8; 11];
             stream.read_exact(&mut hdr).await?;
             raw.extend_from_slice(&hdr);
-            let len = usize::try_from(u32::from_be_bytes([hdr[3], hdr[4], hdr[5], hdr[6]]))
+            let len = usize::try_from(u32::from_be_bytes([hdr[7], hdr[8], hdr[9], hdr[10]]))
                 .map_err(std::io::Error::other)?;
             let mut body = vec![0u8; len];
             stream.read_exact(&mut body).await?;
@@ -741,6 +741,7 @@ async fn mock_rfb38_p3_extensions_pipeline_clipboard_and_flow_control() -> Resul
 async fn mock_rfb38_p4_xvp_audio_chat_and_file_transfer() -> Result<(), RfbError> {
     use rfb_core::{
         FileTransferOp, QemuAudioSampleFormat, RemoteFileEntry, TextChatPayload, XvpCode,
+        file_transfer, ft_param,
     };
 
     let (client_io, server_io) = tokio::io::duplex(65_536);
@@ -793,20 +794,17 @@ async fn mock_rfb38_p4_xvp_audio_chat_and_file_transfer() -> Result<(), RfbError
             .encode(&mut out)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-        let mut list_payload = BytesMut::new();
-        RemoteFileEntry::encode_list(
-            &[RemoteFileEntry {
-                name: "readme.txt".to_owned(),
-                is_dir: false,
-                size: 1234,
-                modified_unix: 1_700_000_000,
-            }],
-            &mut list_payload,
-        );
+        let entry_payload = file_transfer::encode_win32_find_data(&RemoteFileEntry {
+            name: "readme.txt".to_owned(),
+            is_dir: false,
+            size: 1234,
+            modified_unix: 1_700_000_000,
+        });
         ServerMessage::FileTransfer {
-            op: FileTransferOp::ListDirResponse,
-            flags: 0,
-            payload: list_payload.to_vec(),
+            op: FileTransferOp::DirPacket,
+            param: ft_param::A_DIRECTORY,
+            size: 0,
+            payload: entry_payload,
         }
         .encode(&mut out)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -852,13 +850,15 @@ async fn mock_rfb38_p4_xvp_audio_chat_and_file_transfer() -> Result<(), RfbError
                 got_chat = true;
             }
             SessionEvent::FileTransferReceived {
-                op: FileTransferOp::ListDirResponse,
+                op: FileTransferOp::DirPacket,
+                param: ft_param::A_DIRECTORY,
                 payload,
                 ..
             } => {
-                let entries = RemoteFileEntry::decode_list(&payload)?;
-                assert_eq!(entries.len(), 1);
-                assert_eq!(entries[0].name, "readme.txt");
+                let entry = file_transfer::decode_win32_find_data(&payload)
+                    .ok_or_else(|| RfbError::ProtocolViolation("bad dir entry".into()))?;
+                assert_eq!(entry.name, "readme.txt");
+                assert_eq!(entry.size, 1234);
                 got_files = true;
             }
             _ => {}
@@ -877,8 +877,9 @@ async fn mock_rfb38_p4_xvp_audio_chat_and_file_transfer() -> Result<(), RfbError
             "Selam sunucu".to_owned(),
         )));
     let _ = handle.input_tx.send(SessionInput::SendFileTransfer {
-        op: FileTransferOp::ListDirRequest,
-        flags: 0,
+        op: FileTransferOp::DirContentRequest,
+        param: ft_param::R_DIR_CONTENT,
+        size: 0,
         payload: b"/".to_vec(),
     });
 
@@ -913,7 +914,8 @@ async fn mock_rfb38_p4_xvp_audio_chat_and_file_transfer() -> Result<(), RfbError
     assert!(received.iter().any(|m| matches!(
         m,
         ClientMessage::FileTransfer {
-            op: FileTransferOp::ListDirRequest,
+            op: FileTransferOp::DirContentRequest,
+            param: ft_param::R_DIR_CONTENT,
             ..
         }
     )));
@@ -926,7 +928,7 @@ async fn mock_rfb38_p4_xvp_audio_chat_and_file_transfer() -> Result<(), RfbError
 #[tokio::test]
 async fn mock_rfb38_drops_unnegotiated_file_transfer_without_disconnecting() -> Result<(), RfbError>
 {
-    use rfb_core::FileTransferOp;
+    use rfb_core::{FileTransferOp, ft_param};
 
     let (client_io, server_io) = tokio::io::duplex(65_536);
 
@@ -967,8 +969,9 @@ async fn mock_rfb38_drops_unnegotiated_file_transfer_without_disconnecting() -> 
 
     // Attempt to send FileTransfer before server ever advertised it, followed by a normal KeyEvent.
     let _ = handle.input_tx.send(SessionInput::SendFileTransfer {
-        op: FileTransferOp::ListDirRequest,
-        flags: 0,
+        op: FileTransferOp::DirContentRequest,
+        param: ft_param::R_DIR_CONTENT,
+        size: 0,
         payload: b"/".to_vec(),
     });
     let _ = handle.input_tx.send(SessionInput::KeyEvent {

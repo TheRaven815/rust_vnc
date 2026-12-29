@@ -41,4 +41,4 @@
 - [x] `QEMU Extended Key (-258)`, `QEMU Audio (-259)`, `QEMU LED State (-261)`
 - [x] `ExtendedMouseButtons (-316)`
 - [x] `Extended Clipboard (0xC0A1E5CE)` + legacy `ClientCutText`/`ServerCutText` (UTF-8 / ISO-8859-1)
-- [x] `FileTransfer (7)`, `TextChat (11)`, `XVP (250)`
+- [x] UltraVNC `rfbFileTransfer (7)` (client & built-in/standalone `rustvnc-server`), `TextChat (11)`, `XVP (250)`

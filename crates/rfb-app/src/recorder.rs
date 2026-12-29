@@ -203,28 +203,7 @@ impl Drop for ScreenRecorder {
 
 /// Opens the recordings directory in the host OS file explorer.
 pub fn open_folder_in_os(dir: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("explorer");
-        c.arg(dir);
-        c
-    };
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("open");
-        c.arg(dir);
-        c
-    };
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    let mut cmd = {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(dir);
-        c
-    };
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("failed to open recordings folder: {e}"))
+    crate::desktop::open_folder_in_file_manager(dir)
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -58,7 +58,7 @@ On Windows, RustVNC is a desktop program, so the terminal does not wait for its 
   - Switch between **All Screens** or individual remote monitors, or open each monitor in its own window (`MultiSurface`).
 - **Additional Channels:**
   - **Screen Recorder:** Saves frames to a pure-Rust RIFF/AVI file in your data directory.
-  - **File Manager:** Dual-pane local ↔ remote file browser over RFB `FileTransfer (7)`.
+  - **File Manager:** Dual-pane local ↔ remote file browser over the UltraVNC `rfbFileTransfer (7)` protocol (supported by `rustvnc-server`, UltraVNC, and compatible servers).
   - **Chat:** Real-time session chat over RFB `TextChat (11)`.
   - **Audio:** PCM playback stream over `QEMU Audio (-259)`.
   - **Annotations:** Draw pen, highlighter, arrow, and laser pointers over the viewport.

@@ -3,6 +3,7 @@
 //! `DesktopName`, `QEMU` scancodes & LEDs, `ExtendedMouseButtons`, `QualSelector`,
 //! `PointerEventInterval` coalescing, and bidirectional (`Extended`) clipboard.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -69,7 +70,6 @@ pub fn default_pseudo_encodings() -> Vec<EncodingId> {
         EncodingId::Pseudo(PseudoEncoding::ExtendedClipboard),
         EncodingId::Pseudo(PseudoEncoding::FileTransfer),
         EncodingId::Pseudo(PseudoEncoding::TextChat),
-        EncodingId::Pseudo(PseudoEncoding::RemotePrinting),
         EncodingId::Pseudo(PseudoEncoding::LastRect),
     ]
 }
@@ -298,12 +298,14 @@ pub enum SessionInput {
     },
     /// Send a `TextChat (11)` message or control sentinel.
     SendChat(TextChatPayload),
-    /// Send a `FileTransfer (7)` command packet.
+    /// Send an `UltraVNC` `rfbFileTransfer (7)` command packet.
     SendFileTransfer {
-        /// File transfer operation code.
+        /// `UltraVNC` `contentType` operation code.
         op: FileTransferOp,
-        /// Optional flags.
-        flags: u16,
+        /// `UltraVNC` `contentParam` sub-parameter.
+        param: u8,
+        /// `UltraVNC` 32-bit `size` field.
+        size: u32,
         /// Binary payload.
         payload: Vec<u8>,
     },
@@ -384,12 +386,14 @@ pub enum SessionEvent {
     },
     /// Server delivered a `TextChat (11)` message or control event.
     ChatReceived(TextChatPayload),
-    /// Server delivered a `FileTransfer (7)` packet.
+    /// Server delivered an `UltraVNC` `rfbFileTransfer (7)` packet.
     FileTransferReceived {
-        /// File transfer operation code.
+        /// `UltraVNC` `contentType` operation code.
         op: FileTransferOp,
-        /// Optional flags.
-        flags: u16,
+        /// `UltraVNC` `contentParam` sub-parameter.
+        param: u8,
+        /// `UltraVNC` 32-bit `size` field.
+        size: u32,
         /// Binary payload.
         payload: Vec<u8>,
     },
@@ -411,6 +415,22 @@ pub enum SessionEvent {
     },
 }
 
+/// Number of recent per-generation dirty regions retained so multiple GPU windows viewing
+/// the same session can independently upload incremental patches without starving one another.
+const DIRTY_HISTORY_LIMIT: usize = 64;
+
+#[derive(Debug)]
+struct DirtyHistoryEntry {
+    generation: u64,
+    region: Region,
+}
+
+#[inline]
+const fn next_generation(current: u64) -> u64 {
+    let next = current.wrapping_add(1);
+    if next == 0 { 1 } else { next }
+}
+
 /// Thread-safe front buffer shared between the dedicated CPU decoder thread and the GPU UI.
 ///
 /// Lock hold times are strictly bounded to fast in-memory copies (never held across `.await`).
@@ -426,6 +446,7 @@ struct SharedFramebufferState {
     order: OutputPixelOrder,
     pixels: Vec<u8>,
     dirty: Region,
+    history: VecDeque<DirtyHistoryEntry>,
     generation: u64,
 }
 
@@ -447,7 +468,8 @@ impl SharedFramebuffer {
                 order,
                 pixels,
                 dirty,
-                generation: 0,
+                history: VecDeque::with_capacity(DIRTY_HISTORY_LIMIT),
+                generation: 1,
             }),
         }
     }
@@ -473,12 +495,14 @@ impl SharedFramebuffer {
             guard
                 .dirty
                 .add_rect(Rect::new(0, 0, src.width(), src.height()));
-            guard.generation = guard.generation.wrapping_add(1);
+            guard.history.clear();
+            guard.generation = next_generation(guard.generation);
             return;
         }
 
         let stride = src.stride_bytes();
         let src_bytes = src.as_bytes();
+        let mut entry_region = Region::new();
         for &rect in dirty.rects() {
             let row_bytes = usize::from(rect.width) * 4;
             for row in 0..usize::from(rect.height) {
@@ -489,8 +513,87 @@ impl SharedFramebuffer {
                 }
             }
             guard.dirty.add_rect(rect);
+            entry_region.add_rect(rect);
         }
-        guard.generation = guard.generation.wrapping_add(1);
+        guard.generation = next_generation(guard.generation);
+        let generation = guard.generation;
+        if guard.history.len() >= DIRTY_HISTORY_LIMIT {
+            guard.history.pop_front();
+        }
+        guard.history.push_back(DirtyHistoryEntry {
+            generation,
+            region: entry_region,
+        });
+    }
+
+    /// Visits the framebuffer for a consumer whose GPU texture is up to date through
+    /// `since_generation` (pass `0` for an initial full upload).
+    ///
+    /// Invokes `f(width, height, order, pixels, dirty_opt, current_generation)` while holding
+    /// the buffer lock without clearing dirty state for other windows:
+    /// - `Some(region)` with `region.is_empty()` means nothing changed since `since_generation`.
+    /// - `Some(region)` with rectangles means only those rectangles changed since `since_generation`.
+    /// - `None` means a full-frame upload is required (first sync, resize, or history overflow).
+    pub fn sync_since<R>(
+        &self,
+        since_generation: u64,
+        f: impl FnOnce(u16, u16, OutputPixelOrder, &[u8], Option<&Region>, u64) -> R,
+    ) -> Option<R> {
+        let guard = self.inner.lock().ok()?;
+        let cur_gen = guard.generation;
+        if since_generation == cur_gen {
+            let empty = Region::new();
+            return Some(f(
+                guard.width,
+                guard.height,
+                guard.order,
+                &guard.pixels,
+                Some(&empty),
+                cur_gen,
+            ));
+        }
+
+        if since_generation != 0
+            && let Some(pos) = guard
+                .history
+                .iter()
+                .position(|entry| entry.generation == next_generation(since_generation))
+        {
+            if pos + 1 == guard.history.len() {
+                let single = &guard.history[pos].region;
+                return Some(f(
+                    guard.width,
+                    guard.height,
+                    guard.order,
+                    &guard.pixels,
+                    Some(single),
+                    cur_gen,
+                ));
+            }
+            let mut merged = Region::new();
+            for entry in guard.history.iter().skip(pos) {
+                for &rect in entry.region.rects() {
+                    merged.add_rect(rect);
+                }
+            }
+            return Some(f(
+                guard.width,
+                guard.height,
+                guard.order,
+                &guard.pixels,
+                Some(&merged),
+                cur_gen,
+            ));
+        }
+
+        Some(f(
+            guard.width,
+            guard.height,
+            guard.order,
+            &guard.pixels,
+            None,
+            cur_gen,
+        ))
     }
 
     /// Invokes `f` while holding the buffer lock, providing `(width, height, order, pixels, dirty)`
@@ -1565,7 +1668,12 @@ async fn handle_non_pointer_input(
             ClientMessage::TextChat(payload).encode(out_buf)?;
             stream.write_and_flush(out_buf).await
         }
-        SessionInput::SendFileTransfer { op, flags, payload } => {
+        SessionInput::SendFileTransfer {
+            op,
+            param,
+            size,
+            payload,
+        } => {
             if !state.caps.file_transfer_supported {
                 tracing::debug!(
                     target: "RfbClient",
@@ -1574,7 +1682,13 @@ async fn handle_non_pointer_input(
                 );
                 return Ok(());
             }
-            ClientMessage::FileTransfer { op, flags, payload }.encode(out_buf)?;
+            ClientMessage::FileTransfer {
+                op,
+                param,
+                size,
+                payload,
+            }
+            .encode(out_buf)?;
             stream.write_and_flush(out_buf).await
         }
         SessionInput::RequestFullRefresh => {
@@ -2190,11 +2304,12 @@ async fn handle_file_transfer_server_message(
     state: &mut SessionRuntimeState,
     event_tx: &QueueSender<SessionEvent>,
 ) -> Result<(), RfbError> {
-    state.caps.file_transfer_supported = true;
     let raw_op = stream.read_u8().await?;
     let op = FileTransferOp::from_u8(raw_op)
         .ok_or_else(|| RfbError::ProtocolViolation(format!("invalid FileTransfer op {raw_op}")))?;
-    let flags = stream.read_u16_be().await?;
+    let param = stream.read_u8().await?;
+    let _pad = stream.read_u8().await?;
+    let size = stream.read_u32_be().await?;
     let raw_len = stream.read_u32_be().await?;
     let len = usize::try_from(raw_len).map_err(|_| RfbError::LimitExceeded {
         context: "FileTransfer.payload",
@@ -2204,6 +2319,102 @@ async fn handle_file_transfer_server_message(
     let payload = stream
         .read_vec_bounded(len, MAX_FILE_TRANSFER_LEN, "FileTransfer")
         .await?;
-    let _ = event_tx.send(SessionEvent::FileTransferReceived { op, flags, payload });
+    if op == FileTransferOp::FileTransferAccess {
+        state.caps.file_transfer_supported = param != 0;
+    } else {
+        state.caps.file_transfer_supported = true;
+    }
+    let _ = event_tx.send(SessionEvent::FileTransferReceived {
+        op,
+        param,
+        size,
+        payload,
+    });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_framebuffer_sync_since_updates_multiple_windows_independently() -> Result<(), RfbError>
+    {
+        let fb = SharedFramebuffer::new(8, 8, OutputPixelOrder::Rgba8);
+        let mut src =
+            FullFramePixelBuffer::new(8, 8, PixelFormat::rgba8888(), OutputPixelOrder::Rgba8)?;
+        let _ = src.take_dirty_region();
+
+        // Initial sync for both Window A and Window B requests full upload.
+        let mut gen_a = 0;
+        let mut gen_b = 0;
+        let initial_a = fb.sync_since(gen_a, |w, h, _, _, dirty, generation| {
+            gen_a = generation;
+            (w, h, dirty.is_none())
+        });
+        assert_eq!(initial_a, Some((8, 8, true)));
+
+        let initial_b = fb.sync_since(gen_b, |w, h, _, _, dirty, generation| {
+            gen_b = generation;
+            (w, h, dirty.is_none())
+        });
+        assert_eq!(initial_b, Some((8, 8, true)));
+
+        // Publish frame 1 (rect r1). Window A consumes it immediately; Window B does not yet.
+        let r1 = Rect::new(0, 0, 2, 2);
+        src.fill_rect(r1, [10, 20, 30, 255])?;
+        let d1 = src.take_dirty_region();
+        fb.publish_dirty(&src, &d1);
+
+        let a_rects = fb.sync_since(gen_a, |_, _, _, _, dirty, generation| {
+            gen_a = generation;
+            dirty.map(|r| r.rects().to_vec())
+        });
+        assert_eq!(a_rects, Some(Some(vec![r1])));
+
+        // Publish frame 2 (rect r2). Window A sees only r2; Window B sees BOTH r1 and r2!
+        let r2 = Rect::new(4, 4, 2, 2);
+        src.fill_rect(r2, [40, 50, 60, 255])?;
+        let d2 = src.take_dirty_region();
+        fb.publish_dirty(&src, &d2);
+
+        let a_rects_2 = fb.sync_since(gen_a, |_, _, _, _, dirty, generation| {
+            gen_a = generation;
+            dirty.map(|r| r.rects().to_vec())
+        });
+        assert_eq!(a_rects_2, Some(Some(vec![r2])));
+
+        let b_rects = fb.sync_since(gen_b, |_, _, _, _, dirty, generation| {
+            gen_b = generation;
+            dirty.map(|r| r.rects().to_vec())
+        });
+        assert_eq!(b_rects, Some(Some(vec![r1, r2])));
+
+        // Up-to-date sync yields empty dirty region.
+        let b_noop = fb.sync_since(gen_b, |_, _, _, _, dirty, _| {
+            dirty.map(|r| r.rects().to_vec())
+        });
+        assert_eq!(b_noop, Some(Some(Vec::new())));
+
+        // History overflow falls back to full-frame upload (None).
+        let stale_gen = gen_b;
+        for i in 0..=DIRTY_HISTORY_LIMIT {
+            let x = u16::try_from(i % 8).unwrap_or(0);
+            src.fill_rect(Rect::new(x, 0, 1, 1), [1, 2, 3, 255])?;
+            let d = src.take_dirty_region();
+            fb.publish_dirty(&src, &d);
+        }
+        let overflow = fb.sync_since(stale_gen, |_, _, _, _, dirty, _| dirty.is_none());
+        assert_eq!(overflow, Some(true));
+
+        // Resize clears history and forces full upload.
+        let cur_gen = fb.dimensions_and_generation().2;
+        src.resize(16, 12)?;
+        let dr = src.take_dirty_region();
+        fb.publish_dirty(&src, &dr);
+        let resized = fb.sync_since(cur_gen, |w, h, _, _, dirty, _| (w, h, dirty.is_none()));
+        assert_eq!(resized, Some((16, 12, true)));
+
+        Ok(())
+    }
 }

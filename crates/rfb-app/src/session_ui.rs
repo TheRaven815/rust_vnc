@@ -4,14 +4,13 @@
 //! Auto-Reconnect banner (P4.2 & P4.3).
 
 use rfb_client::{ClipboardConfig, SessionInput};
-use rfb_core::{FileTransferOp, TextChatPayload, XvpCode, led_state};
+use rfb_core::{TextChatPayload, XvpCode, led_state};
 use rfb_decode::QualityMode;
 
 use crate::annotation::AnnotationTool;
 use crate::dialogs::{paint_hairline, render_signature_card, show_compact_modal};
 use crate::file_manager::{TransferDirection, TransferStatus, join_remote, parent_remote};
 use crate::i18n::{Locale, quality_label, t};
-use crate::printing::PrintJobStatus;
 use crate::recorder::{RecordingCodec, ScreenRecorder, open_folder_in_os};
 use crate::session_state::{
     ChatMessage, MonitorSelection, ScalingMode, SessionTab, SpecialKeyCombo,
@@ -296,12 +295,7 @@ pub fn render_session_view(
         render_xvp_confirm_modal(ctx, session, code, locale, palette, &mut actions);
     }
 
-    // 10. Remote Print Queue & Settings Modal (`EnableRemotePrinting`)
-    if session.print_panel_open {
-        render_print_queue_modal(ctx, session, locale, palette);
-    }
-
-    // 11. Server-Initiated `ClientRedirect (-311)` Confirmation Modal
+    // 10. Server-Initiated `ClientRedirect (-311)` Confirmation Modal
     if session.pending_redirect.is_some() {
         render_redirect_confirm_modal(ctx, session, locale, palette, &mut actions);
     }
@@ -1236,18 +1230,6 @@ fn render_audio_menu(
                     .size(11.0)
                     .color(palette.text_muted),
                 );
-            }
-            ui.add_space(4.0);
-            if ui
-                .button(format!(
-                    "{} ({})",
-                    t(locale, "Uzaktan Yazdırma Kuyruğu", "Remote Print Queue"),
-                    session.printing.pending_count()
-                ))
-                .clicked()
-            {
-                session.print_panel_open = true;
-                egui::Popup::close_all(ui.ctx());
             }
 
             if session.audio.enabled && session.audio.packets_received == 0 {
@@ -2266,16 +2248,30 @@ fn render_file_manager_window(
                         .clicked()
                         && !session.file_manager.new_folder_name.trim().is_empty()
                     {
-                        let target = join_remote(
-                            &session.file_manager.remote_dir,
-                            session.file_manager.new_folder_name.trim(),
-                        );
+                        let folder = session.file_manager.new_folder_name.trim().to_owned();
                         session.file_manager.new_folder_name.clear();
-                        actions.extra_inputs.push(SessionInput::SendFileTransfer {
-                            op: FileTransferOp::MkdirRequest,
-                            flags: 0,
-                            payload: target.into_bytes(),
-                        });
+                        actions
+                            .extra_inputs
+                            .push(session.file_manager.build_mkdir(&folder));
+                    }
+                    if ui
+                        .add_enabled(
+                            can_transfer && session.file_manager.selected_remote.is_some(),
+                            danger_button(palette, t(locale, "Sil", "Delete"))
+                                .min_size(egui::vec2(64.0, 32.0)),
+                        )
+                        .clicked()
+                        && let Some(ref name) = session.file_manager.selected_remote
+                        && let Some(ent) = session
+                            .file_manager
+                            .remote_entries
+                            .iter()
+                            .find(|e| &e.name == name)
+                            .cloned()
+                    {
+                        actions
+                            .extra_inputs
+                            .push(session.file_manager.build_delete(&ent));
                     }
                 });
                 if let Some(ent) = download_entry {
@@ -2494,148 +2490,6 @@ fn render_xvp_confirm_modal(
     );
     if escape {
         session.pending_xvp_confirm = None;
-    }
-}
-
-#[allow(clippy::too_many_lines)]
-fn render_print_queue_modal(
-    ctx: &egui::Context,
-    session: &mut SessionTab,
-    locale: Locale,
-    palette: &AppPalette,
-) {
-    let mut close = false;
-    let ((), escape) = show_compact_modal(
-        ctx,
-        &format!("print_queue_{}", session.id),
-        480.0,
-        egui::Stroke::new(1.0_f32, palette.border_subtle),
-        palette,
-        |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(t(
-                        locale,
-                        "Uzaktan Yazdırma Kuyruğu (Remote Printing)",
-                        "Remote Printing Queue",
-                    ))
-                    .size(15.0)
-                    .strong()
-                    .color(palette.text_primary),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(
-                            secondary_button(palette, t(locale, "Kapat", "Close"))
-                                .min_size(egui::vec2(64.0, 26.0)),
-                        )
-                        .clicked()
-                    {
-                        close = true;
-                    }
-                });
-            });
-            ui.add_space(6.0);
-            paint_hairline(ui, palette.border_subtle);
-            ui.add_space(8.0);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(
-                    &mut session.printing.settings.enabled,
-                    t(
-                        locale,
-                        "Uzaktan yazdırmayı etkinleştir",
-                        "Enable Remote Printing",
-                    ),
-                );
-                ui.checkbox(
-                    &mut session.printing.settings.scale_to_fit,
-                    t(
-                        locale,
-                        "Sayfaya sığdır (ScalePrintOutput)",
-                        "Scale to fit page",
-                    ),
-                );
-                ui.checkbox(
-                    &mut session.printing.settings.auto_print,
-                    t(locale, "Otomatik yazdır", "Auto-print"),
-                );
-            });
-            ui.add_space(8.0);
-
-            let mut print_id = None;
-            let mut cancel_id = None;
-            if session.printing.jobs.is_empty() {
-                ui.label(
-                    egui::RichText::new(t(
-                        locale,
-                        "Henüz uzaktan yazdırma işi alınmadı.",
-                        "No remote print jobs received yet.",
-                    ))
-                    .size(12.5)
-                    .color(palette.text_muted),
-                );
-            } else {
-                for job in &session.printing.jobs {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "#{} {} [{} • {} B] — {:?}",
-                                job.id, job.document_name, job.format, job.size_bytes, job.status
-                            ))
-                            .size(12.0),
-                        );
-                        if job.status == PrintJobStatus::Ready {
-                            if ui.button(t(locale, "Yazdır", "Print")).clicked() {
-                                print_id = Some(job.id);
-                            }
-                            if ui.button(t(locale, "İptal", "Cancel")).clicked() {
-                                cancel_id = Some(job.id);
-                            }
-                        }
-                    });
-                }
-            }
-            if let Some(id) = print_id {
-                session.printing.print_job(id);
-            }
-            if let Some(id) = cancel_id {
-                session.printing.cancel_job(id);
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        secondary_button(
-                            palette,
-                            t(locale, "Yazdırma Klasörünü Aç", "Open Print Spool Folder"),
-                        )
-                        .min_size(egui::vec2(0.0, 28.0)),
-                    )
-                    .clicked()
-                {
-                    let _ = open_folder_in_os(&session.printing.settings.spool_dir);
-                }
-                if ui
-                    .add(
-                        secondary_button(palette, t(locale, "Test İşi Ekle", "Queue Test Job"))
-                            .min_size(egui::vec2(0.0, 28.0)),
-                    )
-                    .clicked()
-                {
-                    let body = format!(
-                        "RustVNC Remote Printing Test\nSession: {}\n",
-                        session.display_title()
-                    );
-                    let _ = session
-                        .printing
-                        .enqueue_document("rustvnc_test_page.txt", body.as_bytes());
-                }
-            });
-        },
-    );
-    if close || escape {
-        session.print_panel_open = false;
     }
 }
 

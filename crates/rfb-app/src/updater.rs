@@ -6,6 +6,7 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "windows")]
 use std::process::Command;
 use std::time::Duration;
 
@@ -599,29 +600,7 @@ pub fn open_release_url(url: &str) -> Result<(), String> {
     if !is_trusted_release_url(url) {
         return Err(format!("refusing to open untrusted URL '{url}'"));
     }
-
-    #[cfg(target_os = "windows")]
-    {
-        Command::new("rundll32.exe")
-            .args(["url.dll,FileProtocolHandler", url])
-            .spawn()
-            .map_err(|err| format!("failed to open browser: {err}"))?;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("open")
-            .arg(url)
-            .spawn()
-            .map_err(|err| format!("failed to open browser: {err}"))?;
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        Command::new("xdg-open")
-            .arg(url)
-            .spawn()
-            .map_err(|err| format!("failed to open browser: {err}"))?;
-    }
-    Ok(())
+    crate::desktop::open_url_in_browser(url)
 }
 
 /// Formats a byte count into a human-readable string (`B`, `KB`, `MB`).

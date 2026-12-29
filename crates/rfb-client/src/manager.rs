@@ -1,7 +1,7 @@
 //! `rfb-ipc` UI <-> Core bridge translating [`UiCommand`]s into active RFB sessions and
 //! projecting [`SessionEvent`]s into [`CoreEvent`]s on the shared [`EventBus`] (P4.1.1).
 
-use rfb_core::{FileTransferOp, TextChatPayload};
+use rfb_core::{FileTransferOp, TextChatPayload, ft_param};
 use rfb_decode::QualityMode;
 use rfb_ipc::{CoreEvent, CoreStatsSnapshot, EventBus, UiCommand};
 
@@ -59,8 +59,9 @@ pub fn ui_command_to_session_input(cmd: &UiCommand) -> Option<(u64, SessionInput
         UiCommand::ListRemoteDir { session_id, path } => Some((
             *session_id,
             SessionInput::SendFileTransfer {
-                op: FileTransferOp::ListDirRequest,
-                flags: 0,
+                op: FileTransferOp::DirContentRequest,
+                param: ft_param::R_DIR_CONTENT,
+                size: 0,
                 payload: path.as_bytes().to_vec(),
             },
         )),
@@ -103,20 +104,17 @@ pub fn emit_session_event_on_bus(bus: &EventBus, session_id: u64, event: &Sessio
             text: text.clone(),
         }),
         SessionEvent::FileTransferReceived {
-            op: FileTransferOp::ListDirResponse,
+            op: FileTransferOp::DirPacket,
+            param: ft_param::A_DIRECTORY,
             payload,
             ..
-        } => {
-            if let Ok(entries) = rfb_core::RemoteFileEntry::decode_list(payload) {
-                Some(CoreEvent::RemoteDirListed {
-                    session_id,
-                    path: String::new(),
-                    entries,
-                })
-            } else {
-                None
+        } => rfb_core::file_transfer::decode_win32_find_data(payload).map(|entry| {
+            CoreEvent::RemoteDirListed {
+                session_id,
+                path: String::new(),
+                entries: vec![entry],
             }
-        }
+        }),
         SessionEvent::ServerRedirect {
             host,
             port,

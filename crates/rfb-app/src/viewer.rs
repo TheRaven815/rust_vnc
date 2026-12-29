@@ -10,7 +10,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, mpsc as std_mpsc};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rfb_client::{
@@ -66,16 +66,15 @@ use crate::annotation::AnnotationState;
 use crate::audio::AudioEngine;
 use crate::clipboard::{ClipboardRecipientInfo, LocalClipboard, select_clipboard_recipient};
 use crate::dialogs::{
-    AuthDialogAction, AuthDialogState, UpdateDialogAction, UpdateDialogState,
+    AuthDialogAction, AuthDialogState, ConnectingEntry, UpdateDialogAction, UpdateDialogState,
     VaultUnlockDialogAction, VaultUnlockDialogState, VaultUnlockPurpose, clear_password_edit_state,
-    render_auth_dialog, render_connecting_modal, render_security_prompt_modal,
+    render_auth_dialog, render_connecting_modal, render_security_prompt_modal_with_queue,
     render_update_dialog, render_vault_unlock_dialog,
 };
 use crate::file_manager::FileManagerState;
 use crate::i18n::{Locale, TextKey, t, tr};
 use crate::inbound_ui::{InboundServerState, render_inbound_approval_modal};
 use crate::input::{KeyboardState, extended_mouse_button_bit, mouse_button_bit, scroll_delta_bits};
-use crate::printing::RemotePrintManager;
 use crate::recorder::RecorderConfig;
 use crate::session_state::{
     ChatMessage, MonitorSelection, PendingRedirect, ReconnectState, ScalingMode, SessionTab,
@@ -727,6 +726,7 @@ struct FbTexture {
     texture: wgpu::Texture,
     id: egui::TextureId,
     size: (u16, u16),
+    generation: u64,
 }
 
 struct WindowSurface {
@@ -854,49 +854,47 @@ impl WindowSurface {
     ) -> Option<(egui::TextureId, u16, u16)> {
         let mut recreate = None;
         let mut uploads: Vec<(rfb_core::Rect, Vec<u8>)> = Vec::new();
-        let mut fb_size = (0u16, 0u16);
+        let mut new_gen = 0u64;
 
-        let cur_size = self.fb_textures.get(&session_id).map(|t| t.size);
+        let (cur_size, since_gen) = self
+            .fb_textures
+            .get(&session_id)
+            .map_or((None, 0), |t| (Some(t.size), t.generation));
 
-        // If detached/multi-surface window needs initial texture upload even when dirty was
-        // consumed by another window, snapshot full frame when texture is missing.
-        if cur_size.is_none() {
-            if let Some((w, h, rgba)) = fb.snapshot_rgba()
-                && w > 0
-                && h > 0
-            {
-                recreate = Some((w, h, rgba));
-                fb_size = (w, h);
+        let _ = fb.sync_since(since_gen, |w, h, _order, pixels, dirty_opt, generation| {
+            new_gen = generation;
+            if w == 0 || h == 0 {
+                return;
             }
-        } else {
-            let _ = fb.consume_dirty(|w, h, _order, pixels, dirty| {
-                fb_size = (w, h);
-                if cur_size != Some((w, h)) {
-                    recreate = Some((w, h, pixels.to_vec()));
-                    return;
+            if cur_size != Some((w, h)) {
+                recreate = Some((w, h, pixels.to_vec()));
+                return;
+            }
+            let Some(dirty) = dirty_opt else {
+                uploads.push((rfb_core::Rect::new(0, 0, w, h), pixels.to_vec()));
+                return;
+            };
+            if dirty.is_empty() {
+                return;
+            }
+            let stride = usize::from(w) * 4;
+            for &r in dirty.rects() {
+                if r.is_empty() {
+                    continue;
                 }
-                if dirty.is_empty() {
-                    return;
-                }
-                let stride = usize::from(w) * 4;
-                for &r in dirty.rects() {
-                    if r.is_empty() {
-                        continue;
+                let rw = usize::from(r.width) * 4;
+                let rh = usize::from(r.height);
+                let mut patch = Vec::with_capacity(rw * rh);
+                for row in 0..rh {
+                    let start = (usize::from(r.y) + row) * stride + usize::from(r.x) * 4;
+                    let end = start + rw;
+                    if end <= pixels.len() {
+                        patch.extend_from_slice(&pixels[start..end]);
                     }
-                    let rw = usize::from(r.width) * 4;
-                    let rh = usize::from(r.height);
-                    let mut patch = Vec::with_capacity(rw * rh);
-                    for row in 0..rh {
-                        let start = (usize::from(r.y) + row) * stride + usize::from(r.x) * 4;
-                        let end = start + rw;
-                        if end <= pixels.len() {
-                            patch.extend_from_slice(&pixels[start..end]);
-                        }
-                    }
-                    uploads.push((r, patch));
                 }
-            });
-        }
+                uploads.push((r, patch));
+            }
+        });
 
         if let Some((w, h, full_pixels)) = recreate {
             if w > 0 && h > 0 {
@@ -946,12 +944,13 @@ impl WindowSurface {
                         texture,
                         id,
                         size: (w, h),
+                        generation: new_gen,
                     },
                 ) {
                     self.egui_renderer.free_texture(&old.id);
                 }
             }
-        } else if let Some(fb_tex) = self.fb_textures.get(&session_id) {
+        } else if let Some(fb_tex) = self.fb_textures.get_mut(&session_id) {
             for (r, patch) in uploads {
                 queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
@@ -977,9 +976,11 @@ impl WindowSurface {
                     },
                 );
             }
+            if new_gen != 0 {
+                fb_tex.generation = new_gen;
+            }
         }
 
-        let _ = fb_size;
         self.fb_textures
             .get(&session_id)
             .map(|t| (t.id, t.size.0, t.size.1))
@@ -1004,15 +1005,21 @@ impl WindowSurface {
     }
 }
 
+/// Maximum time a background handshake waits for the user to answer a security prompt.
+const SECURITY_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Pending interactive TOFU / MITM / Unencrypted security dialog awaiting user choice.
 struct PendingSecurityPrompt {
+    attempt_id: u64,
     prompt: VerificationPrompt,
-    reply: std_mpsc::SyncSender<TrustDecision>,
+    reply: tokio::sync::oneshot::Sender<TrustDecision>,
+    deadline: Instant,
 }
 
 /// In-flight connection task metadata.
 struct ConnectingTask {
-    session_id: u64,
+    attempt_id: u64,
+    replace_session_id: Option<u64>,
     target: String,
     stage: ConnectStage,
     cancel: CancellationToken,
@@ -1054,16 +1061,18 @@ enum PendingVaultAction {
 /// Custom events pushed from background async tasks to the `winit` event loop.
 enum UserEvent {
     ConnectStageChanged {
-        session_id: u64,
+        attempt_id: u64,
         stage: ConnectStage,
     },
     ConnectSucceeded {
+        attempt_id: u64,
         session_id: u64,
         opts: LaunchOptions,
         handle: SessionHandle,
         replace_session_id: Option<u64>,
     },
     ConnectFailed {
+        attempt_id: u64,
         session_id: u64,
         opts: LaunchOptions,
         reason: CloseReason,
@@ -1071,8 +1080,10 @@ enum UserEvent {
         replace_session_id: Option<u64>,
     },
     SecurityPrompt {
+        attempt_id: u64,
         prompt: VerificationPrompt,
-        reply: std_mpsc::SyncSender<TrustDecision>,
+        reply: tokio::sync::oneshot::Sender<TrustDecision>,
+        deadline: Instant,
     },
     VaultOpFinished {
         generation: u64,
@@ -1080,7 +1091,11 @@ enum UserEvent {
         result: VaultOpResult,
     },
     ReverseListening(String),
-    ReverseStopped(Option<String>),
+    ReverseStopped {
+        attempt_id: u64,
+        accepted: bool,
+        error: Option<String>,
+    },
     MdnsFinished(Result<Vec<DiscoveredServer>, String>),
     UpdateCheckFinished {
         silent: bool,
@@ -1101,26 +1116,58 @@ enum UserEvent {
     SystemKey(GrabbedKey),
 }
 
-/// Bridges `rfb-crypto`'s synchronous [`VerificationCallback`] to the `egui` modal dialog.
+/// Bridges `rfb-crypto`'s synchronous [`VerificationCallback`] to the `egui` modal queue
+/// with cancellation and timeout so worker threads never stay blocked indefinitely.
 #[derive(Debug)]
 struct GuiVerificationCallback {
     proxy: EventLoopProxy<UserEvent>,
+    rt_handle: RuntimeHandle,
+    attempt_id: u64,
+    cancel: CancellationToken,
+    timeout: Duration,
+}
+
+fn wait_for_security_decision(
+    rt_handle: &RuntimeHandle,
+    rx: tokio::sync::oneshot::Receiver<TrustDecision>,
+    cancel: CancellationToken,
+    timeout: Duration,
+) -> TrustDecision {
+    let fut = async move {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => TrustDecision::Reject,
+            res = rx => res.unwrap_or(TrustDecision::Reject),
+            () = tokio::time::sleep(timeout) => TrustDecision::Reject,
+        }
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::block_in_place(|| rt_handle.block_on(fut))
+    } else {
+        rt_handle.block_on(fut)
+    }
 }
 
 impl VerificationCallback for GuiVerificationCallback {
     fn verify(&self, prompt: &VerificationPrompt) -> TrustDecision {
-        let (tx, rx) = std_mpsc::sync_channel(1);
+        if self.cancel.is_cancelled() {
+            return TrustDecision::Reject;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let deadline = Instant::now() + self.timeout;
         if self
             .proxy
             .send_event(UserEvent::SecurityPrompt {
+                attempt_id: self.attempt_id,
                 prompt: prompt.clone(),
                 reply: tx,
+                deadline,
             })
             .is_err()
         {
             return TrustDecision::Reject;
         }
-        tokio::task::block_in_place(|| rx.recv().unwrap_or(TrustDecision::Reject))
+        wait_for_security_decision(&self.rt_handle, rx, self.cancel.clone(), self.timeout)
     }
 }
 
@@ -1270,13 +1317,15 @@ pub fn run_app_window(
         show_password: false,
         last_error: None,
         info_note: None,
-        connecting: None,
+        connecting: Vec::new(),
+        next_connect_attempt_id: 1,
         auth_dialog: None,
         auth_dialog_opts: None,
         auth_dialog_replace_session_id: None,
         listening_cancel: None,
         listening_addr: None,
-        pending_prompt: None,
+        reverse_connect_attempt_id: None,
+        pending_prompts: VecDeque::new(),
         next_session_id: 1,
         sessions: Vec::new(),
         active_tab: MainTab::AddressBook,
@@ -1437,13 +1486,15 @@ struct ViewerApp {
     show_password: bool,
     last_error: Option<String>,
     info_note: Option<String>,
-    connecting: Option<ConnectingTask>,
+    connecting: Vec<ConnectingTask>,
+    next_connect_attempt_id: u64,
     auth_dialog: Option<AuthDialogState>,
     auth_dialog_opts: Option<LaunchOptions>,
     auth_dialog_replace_session_id: Option<u64>,
     listening_cancel: Option<CancellationToken>,
     listening_addr: Option<String>,
-    pending_prompt: Option<PendingSecurityPrompt>,
+    reverse_connect_attempt_id: Option<u64>,
+    pending_prompts: VecDeque<PendingSecurityPrompt>,
     next_session_id: u64,
     sessions: Vec<SessionTab>,
     active_tab: MainTab,
@@ -1637,11 +1688,15 @@ impl ViewerApp {
         self.save_main_window_placement();
         self.inbound_server.stop(&self.rt_handle);
         self.tray = None;
-        if let Some(conn) = self.connecting.take() {
+        for conn in self.connecting.drain(..) {
             conn.cancel.cancel();
         }
         if let Some(cancel) = self.listening_cancel.take() {
             cancel.cancel();
+        }
+        self.reverse_connect_attempt_id = None;
+        for pending in self.pending_prompts.drain(..) {
+            let _ = pending.reply.send(TrustDecision::Reject);
         }
         let mut tasks = Vec::new();
         for mut s in self.sessions.drain(..) {
@@ -1942,6 +1997,72 @@ impl ViewerApp {
         self.start_connect(opts, None, false);
     }
 
+    fn alloc_connect_attempt_id(&mut self) -> u64 {
+        let id = self.next_connect_attempt_id;
+        self.next_connect_attempt_id = self.next_connect_attempt_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn is_attempt_active(&self, attempt_id: u64) -> bool {
+        self.connecting.iter().any(|c| c.attempt_id == attempt_id)
+            || self.reverse_connect_attempt_id == Some(attempt_id)
+    }
+
+    fn take_active_attempt(&mut self, attempt_id: u64) -> bool {
+        if let Some(pos) = self
+            .connecting
+            .iter()
+            .position(|c| c.attempt_id == attempt_id)
+        {
+            self.connecting.remove(pos);
+            return true;
+        }
+        if self.reverse_connect_attempt_id == Some(attempt_id) {
+            self.reverse_connect_attempt_id = None;
+            return true;
+        }
+        false
+    }
+
+    fn dismiss_prompts_for_attempt(&mut self, attempt_id: u64) {
+        let mut kept = VecDeque::with_capacity(self.pending_prompts.len());
+        while let Some(pending) = self.pending_prompts.pop_front() {
+            if pending.attempt_id == attempt_id {
+                let _ = pending.reply.send(TrustDecision::Reject);
+            } else {
+                kept.push_back(pending);
+            }
+        }
+        self.pending_prompts = kept;
+    }
+
+    fn prune_expired_prompts(&mut self) -> bool {
+        let now = Instant::now();
+        let before = self.pending_prompts.len();
+        let mut kept = VecDeque::with_capacity(before);
+        while let Some(pending) = self.pending_prompts.pop_front() {
+            if pending.reply.is_closed() || now >= pending.deadline {
+                let _ = pending.reply.send(TrustDecision::Reject);
+            } else {
+                kept.push_back(pending);
+            }
+        }
+        self.pending_prompts = kept;
+        self.pending_prompts.len() != before
+    }
+
+    fn cancel_connect_attempt(&mut self, attempt_id: u64) {
+        if let Some(pos) = self
+            .connecting
+            .iter()
+            .position(|c| c.attempt_id == attempt_id)
+        {
+            let conn = self.connecting.remove(pos);
+            conn.cancel.cancel();
+        }
+        self.dismiss_prompts_for_attempt(attempt_id);
+    }
+
     #[allow(clippy::too_many_lines)]
     fn start_connect(
         &mut self,
@@ -1949,18 +2070,14 @@ impl ViewerApp {
         replace_session_id: Option<u64>,
         is_redirect: bool,
     ) {
-        if self.connecting.is_some() {
-            if replace_session_id.is_none() {
-                self.info_note = Some(format!(
-                    "{}: {}",
-                    t(
-                        self.locale,
-                        "Başka bir bağlantı kuruluyor, bu istek başlatılmadı",
-                        "Another connection is being opened, this request was not started",
-                    ),
-                    opts.target
-                ));
-            }
+        // Avoid launching two simultaneous reconnects for the exact same tab, while allowing
+        // independent connections to proceed concurrently.
+        if let Some(sid) = replace_session_id
+            && self
+                .connecting
+                .iter()
+                .any(|c| c.replace_session_id == Some(sid))
+        {
             return;
         }
         // If user entered a `rustvnc://` URI directly into the Direct Connection bar, parse it.
@@ -2023,6 +2140,7 @@ impl ViewerApp {
             }
         };
 
+        let attempt_id = self.alloc_connect_attempt_id();
         let session_id = replace_session_id.unwrap_or_else(|| {
             let id = self.next_session_id;
             self.next_session_id += 1;
@@ -2032,6 +2150,9 @@ impl ViewerApp {
         self.last_error = prefill_warning;
         self.info_note = None;
 
+        let cancel = CancellationToken::new();
+        let cancel_bg = cancel.clone();
+
         let mut cfg = SessionConfig::new(target.clone());
         cfg.username = (!opts.username.trim().is_empty()).then(|| opts.username.trim().to_owned());
         cfg.password = (!opts.password.is_empty()).then(|| opts.password.clone());
@@ -2040,6 +2161,10 @@ impl ViewerApp {
             Arc::new(SqliteTrustStore::new(Arc::clone(&self.store))),
             Arc::new(GuiVerificationCallback {
                 proxy: self.proxy.clone(),
+                rt_handle: self.rt_handle.clone(),
+                attempt_id,
+                cancel: cancel.clone(),
+                timeout: SECURITY_PROMPT_TIMEOUT,
             }),
         );
         cfg.proxy = proxy_cfg;
@@ -2049,10 +2174,9 @@ impl ViewerApp {
         cfg.quality_mode = opts.quality_mode;
         cfg.output_order = OutputPixelOrder::Rgba8;
 
-        let cancel = CancellationToken::new();
-        let cancel_bg = cancel.clone();
-        self.connecting = Some(ConnectingTask {
-            session_id,
+        self.connecting.push(ConnectingTask {
+            attempt_id,
+            replace_session_id,
             target: target.clone(),
             stage: ConnectStage::ConnectingTcp,
             cancel,
@@ -2069,7 +2193,7 @@ impl ViewerApp {
         let cancel_msg = tr(self.locale, TextKey::ErrCancelledByUser).to_owned();
         self.rt_handle.spawn(async move {
             let _ = proxy.send_event(UserEvent::ConnectStageChanged {
-                session_id,
+                attempt_id,
                 stage: ConnectStage::Authenticating,
             });
             let _ = bus.emit(CoreEvent::SessionConnecting {
@@ -2081,6 +2205,7 @@ impl ViewerApp {
             let result = tokio::select! {
                 () = cancel_bg.cancelled() => {
                     let _ = proxy.send_event(UserEvent::ConnectFailed {
+                        attempt_id,
                         session_id,
                         opts,
                         reason: CloseReason::Cancelled,
@@ -2095,6 +2220,7 @@ impl ViewerApp {
             match result {
                 Ok(handle) => {
                     let _ = proxy.send_event(UserEvent::ConnectSucceeded {
+                        attempt_id,
                         session_id,
                         opts,
                         handle,
@@ -2104,6 +2230,7 @@ impl ViewerApp {
                 Err(err) => {
                     let reason = err.close_reason();
                     let _ = proxy.send_event(UserEvent::ConnectFailed {
+                        attempt_id,
                         session_id,
                         opts,
                         reason,
@@ -2117,10 +2244,14 @@ impl ViewerApp {
         self.request_redraw_all();
     }
 
+    #[allow(clippy::too_many_lines)]
     fn toggle_reverse_listen(&mut self) {
         if let Some(cancel) = self.listening_cancel.take() {
             cancel.cancel();
             self.listening_addr = None;
+            if let Some(attempt_id) = self.reverse_connect_attempt_id.take() {
+                self.dismiss_prompts_for_attempt(attempt_id);
+            }
             return;
         }
         let bind_addr = self.quick_form.listen_bind.trim().to_owned();
@@ -2128,6 +2259,12 @@ impl ViewerApp {
             self.last_error = Some(tr(self.locale, TextKey::ErrReverseBindEmpty).to_owned());
             return;
         }
+
+        let attempt_id = self.alloc_connect_attempt_id();
+        let cancel = CancellationToken::new();
+        let cancel_bg = cancel.clone();
+        self.listening_cancel = Some(cancel.clone());
+        self.reverse_connect_attempt_id = Some(attempt_id);
 
         let opts = self.quick_form.clone();
         let mut cfg = SessionConfig::new("reverse-vnc");
@@ -2138,6 +2275,10 @@ impl ViewerApp {
             Arc::new(SqliteTrustStore::new(Arc::clone(&self.store))),
             Arc::new(GuiVerificationCallback {
                 proxy: self.proxy.clone(),
+                rt_handle: self.rt_handle.clone(),
+                attempt_id,
+                cancel,
+                timeout: SECURITY_PROMPT_TIMEOUT,
             }),
         );
         cfg.shared = opts.shared;
@@ -2145,9 +2286,6 @@ impl ViewerApp {
         cfg.encodings = opts.encoding.to_encoding_list();
         cfg.output_order = OutputPixelOrder::Rgba8;
 
-        let cancel = CancellationToken::new();
-        let cancel_bg = cancel.clone();
-        self.listening_cancel = Some(cancel);
         let proxy = self.proxy.clone();
         let session_id = self.next_session_id;
         self.next_session_id += 1;
@@ -2163,9 +2301,11 @@ impl ViewerApp {
             {
                 Ok(l) => l,
                 Err(err) => {
-                    let _ = proxy.send_event(UserEvent::ReverseStopped(Some(format!(
-                        "{bind_err_prefix} ({bind_addr}): {err}"
-                    ))));
+                    let _ = proxy.send_event(UserEvent::ReverseStopped {
+                        attempt_id,
+                        accepted: false,
+                        error: Some(format!("{bind_err_prefix} ({bind_addr}): {err}")),
+                    });
                     return;
                 }
             };
@@ -2177,23 +2317,28 @@ impl ViewerApp {
             let inbound = match accepted {
                 Ok(conn) => conn,
                 Err(err) => {
-                    if cancel_bg.is_cancelled() {
-                        let _ = proxy.send_event(UserEvent::ReverseStopped(None));
-                    } else {
-                        let _ = proxy.send_event(UserEvent::ReverseStopped(Some(format!(
-                            "{accept_err_prefix}: {err}"
-                        ))));
-                    }
+                    let error =
+                        (!cancel_bg.is_cancelled()).then(|| format!("{accept_err_prefix}: {err}"));
+                    let _ = proxy.send_event(UserEvent::ReverseStopped {
+                        attempt_id,
+                        accepted: false,
+                        error,
+                    });
                     return;
                 }
             };
-            let _ = proxy.send_event(UserEvent::ReverseStopped(None));
+            let _ = proxy.send_event(UserEvent::ReverseStopped {
+                attempt_id,
+                accepted: true,
+                error: None,
+            });
             let mut opts_peer = opts;
             opts_peer.target = inbound.peer_addr.to_string();
             cfg.target = inbound.peer_addr.to_string();
             match rfb_client::connect_with_stream(inbound.stream, cfg).await {
                 Ok(handle) => {
                     let _ = proxy.send_event(UserEvent::ConnectSucceeded {
+                        attempt_id,
                         session_id,
                         opts: opts_peer,
                         handle,
@@ -2202,6 +2347,7 @@ impl ViewerApp {
                 }
                 Err(err) => {
                     let _ = proxy.send_event(UserEvent::ConnectFailed {
+                        attempt_id,
                         session_id,
                         opts: opts_peer,
                         reason: err.close_reason(),
@@ -2464,6 +2610,12 @@ impl ViewerApp {
                     session_pw,
                 },
             );
+            // Force every window displaying this session to upload the new framebuffer from scratch.
+            for surf in self.windows.values_mut() {
+                if let Some(fb_tex) = surf.fb_textures.get_mut(&existing_id) {
+                    fb_tex.generation = 0;
+                }
+            }
             self.sync_clipboard_for_focused_session();
             self.request_redraw_all();
             return;
@@ -2529,8 +2681,6 @@ impl ViewerApp {
             recorder: None,
             recorder_config: RecorderConfig::default(),
             pending_xvp_confirm: None,
-            printing: RemotePrintManager::default(),
-            print_panel_open: false,
             pending_redirect: None,
             thumbnail_saved: false,
             connected_at: Instant::now(),
@@ -2545,6 +2695,15 @@ impl ViewerApp {
 
     fn close_session(&mut self, session_id: u64) {
         self.local_clipboard.forget_session(session_id);
+        let cancel_attempts: Vec<u64> = self
+            .connecting
+            .iter()
+            .filter(|c| c.replace_session_id == Some(session_id))
+            .map(|c| c.attempt_id)
+            .collect();
+        for attempt_id in cancel_attempts {
+            self.cancel_connect_attempt(attempt_id);
+        }
         if let Some(idx) = self.sessions.iter().position(|s| s.id == session_id) {
             let mut s = self.sessions.remove(idx);
             if let Some(rec) = s.recorder.take() {
@@ -2650,6 +2809,10 @@ impl ViewerApp {
             self.request_redraw_all();
         }
 
+        if self.prune_expired_prompts() {
+            self.request_redraw_all();
+        }
+
         // 1. OS Clipboard sync for the single currently focused session
         if now.saturating_duration_since(self.last_clipboard_poll) >= Duration::from_millis(400) {
             self.last_clipboard_poll = now;
@@ -2697,7 +2860,10 @@ impl ViewerApp {
             // Check auto-reconnect backoff deadline
             if let Some(ref mut recon) = s.reconnect
                 && now >= recon.next_attempt_at
-                && self.connecting.is_none()
+                && !self
+                    .connecting
+                    .iter()
+                    .any(|c| c.replace_session_id == Some(s.id))
             {
                 let opts = LaunchOptions {
                     target: recon.target.clone(),
@@ -3011,11 +3177,13 @@ impl ViewerApp {
                     let _ = s.input_tx.send(SessionInput::KeyEvent { down, keysym });
                 }
             }
-            if self.connecting.is_some()
+            if self
+                .connecting
+                .iter()
+                .any(|c| c.replace_session_id == Some(session_id))
                 && let Some((host, port)) = actions.accept_redirect.clone()
             {
-                // Only one connection can be opened at a time: ask again instead of closing the
-                // old session without being able to reach the new server.
+                // This session already has a replacement connection in flight.
                 s.pending_redirect = Some(PendingRedirect {
                     host,
                     port,
@@ -3500,6 +3668,7 @@ impl ViewerApp {
 
     #[allow(clippy::too_many_lines)]
     fn render_window(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId) {
+        let _ = self.prune_expired_prompts();
         let Some(gpu) = self.gpu_shared.as_ref() else {
             return;
         };
@@ -3591,7 +3760,7 @@ impl ViewerApp {
         let mut settings_actions = SettingsActions::default();
         let mut about_actions = AboutActions::default();
         let mut session_actions: Option<(u64, SessionUiActions)> = None;
-        let mut cancel_connect = false;
+        let mut cancel_connect_attempt: Option<u64> = None;
         let mut security_decision = None;
         let mut auth_action = AuthDialogAction::None;
         let mut vault_unlock_action = VaultUnlockDialogAction::None;
@@ -3671,11 +3840,18 @@ impl ViewerApp {
                 }
 
                 // Modals rendered on top of Main Window
-                if let Some(ref conn) = self.connecting
-                    && self.pending_prompt.is_none()
-                {
-                    cancel_connect =
-                        render_connecting_modal(ctx, &conn.target, &conn.stage, locale, &palette);
+                if !self.connecting.is_empty() && self.pending_prompts.is_empty() {
+                    let entries: Vec<ConnectingEntry<'_>> = self
+                        .connecting
+                        .iter()
+                        .map(|conn| ConnectingEntry {
+                            attempt_id: conn.attempt_id,
+                            target: conn.target.as_str(),
+                            stage: &conn.stage,
+                        })
+                        .collect();
+                    cancel_connect_attempt =
+                        render_connecting_modal(ctx, &entries, locale, &palette);
                 }
                 if let Some(ref mut auth) = self.auth_dialog {
                     auth_action = render_auth_dialog(
@@ -3691,9 +3867,14 @@ impl ViewerApp {
                     vault_unlock_action =
                         render_vault_unlock_dialog(ctx, unlock_state, locale, &palette);
                 }
-                if let Some(ref pending) = self.pending_prompt {
-                    security_decision =
-                        render_security_prompt_modal(ctx, &pending.prompt, locale, &palette);
+                if let Some(pending) = self.pending_prompts.front() {
+                    security_decision = render_security_prompt_modal_with_queue(
+                        ctx,
+                        &pending.prompt,
+                        self.pending_prompts.len(),
+                        locale,
+                        &palette,
+                    );
                 }
                 if self.inbound_server.pending_approval_count() > 0 {
                     render_inbound_approval_modal(ctx, &mut self.inbound_server, locale, &palette);
@@ -3888,11 +4069,11 @@ impl ViewerApp {
         }
 
         // Dispatch post-frame UI actions cleanly
-        if cancel_connect && let Some(conn) = self.connecting.take() {
-            conn.cancel.cancel();
+        if let Some(attempt_id) = cancel_connect_attempt {
+            self.cancel_connect_attempt(attempt_id);
         }
         if let Some(decision) = security_decision
-            && let Some(pending) = self.pending_prompt.take()
+            && let Some(pending) = self.pending_prompts.pop_front()
         {
             let _ = pending.reply.send(decision);
         }
@@ -4519,32 +4700,47 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
     #[allow(clippy::too_many_lines)]
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::ConnectStageChanged { session_id, stage } => {
-                if let Some(ref mut conn) = self.connecting
-                    && conn.session_id == session_id
+            UserEvent::ConnectStageChanged { attempt_id, stage } => {
+                if let Some(conn) = self
+                    .connecting
+                    .iter_mut()
+                    .find(|c| c.attempt_id == attempt_id)
                 {
                     conn.stage = stage;
                 }
             }
             UserEvent::ConnectSucceeded {
+                attempt_id,
                 session_id,
                 opts,
                 handle,
                 replace_session_id,
             } => {
-                self.connecting = None;
-                self.pending_prompt = None;
+                self.dismiss_prompts_for_attempt(attempt_id);
+                if !self.take_active_attempt(attempt_id) {
+                    // Late success from a cancelled attempt: close cleanly without touching
+                    // any newer active connection.
+                    handle.cancel.cancel();
+                    let _ = handle.input_tx.send(SessionInput::Disconnect);
+                    handle.task.abort();
+                    return;
+                }
                 self.attach_session(session_id, opts, handle, replace_session_id);
             }
             UserEvent::ConnectFailed {
+                attempt_id,
                 session_id,
                 opts,
                 reason,
                 detail,
                 replace_session_id,
             } => {
-                self.connecting = None;
-                self.pending_prompt = None;
+                self.dismiss_prompts_for_attempt(attempt_id);
+                if !self.take_active_attempt(attempt_id) {
+                    // Late failure from a cancelled attempt: ignore completely so newer
+                    // attempts and their modals are never disturbed.
+                    return;
+                }
                 let _ = self.bus.emit(CoreEvent::SessionClosed {
                     session_id,
                     reason,
@@ -4585,8 +4781,22 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                     self.last_error = Some(format!("{reason}: {detail}"));
                 }
             }
-            UserEvent::SecurityPrompt { prompt, reply } => {
-                self.pending_prompt = Some(PendingSecurityPrompt { prompt, reply });
+            UserEvent::SecurityPrompt {
+                attempt_id,
+                prompt,
+                reply,
+                deadline,
+            } => {
+                if self.is_attempt_active(attempt_id) && Instant::now() < deadline {
+                    self.pending_prompts.push_back(PendingSecurityPrompt {
+                        attempt_id,
+                        prompt,
+                        reply,
+                        deadline,
+                    });
+                } else {
+                    let _ = reply.send(TrustDecision::Reject);
+                }
             }
             UserEvent::VaultOpFinished {
                 generation,
@@ -4682,10 +4892,18 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
             UserEvent::ReverseListening(addr) => {
                 self.listening_addr = Some(addr);
             }
-            UserEvent::ReverseStopped(err) => {
+            UserEvent::ReverseStopped {
+                attempt_id,
+                accepted,
+                error,
+            } => {
                 self.listening_addr = None;
                 self.listening_cancel = None;
-                if let Some(e) = err {
+                if !accepted && self.reverse_connect_attempt_id == Some(attempt_id) {
+                    self.reverse_connect_attempt_id = None;
+                    self.dismiss_prompts_for_attempt(attempt_id);
+                }
+                if let Some(e) = error {
                     self.last_error = Some(e);
                 }
             }
@@ -4923,9 +5141,19 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                                 }
                             }
                         }
-                        SessionEvent::FileTransferReceived { op, payload, .. } => {
-                            s.file_manager.remote_supported = true;
-                            s.file_manager.on_server_packet(op, &payload);
+                        SessionEvent::FileTransferReceived {
+                            op,
+                            param,
+                            size,
+                            payload,
+                        } => {
+                            if op != rfb_core::FileTransferOp::FileTransferAccess {
+                                s.file_manager.remote_supported = true;
+                            }
+                            s.file_manager.on_server_packet(op, param, size, &payload);
+                            if let Some(refresh) = s.file_manager.take_pending_refresh() {
+                                let _ = s.input_tx.send(refresh);
+                            }
                         }
                         SessionEvent::Closed { reason, detail } => {
                             s.closed_reason = Some(reason);
@@ -5046,7 +5274,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
         self.process_pending_window_ops(event_loop);
         self.sync_keyboard_focus();
 
-        let animating = self.connecting.is_some()
+        let animating = !self.connecting.is_empty()
             || self.mdns_scanning
             || self.update_checking
             || self.vault_op_in_flight.is_some()
@@ -5071,6 +5299,9 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
             || self.placement_dirty_at.is_some())
         .then(|| now + Duration::from_millis(200));
         if let Some(deadline) = self.credentials.auto_lock_deadline() {
+            wake_at = Some(wake_at.map_or(deadline, |other| other.min(deadline)));
+        }
+        if let Some(deadline) = self.pending_prompts.iter().map(|p| p.deadline).min() {
             wake_at = Some(wake_at.map_or(deadline, |other| other.min(deadline)));
         }
         if animating {
@@ -5588,8 +5819,6 @@ mod icon_tests {
             recorder: None,
             recorder_config: RecorderConfig::default(),
             pending_xvp_confirm: None,
-            printing: RemotePrintManager::default(),
-            print_panel_open: false,
             pending_redirect: None,
             thumbnail_saved: false,
             connected_at: Instant::now(),
@@ -6344,5 +6573,59 @@ mod icon_tests {
         let summary = format_migration_report(Locale::En, &report);
         assert!(summary.contains('2'));
         assert!(summary.contains("alice@srv.lan:5900"));
+    }
+
+    #[test]
+    fn security_prompt_wait_handles_reply_cancel_timeout_and_drop() -> std::io::Result<()> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+
+        // 1. Immediate reply
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(TrustDecision::AcceptAndTrust);
+        let res = wait_for_security_decision(
+            rt.handle(),
+            rx,
+            CancellationToken::new(),
+            Duration::from_secs(5),
+        );
+        assert_eq!(res, TrustDecision::AcceptAndTrust);
+
+        // 2. Cancellation wakes immediately and rejects
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        rt.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cancel_trigger.cancel();
+        });
+        let start = Instant::now();
+        let res = wait_for_security_decision(rt.handle(), rx, cancel, Duration::from_secs(10));
+        assert_eq!(res, TrustDecision::Reject);
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        // 3. Timeout expires and rejects
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        let res = wait_for_security_decision(
+            rt.handle(),
+            rx,
+            CancellationToken::new(),
+            Duration::from_millis(30),
+        );
+        assert_eq!(res, TrustDecision::Reject);
+
+        // 4. Dropped sender rejects immediately
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        drop(tx);
+        let res = wait_for_security_decision(
+            rt.handle(),
+            rx,
+            CancellationToken::new(),
+            Duration::from_secs(5),
+        );
+        assert_eq!(res, TrustDecision::Reject);
+        Ok(())
     }
 }

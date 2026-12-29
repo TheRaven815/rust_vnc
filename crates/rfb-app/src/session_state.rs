@@ -19,7 +19,6 @@ use crate::annotation::AnnotationState;
 use crate::audio::AudioEngine;
 use crate::file_manager::FileManagerState;
 use crate::input::{KeyboardState, TranslatedKey};
-use crate::printing::RemotePrintManager;
 use crate::recorder::{RecorderConfig, ScreenRecorder};
 use crate::viewer::{CursorMode, EncodingPreset};
 
@@ -529,10 +528,6 @@ pub struct SessionTab {
     pub recorder_config: RecorderConfig,
     /// Pending confirmation modal for `xvp (250)` power action.
     pub pending_xvp_confirm: Option<XvpCode>,
-    /// Remote printing queue & settings (`EnableRemotePrinting` / `ScalePrintOutput`).
-    pub printing: RemotePrintManager,
-    /// Whether the Remote Print Queue modal is open.
-    pub print_panel_open: bool,
     /// Pending server-initiated `ClientRedirect (-311)` prompt awaiting user approval.
     pub pending_redirect: Option<PendingRedirect>,
     /// Whether we already saved a fresh thumbnail to SQLite for this session.

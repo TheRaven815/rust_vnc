@@ -422,14 +422,29 @@ fn paint_modal_badge(
 /// Renders a sleek, compact Connection Progress modal with staged handshake feedback (P4.1.3).
 /// Returns `true` if the user clicked Cancel or pressed `Escape`.
 #[allow(clippy::too_many_lines)]
+/// Summary of one in-flight connection attempt displayed by [`render_connecting_modal`].
+#[derive(Debug, Clone, Copy)]
+pub struct ConnectingEntry<'a> {
+    /// Unique identifier for this connection attempt.
+    pub attempt_id: u64,
+    /// Target endpoint string (`host:port`).
+    pub target: &'a str,
+    /// Current handshake stage.
+    pub stage: &'a ConnectStage,
+}
+
+/// Renders the connecting progress modal for one or more concurrent connection attempts.
+///
+/// Returns `Some(attempt_id)` if the user cancelled a specific connection attempt.
+#[allow(clippy::too_many_lines)]
 pub fn render_connecting_modal(
     ctx: &egui::Context,
-    target: &str,
-    stage: &ConnectStage,
+    entries: &[ConnectingEntry<'_>],
     locale: Locale,
     palette: &AppPalette,
-) -> bool {
-    let (step_idx, stage_text, target_progress) = match stage {
+) -> Option<u64> {
+    let primary = entries.first()?;
+    let (step_idx, stage_text, target_progress) = match primary.stage {
         ConnectStage::ConnectingTcp => (
             1_u8,
             t(
@@ -469,20 +484,20 @@ pub fn render_connecting_modal(
     };
 
     let progress = ctx.animate_value_with_time(
-        egui::Id::unique("connect_modal_progress"),
+        egui::Id::unique(("connect_modal_progress", primary.attempt_id)),
         target_progress,
         0.20,
     );
     ctx.request_repaint();
 
-    let (clicked_cancel, escape) = show_compact_modal(
+    let (mut cancelled_id, escape) = show_compact_modal(
         ctx,
         "connecting_modal",
         356.0,
         egui::Stroke::new(1.0_f32, palette.card_stroke),
         palette,
         |ui| {
-            let mut cancel = false;
+            let mut cancel_id = None;
 
             // Compact header: spinner + title on left, step badge on right
             ui.horizontal(|ui| {
@@ -501,6 +516,14 @@ pub fn render_connecting_modal(
                         palette.accent_soft_text,
                         &format!("{step_idx}/4"),
                     );
+                    if entries.len() > 1 {
+                        badge_pill(
+                            ui,
+                            palette.input_bg,
+                            palette.text_secondary,
+                            &format!("+{}", entries.len() - 1),
+                        );
+                    }
                 });
             });
 
@@ -523,7 +546,7 @@ pub fn render_connecting_modal(
                         }
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(target)
+                                egui::RichText::new(primary.target)
                                     .size(13.5)
                                     .strong()
                                     .monospace()
@@ -580,6 +603,46 @@ pub fn render_connecting_modal(
                     .color(palette.text_secondary),
             );
 
+            if entries.len() > 1 {
+                ui.add_space(10.0);
+                paint_hairline(ui, palette.border_subtle);
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(t(
+                        locale,
+                        "Diğer aktif bağlantılar",
+                        "Other active connections",
+                    ))
+                    .size(11.5)
+                    .color(palette.text_muted),
+                );
+                ui.add_space(4.0);
+                for other in &entries[1..] {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(other.target)
+                                    .size(12.0)
+                                    .monospace()
+                                    .color(palette.text_secondary),
+                            )
+                            .truncate(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    secondary_button(palette, t(locale, "İptal", "Cancel"))
+                                        .min_size(egui::vec2(62.0, 22.0)),
+                                )
+                                .clicked()
+                            {
+                                cancel_id = Some(other.attempt_id);
+                            }
+                        });
+                    });
+                }
+            }
+
             ui.add_space(12.0);
             paint_hairline(ui, palette.border_subtle);
             ui.add_space(10.0);
@@ -607,16 +670,19 @@ pub fn render_connecting_modal(
                         )
                         .clicked()
                     {
-                        cancel = true;
+                        cancel_id = Some(primary.attempt_id);
                     }
                 });
             });
 
-            cancel
+            cancel_id
         },
     );
 
-    clicked_cancel || escape
+    if cancelled_id.is_none() && escape {
+        cancelled_id = Some(primary.attempt_id);
+    }
+    cancelled_id
 }
 
 /// Renders the compact interactive Username / Password authentication modal (P4.1.3).
@@ -1054,10 +1120,22 @@ pub fn render_vault_unlock_dialog(
 
 /// Renders the compact localized `SecVerifier` Host Signature / MITM / Unencrypted
 /// confirmation modal (P4.1.3).
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub fn render_security_prompt_modal(
     ctx: &egui::Context,
     prompt: &VerificationPrompt,
+    locale: Locale,
+    palette: &AppPalette,
+) -> Option<TrustDecision> {
+    render_security_prompt_modal_with_queue(ctx, prompt, 1, locale, palette)
+}
+
+/// Renders the security prompt modal along with a queue badge when `pending_count > 1`.
+#[allow(clippy::too_many_lines)]
+pub fn render_security_prompt_modal_with_queue(
+    ctx: &egui::Context,
+    prompt: &VerificationPrompt,
+    pending_count: usize,
     locale: Locale,
     palette: &AppPalette,
 ) -> Option<TrustDecision> {
@@ -1079,54 +1157,76 @@ pub fn render_security_prompt_modal(
         452.0,
         border_stroke,
         palette,
-        |ui| match prompt {
-            VerificationPrompt::FirstUse {
-                host,
-                kind,
-                fingerprint,
-            } => render_first_use_body(ui, ctx, host, *kind, fingerprint, locale, palette),
-            VerificationPrompt::IdentityChanged {
-                host,
-                kind,
-                expected_hex,
-                observed,
-            } => render_identity_changed_body(
-                ui,
-                ctx,
-                host,
-                *kind,
-                expected_hex,
-                observed,
-                locale,
-                palette,
-            ),
-            VerificationPrompt::IdentityKindChanged {
-                host,
-                known_kind,
-                known_hex,
-                observed_kind,
-                observed,
-            } => render_identity_kind_changed_body(
-                ui,
-                ctx,
-                &IdentityKindChangedInfo {
+        |ui| {
+            if pending_count > 1 {
+                ui.horizontal(|ui| {
+                    badge_pill(
+                        ui,
+                        palette.accent_soft,
+                        palette.accent_soft_text,
+                        &format!("1 / {pending_count}"),
+                    );
+                    ui.label(
+                        egui::RichText::new(t(
+                            locale,
+                            "Bekleyen ek güvenlik onayları var",
+                            "Additional security prompts queued",
+                        ))
+                        .size(11.5)
+                        .color(palette.text_muted),
+                    );
+                });
+                ui.add_space(6.0);
+            }
+            match prompt {
+                VerificationPrompt::FirstUse {
                     host,
-                    known_kind: *known_kind,
-                    known_hex,
-                    observed_kind: *observed_kind,
+                    kind,
+                    fingerprint,
+                } => render_first_use_body(ui, ctx, host, *kind, fingerprint, locale, palette),
+                VerificationPrompt::IdentityChanged {
+                    host,
+                    kind,
+                    expected_hex,
                     observed,
-                },
-                locale,
-                palette,
-            ),
-            VerificationPrompt::UnencryptedConnection {
-                host,
-                security_type,
-            } => render_unencrypted_body(ui, host, *security_type, locale, palette),
-            VerificationPrompt::EncryptionDowngrade {
-                host,
-                security_type,
-            } => render_encryption_downgrade_body(ui, host, *security_type, locale, palette),
+                } => render_identity_changed_body(
+                    ui,
+                    ctx,
+                    host,
+                    *kind,
+                    expected_hex,
+                    observed,
+                    locale,
+                    palette,
+                ),
+                VerificationPrompt::IdentityKindChanged {
+                    host,
+                    known_kind,
+                    known_hex,
+                    observed_kind,
+                    observed,
+                } => render_identity_kind_changed_body(
+                    ui,
+                    ctx,
+                    &IdentityKindChangedInfo {
+                        host,
+                        known_kind: *known_kind,
+                        known_hex,
+                        observed_kind: *observed_kind,
+                        observed,
+                    },
+                    locale,
+                    palette,
+                ),
+                VerificationPrompt::UnencryptedConnection {
+                    host,
+                    security_type,
+                } => render_unencrypted_body(ui, host, *security_type, locale, palette),
+                VerificationPrompt::EncryptionDowngrade {
+                    host,
+                    security_type,
+                } => render_encryption_downgrade_body(ui, host, *security_type, locale, palette),
+            }
         },
     );
 

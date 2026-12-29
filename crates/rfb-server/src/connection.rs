@@ -15,9 +15,9 @@ use rfb_core::protocol::{
     MAX_FILE_TRANSFER_LEN,
 };
 use rfb_core::{
-    ClientInit, ClientMessage, EncodingId, FileTransferOp, PixelFormat, PseudoEncoding, Rect,
-    RectHeader, RfbError, Screen, ServerInit, ServerMessage, TextChatPayload, XvpCode,
-    extended_clipboard_flags, fence_flags, pointer_buttons,
+    ClientInit, ClientMessage, EncodingId, PixelFormat, PseudoEncoding, Rect, RectHeader, RfbError,
+    Screen, ServerInit, ServerMessage, TextChatPayload, XvpCode, extended_clipboard_flags,
+    fence_flags, pointer_buttons,
 };
 use rfb_transport::{BoxedStream, BufferedStream};
 use tokio::sync::{broadcast, watch};
@@ -27,6 +27,7 @@ use crate::auth::{AuthConfig, ServerIdentity, perform_server_handshake};
 use crate::capture::CapturedFrame;
 use crate::encoder::ClientEncoderState;
 use crate::error::ServerError;
+use crate::file_transfer::ServerFileTransfer;
 use crate::input::hub::{InputHub, ViewerInput};
 use crate::limits::{AuthRateLimiter, ClientKey, HandshakeTimeouts, PendingHandshakeGuard};
 use crate::rbac::{
@@ -323,6 +324,7 @@ pub async fn run_server_connection(
     let mut last_sent = None;
     let mut xvp_announced = false;
     let mut clipboard = ViewerClipboard::default();
+    let mut file_transfer = ServerFileTransfer::new(ctx.connection_id, None);
     // Releases the keys and buttons this viewer holds, however the connection ends.
     let input = ctx.input.viewer(ctx.connection_id);
 
@@ -393,6 +395,16 @@ pub async fn run_server_connection(
             stream.write_and_flush(&out_buf).await?;
         }
 
+        // Send one file download chunk per loop turn so screen updates and input stay responsive.
+        if principal.permissions.file_transfer
+            && file_transfer.has_active_download()
+            && let Some(ft_msg) = file_transfer.next_download_message()
+        {
+            out_buf.clear();
+            ft_msg.encode(&mut out_buf)?;
+            stream.write_and_flush(&out_buf).await?;
+        }
+
         drop(latest_frame);
         tokio::select! {
             biased;
@@ -445,6 +457,7 @@ pub async fn run_server_connection(
                             &input,
                             &mut encoder,
                             &mut clipboard,
+                            &mut file_transfer,
                             &mut pending_fbur,
                             &mut out_buf,
                             &mut stream,
@@ -464,6 +477,7 @@ pub async fn run_server_connection(
                     Err(err) => return Err(err),
                 }
             }
+            () = tokio::task::yield_now(), if principal.permissions.file_transfer && file_transfer.has_active_download() => {}
         }
     }
 
@@ -540,6 +554,7 @@ async fn handle_client_msg(
     input: &ViewerInput,
     encoder: &mut ClientEncoderState,
     clipboard: &mut ViewerClipboard,
+    file_transfer: &mut ServerFileTransfer,
     pending_fbur: &mut Option<(bool, Rect)>,
     out_buf: &mut BytesMut,
     stream: &mut BufferedStream,
@@ -555,6 +570,12 @@ async fn handle_client_msg(
             if encoder.supports_extended_clipboard
                 && principal.permissions.clipboard
                 && let Some(message) = clipboard.announce()
+            {
+                message.encode(out_buf)?;
+            }
+            if encoder.supports_file_transfer
+                && principal.permissions.file_transfer
+                && let Some(message) = file_transfer.announce(true)
             {
                 message.encode(out_buf)?;
             }
@@ -633,22 +654,18 @@ async fn handle_client_msg(
                 });
             }
         }
-        ClientMessage::FileTransfer { op, flags, payload } => {
+        ClientMessage::FileTransfer {
+            op,
+            param,
+            size,
+            payload,
+        } => {
             if principal.permissions.file_transfer {
-                if matches!(
-                    op,
-                    FileTransferOp::ListDirRequest | FileTransferOp::DownloadRequest
-                ) {
+                for reply in file_transfer.handle_message(op, param, size, &payload) {
                     out_buf.clear();
-                    ServerMessage::FileTransfer {
-                        op: FileTransferOp::StatusReply,
-                        flags,
-                        payload: Vec::new(),
-                    }
-                    .encode(out_buf)?;
+                    reply.encode(out_buf)?;
                     stream.write_and_flush(out_buf).await?;
                 }
-                let _ = payload;
             }
         }
         ClientMessage::EnableContinuousUpdates { enable, .. } => {
@@ -755,12 +772,12 @@ async fn read_client_message(
                 .await?;
             raw.extend_from_slice(&body);
         }
-        // FileTransfer (7): op(1) + flags(2) + len(4) + payload
+        // UltraVNC FileTransfer (7): op(1) + param(1) + pad(1) + size(4) + len(4) + payload
         7 => {
-            let mut hdr = [0u8; 7];
+            let mut hdr = [0u8; 11];
             stream.read_exact(&mut hdr).await?;
             raw.extend_from_slice(&hdr);
-            let len = usize::try_from(u32::from_be_bytes([hdr[3], hdr[4], hdr[5], hdr[6]]))
+            let len = usize::try_from(u32::from_be_bytes([hdr[7], hdr[8], hdr[9], hdr[10]]))
                 .unwrap_or(usize::MAX);
             let body = stream
                 .read_vec_bounded(len, MAX_FILE_TRANSFER_LEN, "FileTransfer")

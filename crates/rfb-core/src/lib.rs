@@ -5,6 +5,7 @@
 
 pub mod clipboard;
 pub mod error;
+pub mod file_transfer;
 pub mod keysym;
 pub mod messages;
 pub mod pixel_format;
@@ -12,6 +13,7 @@ pub mod protocol;
 pub mod state;
 
 pub use error::{CloseReason, RfbError};
+pub use file_transfer::{FT_ERROR_SIZE, FT_PROTOCOL_VERSION_1, ft_param};
 pub use keysym::{AltGrTracker, NamedKey, char_to_keysym, named_key_to_keysym, text_to_keystrokes};
 pub use messages::{
     ClientMessage, ColourMapEntry, FileTransferOp, QemuAudioSampleFormat, Rect, RectHeader,
@@ -323,8 +325,9 @@ mod tests {
                 ClientMessage::TextChat(TextChatPayload::Open),
                 ClientMessage::TextChat(TextChatPayload::Text("hello".to_owned())),
                 ClientMessage::FileTransfer {
-                    op: FileTransferOp::ListDirRequest,
-                    flags: 0,
+                    op: FileTransferOp::DirContentRequest,
+                    param: ft_param::R_DIR_CONTENT,
+                    size: 0,
                     payload: b"/home".to_vec(),
                 },
             ];
@@ -364,8 +367,9 @@ mod tests {
                 ServerMessage::QemuAudioEnd,
                 ServerMessage::TextChat(TextChatPayload::Text("hi".to_owned())),
                 ServerMessage::FileTransfer {
-                    op: FileTransferOp::StatusReply,
-                    flags: 1,
+                    op: FileTransferOp::CommandReturn,
+                    param: ft_param::C_DIR_CREATE,
+                    size: 0,
                     payload: b"ok".to_vec(),
                 },
             ];

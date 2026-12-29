@@ -24,6 +24,7 @@ pub mod cloud_inbound;
 pub mod connection;
 pub mod encoder;
 pub mod error;
+pub mod file_transfer;
 pub mod host_clipboard;
 pub mod identity;
 pub mod input;
@@ -51,6 +52,7 @@ pub use cloud_inbound::{
 pub use connection::{ServerEvent, SidebandEvent};
 pub use encoder::{ClientEncoderState, MoveRect, TileDiffer};
 pub use error::ServerError;
+pub use file_transfer::ServerFileTransfer;
 pub use host_clipboard::{HostClipboard, OsClipboard};
 pub use identity::default_identity_path;
 pub use input::hub::{InputHub, ViewerInput};

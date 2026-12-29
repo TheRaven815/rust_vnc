@@ -235,6 +235,9 @@ fn add_landlock_rules(ruleset_fd: i32, config: &HardeningConfig, write_rules: &[
     for p in ["/tmp", "/dev/shm", "/run/user"] {
         add_optional(Path::new(p), LANDLOCK_FS_READ_WRITE);
     }
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        add_optional(Path::new(&runtime_dir), LANDLOCK_FS_READ_WRITE);
+    }
     for dir in write_rules {
         add_landlock_path_rule(ruleset_fd, dir, LANDLOCK_FS_READ_WRITE);
     }

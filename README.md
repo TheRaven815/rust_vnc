@@ -60,7 +60,7 @@ Both Linux executables link to `libpipewire-0.3.so.0`, including when running on
   - **Clipboard Sync:** Bidirectional `ExtendedClipboard` + legacy Latin-1/UTF-8 with echo suppression.
   - **Live Audio Output:** QEMU Audio (`-259`) with lock-safe ring buffer, linear resampler, and live `cpal` OS speaker playback on Windows & macOS.
   - **Screen Recording:** Pure-Rust RIFF/AVI recorder supporting **MJPEG** (with adaptive bitrate quality steering) and **Raw BGR24**.
-  - **Collaboration & Tools:** File Manager, live Chat panel, on-screen Annotations, Remote Print Spooler (`RemotePrinting -322`), XVP power controls, OS System Tray, and single-instance `rustvnc://` URI / `.vnc` file handling.
+  - **Collaboration & Tools:** File Manager, live Chat panel, on-screen Annotations, XVP power controls, OS System Tray, and single-instance `rustvnc://` URI / `.vnc` file handling.
 - **Flexible Networking:** Direct TCP, HTTP `CONNECT`, SOCKS5, **Windows WinHTTP** automatic system proxy (WPAD/PAC & IE settings), and Reverse VNC (`rustvnc listen`).
 
 ### Server (built-in or standalone)

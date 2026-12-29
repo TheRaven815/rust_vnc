@@ -291,13 +291,15 @@ pub enum ClientMessage {
     },
     /// `TextChat (11)` real-time in-session chat message or control code.
     TextChat(TextChatPayload),
-    /// `FileTransfer (7)` structured file manager packet.
+    /// `UltraVNC` `rfbFileTransfer (7)` file manager message.
     FileTransfer {
-        /// Operation code.
+        /// `UltraVNC` `contentType` operation code.
         op: FileTransferOp,
-        /// Optional operation flags.
-        flags: u16,
-        /// Structured binary payload (bounded by [`MAX_FILE_TRANSFER_LEN`]).
+        /// `UltraVNC` `contentParam` sub-parameter.
+        param: u8,
+        /// `UltraVNC` 32-bit `size` field (file size, compression flag, or error sentinel).
+        size: u32,
+        /// Payload bytes following the 12-byte header (bounded by [`MAX_FILE_TRANSFER_LEN`]).
         payload: Vec<u8>,
     },
 }
@@ -445,31 +447,44 @@ impl TextChatPayload {
     }
 }
 
-/// Operation code for `FileTransfer (7)` structured data channel.
+/// Operation code (`contentType`) for `UltraVNC` `rfbFileTransfer (7)` messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum FileTransferOp {
-    /// Request directory listing for a UTF-8 path (`1`).
-    ListDirRequest = 1,
-    /// Directory listing response (`2`).
-    ListDirResponse = 2,
-    /// Request downloading a remote file starting at byte offset (`3`).
-    DownloadRequest = 3,
-    /// Download chunk data (`4`).
-    DownloadData = 4,
-    /// Begin uploading a local file to remote path (`5`).
-    UploadBegin = 5,
-    /// Upload chunk data (`6`). After storing the chunk flagged as the last one, the server
-    /// confirms the whole upload with a successful `StatusReply` for the same transfer ID.
-    UploadData = 6,
-    /// Create remote directory (`7`).
-    MkdirRequest = 7,
-    /// Delete remote file or empty directory (`8`).
-    DeleteRequest = 8,
-    /// Cancel an active transfer by ID (`9`).
-    CancelTransfer = 9,
-    /// Status / acknowledgement reply (`10`).
-    StatusReply = 10,
+    /// Client requests directory listing or drives list (`rfbDirContentRequest = 1`).
+    DirContentRequest = 1,
+    /// Server sends a directory entry, drives list, or end-of-listing marker (`rfbDirPacket = 2`).
+    DirPacket = 2,
+    /// Client requests downloading a remote file (`rfbFileTransferRequest = 3`).
+    FileTransferRequest = 3,
+    /// Server responds with file metadata/size or error (`rfbFileHeader = 4`).
+    FileHeader = 4,
+    /// Bidirectional file data chunk (`rfbFilePacket = 5`).
+    FilePacket = 5,
+    /// End of file stream / transfer completion acknowledgement (`rfbEndOfFile = 6`).
+    EndOfFile = 6,
+    /// Abort active file transfer (`rfbAbortFileTransfer = 7`).
+    AbortFileTransfer = 7,
+    /// Client offers to upload a file (`rfbFileTransferOffer = 8`).
+    FileTransferOffer = 8,
+    /// Server accepts or rejects an upload offer (`rfbFileAcceptHeader = 9`).
+    FileAcceptHeader = 9,
+    /// Client filesystem command: mkdir, delete, rename (`rfbCommand = 10`).
+    Command = 10,
+    /// Server result for a filesystem command (`rfbCommandReturn = 11`).
+    CommandReturn = 11,
+    /// Delta-transfer checksums (`rfbFileChecksums = 12`).
+    FileChecksums = 12,
+    /// File transfer keepalive (`rfbKeepAlive = 13`).
+    KeepAlive = 13,
+    /// Server capability / access announcement (`rfbFileTransferAccess = 14`).
+    FileTransferAccess = 14,
+    /// Client opened File Transfer session (`rfbFileTransferSessionStart = 15`).
+    SessionStart = 15,
+    /// Client closed File Transfer session (`rfbFileTransferSessionEnd = 16`).
+    SessionEnd = 16,
+    /// File transfer protocol version negotiation (`rfbFileTransferProtocolVersion = 17`).
+    ProtocolVersion = 17,
 }
 
 impl FileTransferOp {
@@ -477,16 +492,23 @@ impl FileTransferOp {
     #[must_use]
     pub const fn from_u8(value: u8) -> Option<Self> {
         match value {
-            1 => Some(Self::ListDirRequest),
-            2 => Some(Self::ListDirResponse),
-            3 => Some(Self::DownloadRequest),
-            4 => Some(Self::DownloadData),
-            5 => Some(Self::UploadBegin),
-            6 => Some(Self::UploadData),
-            7 => Some(Self::MkdirRequest),
-            8 => Some(Self::DeleteRequest),
-            9 => Some(Self::CancelTransfer),
-            10 => Some(Self::StatusReply),
+            1 => Some(Self::DirContentRequest),
+            2 => Some(Self::DirPacket),
+            3 => Some(Self::FileTransferRequest),
+            4 => Some(Self::FileHeader),
+            5 => Some(Self::FilePacket),
+            6 => Some(Self::EndOfFile),
+            7 => Some(Self::AbortFileTransfer),
+            8 => Some(Self::FileTransferOffer),
+            9 => Some(Self::FileAcceptHeader),
+            10 => Some(Self::Command),
+            11 => Some(Self::CommandReturn),
+            12 => Some(Self::FileChecksums),
+            13 => Some(Self::KeepAlive),
+            14 => Some(Self::FileTransferAccess),
+            15 => Some(Self::SessionStart),
+            16 => Some(Self::SessionEnd),
+            17 => Some(Self::ProtocolVersion),
             _ => None,
         }
     }
@@ -752,10 +774,16 @@ impl ClientMessage {
                 Ok(())
             }
             Self::TextChat(payload) => payload.encode(ClientMessageType::TextChat as u8, dst),
-            Self::FileTransfer { op, flags, payload } => encode_file_transfer(
+            Self::FileTransfer {
+                op,
+                param,
+                size,
+                payload,
+            } => encode_file_transfer(
                 ClientMessageType::FileTransfer as u8,
                 *op,
-                *flags,
+                *param,
+                *size,
                 payload,
                 dst,
             ),
@@ -773,8 +801,13 @@ impl ClientMessage {
             5 => Self::decode_pointer_event(src),
             6 => Self::decode_client_cut_text(src),
             7 => {
-                let (op, flags, payload) = decode_file_transfer(src)?;
-                Ok(Self::FileTransfer { op, flags, payload })
+                let (op, param, size, payload) = decode_file_transfer(src)?;
+                Ok(Self::FileTransfer {
+                    op,
+                    param,
+                    size,
+                    payload,
+                })
             }
             11 => Ok(Self::TextChat(TextChatPayload::decode(src)?)),
             150 => Self::decode_enable_continuous_updates(src),
@@ -1020,7 +1053,8 @@ impl ClientMessage {
 fn encode_file_transfer(
     msg_type: u8,
     op: FileTransferOp,
-    flags: u16,
+    param: u8,
+    size: u32,
     payload: &[u8],
     dst: &mut impl BufMut,
 ) -> Result<(), RfbError> {
@@ -1036,20 +1070,27 @@ fn encode_file_transfer(
         actual: payload.len(),
         limit: MAX_FILE_TRANSFER_LEN,
     })?;
+    // Standard 12-byte UltraVNC rfbFileTransferMsg header.
     dst.put_u8(msg_type);
     dst.put_u8(op as u8);
-    dst.put_u16(flags);
+    dst.put_u8(param);
+    dst.put_u8(0); // pad
+    dst.put_u32(size);
     dst.put_u32(len);
     dst.put_slice(payload);
     Ok(())
 }
 
-fn decode_file_transfer(src: &mut impl Buf) -> Result<(FileTransferOp, u16, Vec<u8>), RfbError> {
-    ensure_remaining(src, 7)?;
+fn decode_file_transfer(
+    src: &mut impl Buf,
+) -> Result<(FileTransferOp, u8, u32, Vec<u8>), RfbError> {
+    ensure_remaining(src, 11)?;
     let raw_op = src.get_u8();
     let op = FileTransferOp::from_u8(raw_op)
         .ok_or_else(|| RfbError::ProtocolViolation(format!("invalid FileTransfer op {raw_op}")))?;
-    let flags = src.get_u16();
+    let param = src.get_u8();
+    let _pad = src.get_u8();
+    let size = src.get_u32();
     let len = usize::try_from(src.get_u32()).map_err(|_| RfbError::LimitExceeded {
         context: "FileTransfer.payload",
         actual: usize::MAX,
@@ -1065,7 +1106,7 @@ fn decode_file_transfer(src: &mut impl Buf) -> Result<(FileTransferOp, u16, Vec<
     ensure_remaining(src, len)?;
     let mut payload = vec![0u8; len];
     src.copy_to_slice(&mut payload);
-    Ok((op, flags, payload))
+    Ok((op, param, size, payload))
 }
 
 fn ensure_remaining(src: &impl Buf, needed: usize) -> Result<(), RfbError> {
@@ -1137,13 +1178,15 @@ pub enum ServerMessage {
     QemuAudioData(Vec<u8>),
     /// `TextChat (11)`: server-to-client in-session chat message or control sentinel.
     TextChat(TextChatPayload),
-    /// `FileTransfer (7)`: server-to-client structured file manager response.
+    /// `UltraVNC` `rfbFileTransfer (7)`: server-to-client file manager response.
     FileTransfer {
-        /// Operation code.
+        /// `UltraVNC` `contentType` operation code.
         op: FileTransferOp,
-        /// Optional flags.
-        flags: u16,
-        /// Structured binary payload.
+        /// `UltraVNC` `contentParam` sub-parameter.
+        param: u8,
+        /// `UltraVNC` 32-bit `size` field.
+        size: u32,
+        /// Payload bytes following the 12-byte header.
         payload: Vec<u8>,
     },
 }
@@ -1295,9 +1338,12 @@ impl ServerMessage {
                 Ok(())
             }
             Self::TextChat(payload) => payload.encode(11u8, dst),
-            Self::FileTransfer { op, flags, payload } => {
-                encode_file_transfer(7u8, *op, *flags, payload, dst)
-            }
+            Self::FileTransfer {
+                op,
+                param,
+                size,
+                payload,
+            } => encode_file_transfer(7u8, *op, *param, *size, payload, dst),
         }
     }
 
@@ -1480,8 +1526,13 @@ impl ServerMessage {
             }
             ServerMessageType::TextChat => Ok(Self::TextChat(TextChatPayload::decode(src)?)),
             ServerMessageType::FileTransfer => {
-                let (op, flags, payload) = decode_file_transfer(src)?;
-                Ok(Self::FileTransfer { op, flags, payload })
+                let (op, param, size, payload) = decode_file_transfer(src)?;
+                Ok(Self::FileTransfer {
+                    op,
+                    param,
+                    size,
+                    payload,
+                })
             }
             ServerMessageType::Unknown(_) => Err(RfbError::ProtocolViolation(format!(
                 "unsupported or unknown ServerMessage type {msg_byte}"

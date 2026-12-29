@@ -1158,3 +1158,199 @@ async fn username_server_rejects_password_only_x509_vnc_and_ra256_by_default() {
 
     srv.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn end_to_end_ultravnc_file_transfer_list_upload_download_and_delete() {
+    use rfb_core::file_transfer::decode_win32_find_data;
+    use rfb_core::{FileTransferOp, ft_param};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let seed_file = tmp.path().join("seed.txt");
+    std::fs::write(&seed_file, b"hello from server").expect("write seed");
+
+    let mut auth = AuthConfig::default();
+    auth.users
+        .push(UserAccount::new("admin", "ft-pass-123", Role::Admin));
+    let srv = RfbServer::start_with_backends(
+        ServerConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            auth,
+            rsa_bits: 1024,
+            ..ServerConfig::default()
+        },
+        Box::new(SyntheticCapturer::new(64, 64)),
+        Box::new(RecordingInputInjector::new()),
+        Arc::new(StaticApprover::allow()),
+    )
+    .await
+    .expect("start server");
+
+    let mut cfg = SessionConfig::new(srv.local_addr.to_string());
+    cfg.username = Some("admin".to_owned());
+    cfg.password = Some(Zeroizing::new("ft-pass-123".to_owned()));
+    cfg.verifier = test_verifier();
+    let mut handle = connect(cfg).await.expect("connect");
+
+    // 1. Wait for server to advertise FileTransferAccess(1).
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match handle.event_rx.recv().await {
+                Some(SessionEvent::FileTransferReceived {
+                    op: FileTransferOp::FileTransferAccess,
+                    param: 1,
+                    ..
+                }) => break,
+                Some(_) => {}
+                None => panic!("event stream closed before FileTransferAccess"),
+            }
+        }
+    })
+    .await
+    .expect("FileTransferAccess timeout");
+
+    // 2. List the temp directory.
+    let dir_str = tmp.path().to_string_lossy().into_owned();
+    let _ = handle.input_tx.send(SessionInput::SendFileTransfer {
+        op: FileTransferOp::DirContentRequest,
+        param: ft_param::R_DIR_CONTENT,
+        size: 0,
+        payload: dir_str.as_bytes().to_vec(),
+    });
+    let listed = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut names = Vec::new();
+        loop {
+            if let Some(SessionEvent::FileTransferReceived {
+                op: FileTransferOp::DirPacket,
+                payload,
+                ..
+            }) = handle.event_rx.recv().await
+            {
+                if payload.is_empty() {
+                    break names;
+                }
+                if let Some(entry) = decode_win32_find_data(&payload) {
+                    names.push(entry.name);
+                }
+            }
+        }
+    })
+    .await
+    .expect("DirPacket timeout");
+    assert_eq!(listed, vec!["seed.txt"]);
+
+    // 3. Upload a multi-chunk file (140 KiB).
+    let upload_dest = tmp.path().join("uploaded.bin");
+    let upload_data: Vec<u8> = (0..140_000usize)
+        .map(|i| u8::try_from(i % 251).unwrap_or(0))
+        .collect();
+    let _ = handle.input_tx.send(SessionInput::SendFileTransfer {
+        op: FileTransferOp::FileTransferOffer,
+        param: 0,
+        size: u32::try_from(upload_data.len()).unwrap_or(0),
+        payload: upload_dest.to_string_lossy().as_bytes().to_vec(),
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(SessionEvent::FileTransferReceived {
+                op: FileTransferOp::FileAcceptHeader,
+                size: 0,
+                ..
+            }) = handle.event_rx.recv().await
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("FileAcceptHeader timeout");
+
+    for chunk in upload_data.chunks(65_536) {
+        let _ = handle.input_tx.send(SessionInput::SendFileTransfer {
+            op: FileTransferOp::FilePacket,
+            param: 0,
+            size: 0,
+            payload: chunk.to_vec(),
+        });
+    }
+    let _ = handle.input_tx.send(SessionInput::SendFileTransfer {
+        op: FileTransferOp::EndOfFile,
+        param: 0,
+        size: 0,
+        payload: Vec::new(),
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(SessionEvent::FileTransferReceived {
+                op: FileTransferOp::EndOfFile,
+                ..
+            }) = handle.event_rx.recv().await
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("upload EndOfFile confirmation timeout");
+    assert_eq!(
+        std::fs::read(&upload_dest).expect("read uploaded"),
+        upload_data
+    );
+
+    // 4. Download the uploaded file back and verify byte-for-byte equality.
+    let _ = handle.input_tx.send(SessionInput::SendFileTransfer {
+        op: FileTransferOp::FileTransferRequest,
+        param: 0,
+        size: 0,
+        payload: upload_dest.to_string_lossy().as_bytes().to_vec(),
+    });
+    let (hdr_size, downloaded) = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut expected = 0u32;
+        let mut buf = Vec::new();
+        loop {
+            if let Some(SessionEvent::FileTransferReceived {
+                op, size, payload, ..
+            }) = handle.event_rx.recv().await
+            {
+                match op {
+                    FileTransferOp::FileHeader => expected = size,
+                    FileTransferOp::FilePacket => buf.extend_from_slice(&payload),
+                    FileTransferOp::EndOfFile => break (expected, buf),
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("download timeout");
+    assert_eq!(hdr_size as usize, upload_data.len());
+    assert_eq!(downloaded, upload_data);
+
+    // 5. Delete the uploaded file.
+    let _ = handle.input_tx.send(SessionInput::SendFileTransfer {
+        op: FileTransferOp::Command,
+        param: ft_param::C_FILE_DELETE,
+        size: 0,
+        payload: upload_dest.to_string_lossy().as_bytes().to_vec(),
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(SessionEvent::FileTransferReceived {
+                op: FileTransferOp::CommandReturn,
+                param: ft_param::C_FILE_DELETE,
+                size: 0,
+                ..
+            }) = handle.event_rx.recv().await
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("delete CommandReturn timeout");
+    assert!(!upload_dest.exists());
+
+    let _ = handle.input_tx.send(SessionInput::Disconnect);
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle.task).await;
+    srv.shutdown().await;
+}

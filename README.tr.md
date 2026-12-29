@@ -60,7 +60,7 @@ Linux’ta her iki çalıştırılabilir dosya da X11 dâhil tüm oturumlarda `l
   - **Pano Senkronizasyonu:** Çift yönlü `ExtendedClipboard` + yankı engellemeli klasik Latin-1/UTF-8 pano aktarımı.
   - **Canlı Ses Çıkışı:** QEMU Audio (`-259`), kilit-güvenli halka tampon, doğrusal yeniden örnekleyici ve Windows/macOS üzerinde canlı `cpal` hoparlör çıkışı.
   - **Ekran Kaydı:** Uyarlanabilir bitrate kalite kontrollü saf Rust **MJPEG** ve **Raw BGR24** RIFF/AVI video kaydedici.
-  - **İş Birliği ve Araçlar:** Dosya Yöneticisi, canlı Sohbet paneli, ekran üzeri Çizim/İşaretleme, Uzak Yazdırma (`RemotePrinting -322`), XVP güç kontrolü, Sistem Tepsisi (System Tray) ve tek örnekli `rustvnc://` URI / `.vnc` dosya açma.
+  - **İş Birliği ve Araçlar:** Dosya Yöneticisi, canlı Sohbet paneli, ekran üzeri Çizim/İşaretleme, XVP güç kontrolü, Sistem Tepsisi (System Tray) ve tek örnekli `rustvnc://` URI / `.vnc` dosya açma.
 - **Esnek Ağ ve Proxy Desteği:** Doğrudan TCP, HTTP `CONNECT`, SOCKS5, **Windows WinHTTP** otomatik sistem proxy çözümlemesi (WPAD/PAC ve IE ayarları) ve Reverse VNC (`rustvnc listen`).
 
 ### VNC sunucusu (yerleşik veya bağımsız)

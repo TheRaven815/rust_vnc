@@ -93,8 +93,8 @@ fn fuzz_rfb_core_never_panics_on_adversarial_wire_inputs() {
         &[248, 0, 0, 0, 0, 0, 0, 1, 255, 1, 2, 3],
         // TextChat with huge length
         &[11, 0, 0, 0, 0x7F, 0xFF, 0xFF, 0xFF],
-        // FileTransfer with huge length
-        &[7, 1, 0, 0, 0x7F, 0xFF, 0xFF, 0xFF],
+        // FileTransfer with huge length (12-byte UltraVNC header)
+        &[7, 1, 1, 0, 0, 0, 0, 0, 0x7F, 0xFF, 0xFF, 0xFF],
         // QEMU Audio data with huge length
         &[255, 1, 0, 2, 0x7F, 0xFF, 0xFF, 0xFF],
     ];
