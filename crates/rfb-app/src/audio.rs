@@ -243,12 +243,6 @@ impl AudioEngine {
         }
     }
 
-    /// Returns `true` when an active OS speaker output stream is open and playing.
-    #[must_use]
-    pub const fn is_output_active(&self) -> bool {
-        self.os_output.is_some()
-    }
-
     /// Lazily opens the host OS default audio output stream (`WASAPI` / `CoreAudio` / `ALSA`).
     ///
     /// Gracefully degrades on headless machines without audio devices.

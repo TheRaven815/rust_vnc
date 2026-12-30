@@ -447,6 +447,8 @@ pub struct SessionTab {
     pub bump_scroll_speed: f32,
     /// Most recently computed viewport layout for pointer mapping & overlays.
     pub last_layout: Option<ViewportLayout>,
+    /// Space of the window taken by bars around the remote picture, in points.
+    pub chrome: egui::Vec2,
     /// `egui::LayerId` of the remote desktop `CentralPanel` (used for exact pointer hit-testing
     /// so clicks on the remote desktop are never swallowed by `is_pointer_over_area()`).
     pub viewport_layer_id: Option<egui::LayerId>,
@@ -596,6 +598,21 @@ impl SessionTab {
     /// Reveals the auto-hide toolbar for a short grace period.
     pub fn reveal_toolbar(&mut self) {
         self.toolbar_revealed_until = Some(Instant::now() + Duration::from_millis(1800));
+    }
+
+    /// Pixels the remote picture can use in a window of `size`, within the limits of the server
+    /// resolution that is worth asking for.
+    #[must_use]
+    pub fn viewport_pixels(&self, size: winit::dpi::PhysicalSize<u32>, scale: f64) -> (u16, u16) {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let pixels = |full: u32, bars: f32, min: u32, max: u32| {
+            let bars = (f64::from(bars) * scale).round() as u32;
+            full.saturating_sub(bars).clamp(min, max) as u16
+        };
+        (
+            pixels(size.width, self.chrome.x, 320, 7680),
+            pixels(size.height, self.chrome.y, 240, 4320),
+        )
     }
 
     /// Returns a compact tab title (desktop name or target host).

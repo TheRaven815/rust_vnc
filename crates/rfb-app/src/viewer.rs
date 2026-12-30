@@ -55,9 +55,12 @@ use winit::keyboard::{Key, NamedKey as WinitNamedKey};
 #[cfg(windows)]
 use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows, WindowExtWindows};
 use winit::window::{
-    Fullscreen, Icon as WinitIcon, Theme as WinitTheme, Window, WindowAttributes, WindowId,
+    Fullscreen, Icon as WinitIcon, ResizeDirection, Theme as WinitTheme, Window, WindowAttributes,
+    WindowId,
 };
 use zeroize::{Zeroize, Zeroizing};
+
+use window_frame::FrameAction;
 
 use crate::address_book::{
     AddressBookActions, AddressBookState, AddressBookView, QUICK_PASSWORD_EDIT_ID,
@@ -70,7 +73,7 @@ use crate::clipboard::{ClipboardRecipientInfo, LocalClipboard, select_clipboard_
 use crate::dialogs::{
     AuthDialogAction, AuthDialogState, ConnectingEntry, UpdateDialogAction, UpdateDialogState,
     VaultUnlockDialogAction, VaultUnlockDialogState, VaultUnlockPurpose, clear_password_edit_state,
-    render_auth_dialog, render_connecting_modal, render_security_prompt_modal_with_queue,
+    render_auth_dialog, render_connecting_modal, render_security_prompt_modal,
     render_update_dialog, render_vault_unlock_dialog,
 };
 use crate::file_manager::FileManagerState;
@@ -85,12 +88,10 @@ use crate::session_state::{
 };
 use crate::session_ui::{SessionUiActions, paint_session_cursor, render_session_view};
 use crate::settings_ui::{
-    AboutActions, KnownServerRemoval, PasswordStorageView, SettingsActions, SettingsDialogState,
-    SettingsView, VaultSettingsAction, VaultStatus, render_about_modal, render_settings_page,
+    KnownServerRemoval, PasswordStorageView, SettingsActions, SettingsDialogState, SettingsView,
+    VaultSettingsAction, VaultStatus, render_settings_page,
 };
-use crate::theme::{
-    AppPalette, ThemePreference, ToolbarIcon, apply_theme, paint_status_dot, tiny_icon_button,
-};
+use crate::theme::{AppPalette, ThemePreference, apply_theme};
 use crate::tray::{AppTray, TrayAction};
 use crate::updater::{
     ApplyOutcome, AvailableUpdate, StagedUpdate, UpdateCheckResult, apply_staged_update,
@@ -114,7 +115,9 @@ fn load_app_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
 }
 
 fn viewer_window_attributes() -> WindowAttributes {
-    let attrs = Window::default_attributes().with_min_inner_size(LogicalSize::new(440.0, 320.0));
+    let attrs = Window::default_attributes()
+        .with_min_inner_size(LogicalSize::new(440.0, 320.0))
+        .with_decorations(!window_frame::CUSTOM_FRAME);
     let icon = load_app_window_icon();
     #[cfg(windows)]
     let attrs = {
@@ -127,6 +130,7 @@ fn viewer_window_attributes() -> WindowAttributes {
         attrs
             .with_taskbar_icon(taskbar)
             .with_skip_taskbar(true)
+            .with_undecorated_shadow(true)
             .with_visible(false)
     };
     attrs.with_window_icon(icon)
@@ -810,9 +814,27 @@ struct WindowSurface {
     role: WindowRole,
     modifiers: Modifiers,
     multi_pan: egui::Vec2,
+    /// Pointer position in points while it is inside the window.
+    pointer: Option<egui::Pos2>,
 }
 
 impl WindowSurface {
+    /// Window edge under the pointer, when the application draws the frame itself.
+    fn resize_direction(&self) -> Option<ResizeDirection> {
+        if !window_frame::has_custom_frame(self.role)
+            || self.window.fullscreen().is_some()
+            || self.window.is_maximized()
+        {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let size = self
+            .window
+            .inner_size()
+            .to_logical::<f32>(self.window.scale_factor());
+        window_frame::resize_direction(self.pointer?, egui::vec2(size.width, size.height))
+    }
+
     fn new(
         event_loop: &ActiveEventLoop,
         rt_handle: &RuntimeHandle,
@@ -900,6 +922,7 @@ impl WindowSurface {
             role,
             modifiers: Modifiers::default(),
             multi_pan: egui::Vec2::ZERO,
+            pointer: None,
         })
     }
 
@@ -1376,7 +1399,7 @@ pub fn run_app_window(
 
     let mut ab = AddressBookState::default();
     if !options.target.is_empty() {
-        ab.direct_target.clone_from(&options.target);
+        ab.query.clone_from(&options.target);
     }
 
     // Load `config.toml` defaults first so SQLite user preferences override them cleanly.
@@ -1538,8 +1561,8 @@ pub fn run_app_window(
         startup_update_check_done: false,
         pending_exit_for_update: false,
         settings_dialog: SettingsDialogState::default(),
-        about_open: false,
         placement_dirty_at: None,
+        normal_placement: None,
         next_animation_frame_at: Instant::now(),
         address_book: ab,
         inbound_server,
@@ -1725,8 +1748,9 @@ struct ViewerApp {
     startup_update_check_done: bool,
     pending_exit_for_update: bool,
     settings_dialog: SettingsDialogState,
-    about_open: bool,
     placement_dirty_at: Option<Instant>,
+    /// Last place of the main window while it was neither maximized, minimized nor fullscreen.
+    normal_placement: Option<WindowPlacement>,
     next_animation_frame_at: Instant,
     address_book: AddressBookState,
     inbound_server: InboundServerState,
@@ -1984,27 +2008,40 @@ impl ViewerApp {
         }
     }
 
-    fn save_main_window_placement(&self) {
+    fn save_main_window_placement(&mut self) {
         let Some(main_id) = self.main_window_id else {
             return;
         };
         let Some(surf) = self.windows.get(&main_id) else {
             return;
         };
-        let maximized = surf.window.is_maximized();
-        let scale = surf.window.scale_factor().max(0.5);
-        let phys = surf.window.inner_size();
-        let pos = surf
-            .window
-            .outer_position()
-            .unwrap_or(PhysicalPosition::new(100, 100));
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let window = &surf.window;
+        let maximized = window.is_maximized();
+        let phys = window.inner_size();
+        let hidden = window.is_minimized() == Some(true) || phys.width == 0 || phys.height == 0;
+        if !maximized && !hidden && window.fullscreen().is_none() {
+            let scale = window.scale_factor().max(0.5);
+            let pos = window
+                .outer_position()
+                .unwrap_or(PhysicalPosition::new(100, 100));
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let placement = WindowPlacement {
+                x: pos.x,
+                y: pos.y,
+                width: ((f64::from(phys.width) / scale).round() as u32).clamp(640, 4096),
+                height: ((f64::from(phys.height) / scale).round() as u32).clamp(420, 2160),
+                maximized,
+            };
+            self.normal_placement = Some(placement);
+        }
+        // A maximized window keeps its earlier size, so that "Restore" still has a size to go
+        // back to after the next start.
+        let Some(normal) = self.normal_placement else {
+            return;
+        };
         let placement = WindowPlacement {
-            x: pos.x,
-            y: pos.y,
-            width: ((f64::from(phys.width) / scale).round() as u32).clamp(640, 4096),
-            height: ((f64::from(phys.height) / scale).round() as u32).clamp(420, 2160),
             maximized,
+            ..normal
         };
         self.store_worker.run(move |store| {
             let _ = store.save_window_placement("main", placement);
@@ -2883,7 +2920,7 @@ impl ViewerApp {
                 }
             }
             UpdateDialogAction::ApplyAndRestart => {
-                if let Some(UpdateDialogState::ReadyToInstall { staged, .. }) =
+                if let Some(UpdateDialogState::ReadyToInstall { staged }) =
                     self.update_dialog.clone()
                 {
                     match apply_staged_update(&staged) {
@@ -2963,6 +3000,8 @@ impl ViewerApp {
                 announce: false,
             });
         }
+        // The search has done its job; the list is complete again on the next visit.
+        self.address_book.query.clear();
         if opts.clear_quick_form_password_on_success {
             self.quick_form.password.zeroize();
             self.show_password = false;
@@ -3058,6 +3097,7 @@ impl ViewerApp {
             pan: egui::Vec2::ZERO,
             bump_scroll_speed: 14.0,
             last_layout: None,
+            chrome: egui::Vec2::ZERO,
             viewport_layer_id: None,
             toolbar_pinned: true,
             toolbar_revealed_until: Some(Instant::now() + Duration::from_secs(3)),
@@ -3382,7 +3422,7 @@ impl ViewerApp {
 
         let attrs = viewer_window_attributes()
             .with_title(settings_window_title(self.locale))
-            .with_inner_size(LogicalSize::new(720.0, 540.0))
+            .with_inner_size(LogicalSize::new(760.0, 580.0))
             .with_theme(self.theme_pref.winit_theme());
         let window = event_loop.create_window(attrs).map_err(|e| e.to_string())?;
         let id = window.id();
@@ -3413,7 +3453,6 @@ impl ViewerApp {
             self.settings_dialog.passwords.pending_backend_switch = None;
             self.settings_dialog.passwords.form_error = None;
             self.remove_window(id);
-            self.settings_dialog.about_open = false;
             self.settings_dialog.pending_removal = None;
             // Keep any ongoing update accessible in the main window.
             self.update_in_settings = false;
@@ -3501,6 +3540,7 @@ impl ViewerApp {
                         branding::APP_DISPLAY_NAME
                     ))
                     .with_inner_size(LogicalSize::new(960.0, 600.0))
+                    .with_decorations(true)
                     .with_theme(self.theme_pref.winit_theme());
                 if let Ok(win) = event_loop.create_window(attrs) {
                     let win = Arc::new(win);
@@ -3641,9 +3681,8 @@ impl ViewerApp {
             if actions.fit_remote_resolution
                 && let Some(surf) = self.windows.get(&window_id)
             {
-                let sz = surf.window.inner_size();
-                let w = u16::try_from(sz.width.clamp(320, 7680)).unwrap_or(1280);
-                let h = u16::try_from(sz.height.clamp(240, 4320)).unwrap_or(720);
+                let (w, h) =
+                    s.viewport_pixels(surf.window.inner_size(), surf.window.scale_factor());
                 let _ = s.input_tx.send(SessionInput::RequestDesktopSize {
                     width: w,
                     height: h,
@@ -3714,13 +3753,11 @@ impl ViewerApp {
 
     #[allow(clippy::too_many_lines)]
     fn apply_address_book_actions(&mut self, actions: AddressBookActions) {
-        if actions.cycle_theme {
-            self.theme_pref = self.theme_pref.next();
-            self.persist_setting("theme", self.theme_pref.as_storage_str());
-            self.apply_theme_to_all_windows();
+        if actions.dismiss_error {
+            self.last_error = None;
         }
-        if actions.open_about {
-            self.about_open = true;
+        if actions.dismiss_note {
+            self.info_note = None;
         }
         if actions.scan_mdns {
             self.start_mdns_scan();
@@ -3730,13 +3767,8 @@ impl ViewerApp {
         }
         if actions.open_update_modal {
             self.update_in_settings = false;
-            if let (Some(update), Some(staged)) =
-                (self.available_update.clone(), self.staged_update.clone())
-            {
-                self.update_dialog = Some(UpdateDialogState::ReadyToInstall {
-                    update: Box::new(update),
-                    staged,
-                });
+            if let (Some(_), Some(staged)) = (&self.available_update, self.staged_update.clone()) {
+                self.update_dialog = Some(UpdateDialogState::ReadyToInstall { staged });
             } else if let Some(update) = self.available_update.clone() {
                 self.update_dialog = Some(UpdateDialogState::Available(Box::new(update)));
             } else {
@@ -4198,12 +4230,6 @@ impl ViewerApp {
         if let Some(vault_action) = actions.vault_action {
             self.apply_vault_settings_action(vault_action);
         }
-        if actions.close {
-            self.close_settings_window();
-        }
-    }
-
-    fn apply_about_actions(&mut self, actions: AboutActions) {
         if actions.open_github
             && let Err(err) =
                 open_release_url(&format!("https://github.com/{}", branding::GITHUB_REPO))
@@ -4304,7 +4330,7 @@ impl ViewerApp {
 
         let mut ab_actions = AddressBookActions::default();
         let mut settings_actions = SettingsActions::default();
-        let mut about_actions = AboutActions::default();
+        let mut close_settings = false;
         let mut session_actions: Option<(u64, SessionUiActions)> = None;
         let mut cancel_connect_attempt: Option<u64> = None;
         let mut security_decision = None;
@@ -4312,6 +4338,9 @@ impl ViewerApp {
         let mut vault_unlock_action = VaultUnlockDialogAction::None;
         let mut update_action = UpdateDialogAction::None;
         let mut close_tab_id = None;
+        let mut frame_action = None;
+        let maximized = surf.window.is_maximized();
+        let resize_direction = surf.resize_direction();
 
         let CredentialStatus {
             backend: active_backend,
@@ -4323,216 +4352,232 @@ impl ViewerApp {
 
         let prev_active_tab = self.active_tab;
         let ctx = &egui_ctx;
-        let mut full_output = egui_ctx.run_ui(raw_input, |root_ui| match role {
-            WindowRole::Main => {
-                close_tab_id = render_session_tabs(
-                    root_ui,
-                    &self.sessions,
-                    &mut self.active_tab,
-                    locale,
-                    &palette,
-                );
+        let mut full_output = egui_ctx.run_ui(raw_input, |root_ui| {
+            match role {
+                WindowRole::Main => {
+                    (close_tab_id, frame_action) = window_frame::main_title_bar(
+                        root_ui,
+                        &self.sessions,
+                        &mut self.active_tab,
+                        surf.app_icon_tex.as_ref(),
+                        locale,
+                        &palette,
+                    );
 
-                match self.active_tab {
-                    MainTab::AddressBook => {
-                        let view = AddressBookView {
-                            bookmarks: &self.bookmarks,
-                            recents: &self.recents,
-                            discovered: &self.discovered,
-                            thumbnails: &surf.thumbnails,
-                            mdns_scanning: self.mdns_scanning,
-                            update_available_version: self
-                                .available_update
-                                .as_ref()
-                                .map(|u| u.latest_version.as_str()),
-                            settings_open: self.settings_window_id.is_some(),
-                            about_open: self.about_open,
-                            listening_addr: self.listening_addr.as_deref(),
-                            last_error: self.last_error.as_deref(),
-                            info_note: self.info_note.as_deref(),
-                            password_save_backend: remember_passwords_allowed
-                                .then_some(active_backend),
+                    match self.active_tab {
+                        MainTab::AddressBook => {
+                            let view = AddressBookView {
+                                bookmarks: &self.bookmarks,
+                                recents: &self.recents,
+                                discovered: &self.discovered,
+                                thumbnails: &surf.thumbnails,
+                                mdns_scanning: self.mdns_scanning,
+                                update_available_version: self
+                                    .available_update
+                                    .as_ref()
+                                    .map(|u| u.latest_version.as_str()),
+                                settings_open: self.settings_window_id.is_some(),
+                                listening_addr: self.listening_addr.as_deref(),
+                                last_error: self.last_error.as_deref(),
+                                info_note: self.info_note.as_deref(),
+                                password_save_backend: remember_passwords_allowed
+                                    .then_some(active_backend),
+                                locale,
+                                palette: &palette,
+                            };
+                            ab_actions = render_address_book(
+                                root_ui,
+                                &mut self.address_book,
+                                &mut self.inbound_server,
+                                &mut self.quick_form,
+                                &mut self.show_password,
+                                &view,
+                            );
+                        }
+                        MainTab::Session(sid) => {
+                            if let Some(tab) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                                let act = render_session_view(
+                                    root_ui,
+                                    tab,
+                                    active_fb_tex,
+                                    false,
+                                    locale,
+                                    &palette,
+                                );
+                                session_actions = Some((sid, act));
+                            }
+                        }
+                    }
+
+                    // Modals rendered on top of Main Window
+                    if !self.connecting.is_empty() && self.pending_prompts.is_empty() {
+                        let entries: Vec<ConnectingEntry<'_>> = self
+                            .connecting
+                            .iter()
+                            .map(|conn| ConnectingEntry {
+                                attempt_id: conn.attempt_id,
+                                target: conn.target.as_str(),
+                                stage: &conn.stage,
+                            })
+                            .collect();
+                        cancel_connect_attempt =
+                            render_connecting_modal(ctx, &entries, locale, &palette);
+                    }
+                    if let Some(ref mut auth) = self.auth_dialog {
+                        auth_action = render_auth_dialog(
+                            ctx,
+                            auth,
+                            active_backend,
+                            remember_passwords_allowed,
                             locale,
-                            theme_pref: self.theme_pref,
-                            palette: &palette,
-                        };
-                        ab_actions = render_address_book(
-                            root_ui,
-                            &mut self.address_book,
-                            &mut self.inbound_server,
-                            &mut self.quick_form,
-                            &mut self.show_password,
-                            &view,
+                            &palette,
                         );
                     }
-                    MainTab::Session(sid) => {
-                        if let Some(tab) = self.sessions.iter_mut().find(|s| s.id == sid) {
-                            let act = render_session_view(
-                                root_ui,
-                                tab,
-                                active_fb_tex,
-                                false,
-                                locale,
-                                &palette,
-                            );
-                            session_actions = Some((sid, act));
-                        }
+                    if let Some(ref mut unlock_state) = self.vault_unlock_dialog {
+                        vault_unlock_action =
+                            render_vault_unlock_dialog(ctx, unlock_state, locale, &palette);
+                    }
+                    if let Some(pending) = self.pending_prompts.front() {
+                        security_decision = render_security_prompt_modal(
+                            ctx,
+                            &pending.prompt,
+                            self.pending_prompts.len(),
+                            locale,
+                            &palette,
+                        );
+                    }
+                    if self.inbound_server.pending_approval_count() > 0 {
+                        render_inbound_approval_modal(
+                            ctx,
+                            &mut self.inbound_server,
+                            locale,
+                            &palette,
+                        );
+                    }
+                    if !self.update_in_settings
+                        && let Some(ref upd_state) = self.update_dialog
+                    {
+                        update_action = render_update_dialog(ctx, upd_state, locale, &palette);
+                    }
+                    if let Some((sid, _)) = &session_actions
+                        && close_tab_id != Some(*sid)
+                        && let Some(tab) = self.sessions.iter_mut().find(|s| s.id == *sid)
+                    {
+                        apply_session_cursor(ctx, &surf.window, tab);
                     }
                 }
-
-                // Modals rendered on top of Main Window
-                if !self.connecting.is_empty() && self.pending_prompts.is_empty() {
-                    let entries: Vec<ConnectingEntry<'_>> = self
-                        .connecting
-                        .iter()
-                        .map(|conn| ConnectingEntry {
-                            attempt_id: conn.attempt_id,
-                            target: conn.target.as_str(),
-                            stage: &conn.stage,
-                        })
-                        .collect();
-                    cancel_connect_attempt =
-                        render_connecting_modal(ctx, &entries, locale, &palette);
-                }
-                if let Some(ref mut auth) = self.auth_dialog {
-                    auth_action = render_auth_dialog(
-                        ctx,
-                        auth,
-                        active_backend,
-                        remember_passwords_allowed,
-                        locale,
+                WindowRole::Settings => {
+                    frame_action = window_frame::plain_title_bar(
+                        root_ui,
                         &palette,
-                    );
-                }
-                if let Some(ref mut unlock_state) = self.vault_unlock_dialog {
-                    vault_unlock_action =
-                        render_vault_unlock_dialog(ctx, unlock_state, locale, &palette);
-                }
-                if let Some(pending) = self.pending_prompts.front() {
-                    security_decision = render_security_prompt_modal_with_queue(
-                        ctx,
-                        &pending.prompt,
-                        self.pending_prompts.len(),
-                        locale,
-                        &palette,
-                    );
-                }
-                if self.inbound_server.pending_approval_count() > 0 {
-                    render_inbound_approval_modal(ctx, &mut self.inbound_server, locale, &palette);
-                }
-                if !self.update_in_settings
-                    && let Some(ref upd_state) = self.update_dialog
-                {
-                    update_action = render_update_dialog(ctx, upd_state, locale, &palette);
-                }
-                if self.about_open {
-                    about_actions = render_about_modal(
-                        ctx,
-                        &mut self.about_open,
                         surf.app_icon_tex.as_ref(),
-                        locale,
-                        &palette,
+                        tr(locale, TextKey::SettingsTitle),
                     );
-                }
-                if let Some((sid, _)) = &session_actions
-                    && close_tab_id != Some(*sid)
-                    && let Some(tab) = self.sessions.iter_mut().find(|s| s.id == *sid)
-                {
-                    apply_session_cursor(ctx, &surf.window, tab);
-                }
-            }
-            WindowRole::Settings => {
-                let view = SettingsView {
-                    locale,
-                    theme_pref: self.theme_pref,
-                    palette: &palette,
-                    startup_update_check: self.startup_update_check,
-                    save_thumbnails: self.save_thumbnails,
-                    update_checking: self.update_checking,
-                    update_available_version: self
-                        .available_update
+                    let view = SettingsView {
+                        locale,
+                        theme_pref: self.theme_pref,
+                        palette: &palette,
+                        startup_update_check: self.startup_update_check,
+                        save_thumbnails: self.save_thumbnails,
+                        update_checking: self.update_checking,
+                        update_available_version: self
+                            .available_update
+                            .as_ref()
+                            .map(|u| u.latest_version.as_str()),
+                        known_identities: &self.known_servers.identities,
+                        unencrypted_approvals: &self.known_servers.unencrypted_approvals,
+                        encrypted_only_hosts: &self.known_servers.encrypted_only,
+                        password_storage: PasswordStorageView {
+                            active_backend,
+                            remember_passwords_allowed,
+                            vault_status,
+                            vault_timeout_secs,
+                            vault_busy: self.vault_op_in_flight.is_some(),
+                            vault_error: self.vault_error.as_deref(),
+                            vault_notice: self.vault_notice.as_deref(),
+                        },
+                    };
+                    let update = self
+                        .update_dialog
                         .as_ref()
-                        .map(|u| u.latest_version.as_str()),
-                    known_identities: &self.known_servers.identities,
-                    unencrypted_approvals: &self.known_servers.unencrypted_approvals,
-                    encrypted_only_hosts: &self.known_servers.encrypted_only,
-                    password_storage: PasswordStorageView {
-                        active_backend,
-                        remember_passwords_allowed,
-                        vault_status,
-                        vault_timeout_secs,
-                        vault_busy: self.vault_op_in_flight.is_some(),
-                        vault_error: self.vault_error.as_deref(),
-                        vault_notice: self.vault_notice.as_deref(),
-                    },
-                };
-                let update = self
-                    .update_dialog
-                    .as_ref()
-                    .filter(|_| self.update_in_settings);
-                let can_escape = !self.settings_dialog.about_open
-                    && update.is_none()
-                    && !egui::Popup::is_any_open(ctx)
-                    && !ctx.egui_wants_keyboard_input();
-                settings_actions = render_settings_page(
-                    root_ui,
-                    &mut self.settings_dialog,
-                    &mut self.quick_form,
-                    &view,
-                );
-                if let Some(state) = update {
-                    update_action = render_update_dialog(ctx, state, locale, &palette);
-                }
-                if self.settings_dialog.about_open {
-                    about_actions = render_about_modal(
-                        ctx,
-                        &mut self.settings_dialog.about_open,
+                        .filter(|_| self.update_in_settings);
+                    let can_escape = update.is_none()
+                        && !egui::Popup::is_any_open(ctx)
+                        && !ctx.egui_wants_keyboard_input();
+                    settings_actions = render_settings_page(
+                        root_ui,
+                        &mut self.settings_dialog,
+                        &mut self.quick_form,
                         surf.app_icon_tex.as_ref(),
-                        locale,
-                        &palette,
+                        &view,
                     );
+                    if let Some(state) = update {
+                        update_action = render_update_dialog(ctx, state, locale, &palette);
+                    }
+                    close_settings = ctx.input_mut(|i| {
+                        i.consume_key(egui::Modifiers::COMMAND, egui::Key::W)
+                            || (can_escape
+                                && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                    });
                 }
-                settings_actions.close |= ctx.input_mut(|i| {
-                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::W)
-                        || (can_escape && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-                });
-            }
-            WindowRole::DetachedSession { session_id } => {
-                if let Some(tab) = self.sessions.iter_mut().find(|s| s.id == session_id) {
-                    let act =
-                        render_session_view(root_ui, tab, active_fb_tex, true, locale, &palette);
-                    session_actions = Some((session_id, act));
-                    apply_session_cursor(ctx, &surf.window, tab);
-                }
-            }
-            WindowRole::MultiSurfaceMonitor {
-                session_id,
-                monitor_index,
-            } => {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
-                    .show(root_ui, |ui| {
-                        if let Some((tex_id, fb_w, fb_h)) = active_fb_tex
-                            && let Some(tab) = self.sessions.iter().find(|s| s.id == session_id)
-                        {
-                            let avail = ui.available_rect_before_wrap();
-                            let layout = crate::session_state::compute_viewport_layout(
-                                avail,
-                                fb_w,
-                                fb_h,
-                                &tab.screens,
-                                MonitorSelection::Single(monitor_index),
-                                ScalingMode::Fit,
-                                &mut surf.multi_pan,
-                            );
-                            ui.painter().image(
-                                tex_id,
-                                layout.image_rect,
-                                layout.uv_rect,
-                                egui::Color32::WHITE,
+                WindowRole::DetachedSession { session_id } => {
+                    if let Some(tab) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+                        if !tab.fullscreen {
+                            frame_action = window_frame::plain_title_bar(
+                                root_ui,
+                                &palette,
+                                surf.app_icon_tex.as_ref(),
+                                tab.display_title(),
                             );
                         }
-                    });
+                        let act = render_session_view(
+                            root_ui,
+                            tab,
+                            active_fb_tex,
+                            true,
+                            locale,
+                            &palette,
+                        );
+                        session_actions = Some((session_id, act));
+                        apply_session_cursor(ctx, &surf.window, tab);
+                    }
+                }
+                WindowRole::MultiSurfaceMonitor {
+                    session_id,
+                    monitor_index,
+                } => {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
+                        .show(root_ui, |ui| {
+                            if let Some((tex_id, fb_w, fb_h)) = active_fb_tex
+                                && let Some(tab) = self.sessions.iter().find(|s| s.id == session_id)
+                            {
+                                let avail = ui.available_rect_before_wrap();
+                                let layout = crate::session_state::compute_viewport_layout(
+                                    avail,
+                                    fb_w,
+                                    fb_h,
+                                    &tab.screens,
+                                    MonitorSelection::Single(monitor_index),
+                                    ScalingMode::Fit,
+                                    &mut surf.multi_pan,
+                                );
+                                ui.painter().image(
+                                    tex_id,
+                                    layout.image_rect,
+                                    layout.uv_rect,
+                                    egui::Color32::WHITE,
+                                );
+                            }
+                        });
+                }
+            }
+            if window_frame::has_custom_frame(role) && surf.window.fullscreen().is_none() {
+                let button = window_frame::window_buttons(ctx, &palette, maximized, locale);
+                frame_action = button.or(frame_action);
+            }
+            if let Some(direction) = resize_direction {
+                ctx.set_cursor_icon(window_frame::resize_cursor(direction));
             }
         });
 
@@ -4608,6 +4653,10 @@ impl ViewerApp {
 
         for id in full_output.textures_delta.free.drain() {
             surf.egui_renderer.free_texture(&id);
+        }
+
+        if let Some(action) = frame_action {
+            window_frame::apply(&surf.window, action);
         }
 
         // Dispatch post-frame UI actions cleanly
@@ -4706,7 +4755,7 @@ impl ViewerApp {
                             replace_session_id,
                             ..
                         }) => {
-                            self.address_book.direct_target.clone_from(&opts.target);
+                            self.address_book.query.clone_from(&opts.target);
                             let msg = format!(
                                 "{}: {}",
                                 t(
@@ -4753,18 +4802,51 @@ impl ViewerApp {
             ));
             self.request_redraw_all();
         }
-        if settings_actions.check_updates || about_actions.check_updates {
+        if settings_actions.check_updates {
             self.update_in_settings = role == WindowRole::Settings;
             self.start_update_check(false);
         }
         self.apply_address_book_actions(ab_actions);
         self.apply_settings_actions(settings_actions);
-        self.apply_about_actions(about_actions);
+        if close_settings {
+            self.close_settings_window();
+        }
         if let Some((sid, act)) = session_actions {
             self.apply_session_ui_actions(sid, window_id, act);
         }
         if self.active_tab != prev_active_tab {
             self.sync_clipboard_for_focused_session();
+        }
+        if frame_action == Some(FrameAction::Close) {
+            self.close_window(event_loop, window_id);
+        }
+    }
+
+    /// Handles the close button of a window.
+    fn close_window(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId) {
+        match self.windows.get(&window_id).map(|s| s.role) {
+            Some(WindowRole::Settings) => self.close_settings_window(),
+            Some(WindowRole::Main) => {
+                self.shutdown_all();
+                event_loop.exit();
+            }
+            Some(WindowRole::DetachedSession { session_id }) => {
+                // Closing a detached window cleanly re-attaches it or closes if already disconnected
+                let disconnected = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == session_id)
+                    .is_some_and(|s| s.closed_reason.is_some());
+                if disconnected {
+                    self.close_session(session_id);
+                } else {
+                    self.pending_reattach_requests.push((session_id, window_id));
+                }
+            }
+            Some(WindowRole::MultiSurfaceMonitor { .. }) => {
+                self.remove_window(window_id);
+            }
+            None => {}
         }
     }
 
@@ -5071,7 +5153,7 @@ impl ViewerApp {
                 && matches!(&key_event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("k"))
             {
                 self.active_tab = MainTab::AddressBook;
-                self.address_book.focus_direct_bar = true;
+                self.address_book.focus_search = true;
                 self.request_redraw_all();
                 return;
             }
@@ -5176,6 +5258,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                 .with_inner_size(LogicalSize::new(f64::from(pl.width), f64::from(pl.height)))
                 .with_position(PhysicalPosition::new(pl.x, pl.y))
                 .with_maximized(pl.maximized);
+            self.normal_placement = Some(pl);
         }
 
         match event_loop.create_window(attrs) {
@@ -5446,14 +5529,10 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                     self.staged_update = Some(staged.clone());
                     // Do not reopen the update modal if the user dismissed it while downloading.
                     if self.update_dialog.is_some() {
-                        if let Some(update) = self.available_update.clone() {
-                            self.update_dialog = Some(UpdateDialogState::ReadyToInstall {
-                                update: Box::new(update),
-                                staged,
-                            });
-                        } else {
-                            self.update_dialog = None;
-                        }
+                        self.update_dialog = self
+                            .available_update
+                            .is_some()
+                            .then_some(UpdateDialogState::ReadyToInstall { staged });
                     } else {
                         self.info_note = Some(
                             t(
@@ -5923,6 +6002,27 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
             }
         }
 
+        if let Some(surf) = self.windows.get_mut(&window_id) {
+            match &event {
+                WindowEvent::CursorMoved { position, .. } => {
+                    let pos = position.to_logical::<f32>(surf.window.scale_factor());
+                    surf.pointer = Some(egui::pos2(pos.x, pos.y));
+                }
+                WindowEvent::CursorLeft { .. } => surf.pointer = None,
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: winit::event::MouseButton::Left,
+                    ..
+                } => {
+                    if let Some(direction) = surf.resize_direction() {
+                        let _ = surf.window.drag_resize_window(direction);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+
         // Feed event to window's `egui_winit::State`
         let egui_consumed = if let Some(surf) = self.windows.get_mut(&window_id) {
             if let WindowEvent::ModifiersChanged(m) = event {
@@ -5938,33 +6038,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
         };
 
         match event {
-            WindowEvent::CloseRequested => {
-                let role = self.windows.get(&window_id).map(|s| s.role);
-                match role {
-                    Some(WindowRole::Settings) => self.close_settings_window(),
-                    Some(WindowRole::Main) => {
-                        self.shutdown_all();
-                        event_loop.exit();
-                    }
-                    Some(WindowRole::DetachedSession { session_id }) => {
-                        // Closing a detached window cleanly re-attaches it or closes if already disconnected
-                        let disconnected = self
-                            .sessions
-                            .iter()
-                            .find(|s| s.id == session_id)
-                            .is_some_and(|s| s.closed_reason.is_some());
-                        if disconnected {
-                            self.close_session(session_id);
-                        } else {
-                            self.pending_reattach_requests.push((session_id, window_id));
-                        }
-                    }
-                    Some(WindowRole::MultiSurfaceMonitor { .. }) => {
-                        self.remove_window(window_id);
-                    }
-                    None => {}
-                }
-            }
+            WindowEvent::CloseRequested => self.close_window(event_loop, window_id),
             WindowEvent::Resized(phys) => {
                 if Some(window_id) == self.main_window_id {
                     self.placement_dirty_at = Some(Instant::now());
@@ -5974,8 +6048,11 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                     && s.auto_resize
                     && s.extended_desktop_supported
                 {
-                    let w = u16::try_from(phys.width.clamp(320, 7680)).unwrap_or(1280);
-                    let h = u16::try_from(phys.height.clamp(240, 4320)).unwrap_or(720);
+                    let scale = self
+                        .windows
+                        .get(&window_id)
+                        .map_or(1.0, |surf| surf.window.scale_factor());
+                    let (w, h) = s.viewport_pixels(phys, scale);
                     s.pending_resize = Some((w, h, Instant::now() + Duration::from_millis(250)));
                 }
             }
@@ -6027,117 +6104,6 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
     }
 }
 
-fn render_session_tabs(
-    root_ui: &mut egui::Ui,
-    sessions: &[SessionTab],
-    active_tab: &mut MainTab,
-    locale: Locale,
-    palette: &AppPalette,
-) -> Option<u64> {
-    if sessions
-        .iter()
-        .all(|session| session.detached_window.is_some())
-        || sessions
-            .iter()
-            .any(|session| *active_tab == MainTab::Session(session.id) && session.fullscreen)
-    {
-        return None;
-    }
-
-    let mut close_tab = None;
-    egui::Panel::top("main_tab_strip")
-        .frame(
-            egui::Frame::NONE
-                .fill(palette.topbar_bg)
-                .inner_margin(egui::Margin::symmetric(6, 2)),
-        )
-        .show(root_ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.spacing_mut().button_padding = egui::vec2(7.0, 2.0);
-                if tab_label(
-                    ui,
-                    palette,
-                    *active_tab == MainTab::AddressBook,
-                    t(locale, "Adres Defteri", "Address Book"),
-                )
-                .clicked()
-                {
-                    *active_tab = MainTab::AddressBook;
-                }
-                ui.separator();
-                let selection_key = ui.make_persistent_id("visible_session_tab");
-                let previous_tab = ui.ctx().data_mut(|data| {
-                    let previous = data.get_temp::<MainTab>(selection_key);
-                    data.insert_temp(selection_key, *active_tab);
-                    previous
-                });
-                egui::ScrollArea::horizontal().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for session in sessions.iter().filter(|s| s.detached_window.is_none()) {
-                            let tab = MainTab::Session(session.id);
-                            let selected = *active_tab == tab;
-                            ui.push_id(session.id, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 1.0;
-                                    if session.closed_reason.is_some() {
-                                        paint_status_dot(
-                                            ui,
-                                            palette.danger,
-                                            t(locale, "Bağlantı kesildi", "Disconnected"),
-                                        );
-                                    }
-                                    let title = if session.chat_unread > 0 {
-                                        format!(
-                                            "{} ({})",
-                                            session.display_title(),
-                                            session.chat_unread
-                                        )
-                                    } else {
-                                        session.display_title().to_owned()
-                                    };
-                                    let response = ui
-                                        .scope(|ui| {
-                                            ui.set_max_width(148.0);
-                                            tab_label(ui, palette, selected, &title)
-                                        })
-                                        .inner
-                                        .on_hover_text(&title);
-                                    if response.clicked() {
-                                        *active_tab = tab;
-                                    }
-                                    let close = tiny_icon_button(
-                                        ui,
-                                        palette,
-                                        ToolbarIcon::Disconnect,
-                                        true,
-                                        t(locale, "Oturumu kapat", "Close session"),
-                                    );
-                                    if selected && previous_tab != Some(tab) {
-                                        close.scroll_to_me(None);
-                                    }
-                                    if close.clicked() {
-                                        close_tab = Some(session.id);
-                                    }
-                                });
-                            });
-                        }
-                    });
-                });
-            });
-        });
-    close_tab
-}
-
-fn tab_label(
-    ui: &mut egui::Ui,
-    palette: &AppPalette,
-    selected: bool,
-    label: &str,
-) -> egui::Response {
-    crate::theme::board_tab(ui, palette, selected, label)
-}
-
 fn apply_session_cursor(ctx: &egui::Context, window: &Window, tab: &mut SessionTab) {
     let local_pos = ctx.pointer_hover_pos().filter(|&pos| {
         window.has_focus()
@@ -6168,6 +6134,11 @@ fn is_pointer_on_remote_viewport(
     }
 }
 
+mod window_frame;
+
+#[cfg(test)]
+mod gallery;
+
 #[cfg(test)]
 mod icon_tests {
     use super::*;
@@ -6193,13 +6164,11 @@ mod icon_tests {
                 mdns_scanning: false,
                 update_available_version: None,
                 settings_open: false,
-                about_open: false,
                 listening_addr: None,
                 last_error: None,
                 info_note: None,
                 password_save_backend: Some(SecretBackend::OsKeyring),
                 locale,
-                theme_pref: ThemePreference::System,
                 palette: &palette,
             };
             let mut frame = |events| {
@@ -6225,14 +6194,7 @@ mod icon_tests {
             let _ = frame(vec![]);
             let (output, _) = frame(vec![]);
             let title = text_rect(&output, "Studio");
-            let address = text_rect(
-                &output,
-                if width < 500.0 {
-                    "studio.local:5901"
-                } else {
-                    "studio.local"
-                },
-            );
+            let address = text_rect(&output, "studio.local:5901");
             assert!(address.right() < width - 70.0 && !title.intersects(address));
             let y = f32::midpoint(title.center().y, address.center().y);
             let mut click = |pos| {
@@ -6246,7 +6208,9 @@ mod icon_tests {
                 let _ = frame(vec![event(true)]);
                 frame(vec![event(false)]).1
             };
-            let star = click(egui::pos2(title.left() - 24.0, y));
+            // The pointer over the row shows the star left of the menu button.
+            let row_right = width - (if width < 760.0 { 14.0 } else { 24.0 });
+            let star = click(egui::pos2(row_right - 50.0, y));
             assert_eq!(star.toggle_favorite.as_ref(), Some(&bookmark.id));
             assert!(star.connect_bookmark.is_none());
             let launch = click(title.center());
@@ -6255,15 +6219,15 @@ mod icon_tests {
                 Some(&bookmark.id)
             );
             assert!(launch.toggle_favorite.is_none());
-            let menu = click(egui::pos2(width - (title.left() - 38.0) - 24.0, y));
+            let menu = click(egui::pos2(row_right - 20.0, y));
             assert!(menu.connect_bookmark.is_none() && menu.toggle_favorite.is_none());
             let (popup, _) = frame(vec![]);
-            let properties = text_rect(&popup, t(locale, "Özellikler / Ayarlar", "Properties"));
-            assert!(properties.left() >= 0.0 && properties.right() <= width);
+            let edit = text_rect(&popup, t(locale, "Düzenle…", "Edit…"));
+            assert!(edit.left() >= 0.0 && edit.right() <= width);
         }
     }
 
-    fn headless_session(id: u64) -> SessionTab {
+    pub(super) fn headless_session(id: u64) -> SessionTab {
         let (input_tx, _) = rfb_client::queue();
         SessionTab {
             id,
@@ -6295,6 +6259,7 @@ mod icon_tests {
             pan: egui::Vec2::ZERO,
             bump_scroll_speed: 14.0,
             last_layout: None,
+            chrome: egui::Vec2::ZERO,
             viewport_layer_id: None,
             toolbar_pinned: true,
             toolbar_revealed_until: None,
@@ -6343,7 +6308,7 @@ mod icon_tests {
         }
     }
 
-    fn text_rect(output: &egui::FullOutput, label: &str) -> egui::Rect {
+    pub(super) fn text_rect(output: &egui::FullOutput, label: &str) -> egui::Rect {
         fn find(shape: &egui::Shape, label: &str) -> Option<egui::Rect> {
             match shape {
                 egui::Shape::Text(text) if text.galley.job.text == label => {
@@ -6402,7 +6367,14 @@ mod icon_tests {
                         ..Default::default()
                     },
                     |ui| {
-                        render_session_tabs(ui, &tabs, &mut active_tab, locale, &palette);
+                        window_frame::main_title_bar(
+                            ui,
+                            &tabs,
+                            &mut active_tab,
+                            None,
+                            locale,
+                            &palette,
+                        );
                         render_session_view(
                             ui,
                             &mut tabs[0],
@@ -6425,19 +6397,28 @@ mod icon_tests {
             let output = frame(Vec::new());
             let tools = text_rect(&output, t(locale, "Araçlar", "Tools"));
             assert!(
-                tools.center().x < width && tools.bottom() < 60.0,
+                tools.center().x < width && tools.bottom() < 80.0,
                 "toolbar geometry: {tools:?}"
             );
-            let tab = text_rect(&output, t(locale, "Adres Defteri", "Address Book"));
-            assert!(tab.bottom() < 27.0);
+            let tab = text_rect(&output, t(locale, "Cihazlar", "Devices"));
+            assert!(tab.bottom() < 32.0);
             let output = click(&mut frame, tools.center());
-            let files = text_rect(&output, t(locale, "Dosya Yöneticisi", "File Manager"));
-            assert!(files.left() >= 0.0 && files.right() <= width);
-            let clipboard = text_rect(&output, t(locale, "Pano Senkronizasyonu", "Clipboard Sync"));
+            for label in [t(locale, "Dosyalar", "Files"), t(locale, "Güç", "Power")] {
+                let item = text_rect(&output, label);
+                assert!(
+                    item.left() >= 0.0 && item.right() <= width,
+                    "{label}: {item:?}"
+                );
+            }
+            // Another menu replaces the open one, and its submenu opens inside the window.
+            let keyboard = text_rect(&output, t(locale, "Klavye", "Keyboard"));
+            let output = click(&mut frame, keyboard.center());
+            let clipboard = text_rect(&output, t(locale, "Pano paylaşımı", "Clipboard sharing"));
             let output = click(&mut frame, clipboard.center());
-            let _ = text_rect(&output, t(locale, "Pano Gönder", "Send Clipboard"));
+            let send = text_rect(&output, t(locale, "Uzağa gönder", "Send to remote"));
+            assert!(send.left() >= 0.0 && send.right() <= width, "{send:?}");
             println!(
-                "{locale:?} dark={dark} width={width}: tab bottom {}, toolbar label bottom {}, tools and clipboard submenu reachable",
+                "{locale:?} dark={dark} width={width}: tab bottom {}, toolbar label bottom {}, menus and clipboard submenu reachable",
                 tab.bottom(),
                 tools.bottom()
             );
@@ -6445,11 +6426,11 @@ mod icon_tests {
     }
 
     #[test]
-    fn directory_menu_grows_when_tools_expand() {
-        for (width, locale, dark, with_labels) in [
-            (1180.0, Locale::Tr, false, false),
-            (440.0, Locale::En, true, false),
-            (540.0, Locale::Tr, false, true),
+    fn local_network_page_reaches_scan_and_listening() {
+        for (width, locale, dark) in [
+            (1180.0, Locale::Tr, false),
+            (440.0, Locale::En, true),
+            (540.0, Locale::Tr, false),
         ] {
             let ctx = egui::Context::default();
             crate::theme::configure_fonts(&ctx);
@@ -6459,29 +6440,19 @@ mod icon_tests {
             let mut defaults = LaunchOptions::default();
             let mut show_password = false;
             let mut toggled = false;
-            let mut bookmarks = vec![];
-            if with_labels {
-                let mut bm =
-                    crate::address_book::BookmarkEditorState::new_for_target("studio.local:5901")
-                        .to_bookmark();
-                bm.labels = "studio, work, lab".into();
-                bookmarks.push(bm);
-            }
             let view = AddressBookView {
-                bookmarks: &bookmarks,
+                bookmarks: &[],
                 recents: &[],
                 discovered: &[],
                 thumbnails: &HashMap::new(),
                 mdns_scanning: false,
                 update_available_version: None,
                 settings_open: false,
-                about_open: false,
                 listening_addr: None,
                 last_error: None,
                 info_note: None,
                 password_save_backend: Some(SecretBackend::OsKeyring),
                 locale,
-                theme_pref: ThemePreference::System,
                 palette: &palette,
             };
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 540.0));
@@ -6507,27 +6478,22 @@ mod icon_tests {
                 output.textures_delta.clear();
                 output
             };
-            let first = frame(Vec::new());
-            let lan = text_rect(&first, t(locale, "Yerel ağ", "LAN"));
-            let menu = click(&mut frame, lan.right_center() + egui::vec2(24.0, 0.0));
-            let tools = text_rect(&menu, tr(locale, TextKey::ToolsHeader));
-            let mut expanded = click(&mut frame, tools.center());
-            if with_labels {
-                // Allow the popup to finish scrolling past the team and label rows.
-                for _ in 0..30 {
-                    expanded = frame(Vec::new());
-                }
+            let mut output = frame(Vec::new());
+            if width < 760.0 {
+                output = click(&mut frame, egui::pos2(30.0, 26.0));
             }
-            let scan = text_rect(&expanded, tr(locale, TextKey::ScanLanMdns));
-            let listen = text_rect(&expanded, tr(locale, TextKey::StartListening));
+            let lan = text_rect(&output, t(locale, "Yerel ağ", "Local network"));
+            let page = click(&mut frame, lan.center());
+            let scan = text_rect(&page, tr(locale, TextKey::ScanLanMdns));
+            let listen = text_rect(&page, tr(locale, TextKey::StartListening));
             assert!(screen.contains_rect(scan) && screen.contains_rect(listen));
             let _ = click(&mut frame, listen.center());
-            assert!(toggled, "last menu action must be clickable at {width}");
+            assert!(toggled, "listening must be clickable at {width}");
         }
     }
 
     #[test]
-    fn editor_recovers_after_resize_and_about_fits_narrow_windows() {
+    fn editor_recovers_after_resize() {
         use crate::address_book::BookmarkEditorState;
         let ctx = egui::Context::default();
         crate::theme::configure_fonts(&ctx);
@@ -6544,16 +6510,14 @@ mod icon_tests {
             mdns_scanning: false,
             update_available_version: None,
             settings_open: false,
-            about_open: false,
             listening_addr: None,
             last_error: None,
             info_note: None,
             password_save_backend: Some(SecretBackend::OsKeyring),
             locale: Locale::Tr,
-            theme_pref: ThemePreference::Light,
             palette: &palette,
         };
-        let mut frame = |height, about| {
+        let mut frame = |height| {
             let mut out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -6563,43 +6527,33 @@ mod icon_tests {
                     ..Default::default()
                 },
                 |ui| {
-                    if about {
-                        render_about_modal(ui.ctx(), &mut true, None, view.locale, &palette);
-                    } else {
-                        render_address_book(
-                            ui,
-                            &mut book,
-                            &mut inbound,
-                            &mut defaults,
-                            &mut false,
-                            &view,
-                        );
-                    }
+                    render_address_book(
+                        ui,
+                        &mut book,
+                        &mut inbound,
+                        &mut defaults,
+                        &mut false,
+                        &view,
+                    );
                 },
             );
             out.textures_delta.clear();
             out
         };
         for _ in 0..3 {
-            let _ = frame(320.0, false);
+            let _ = frame(320.0);
         }
-        for (about, key) in [(false, TextKey::Save), (true, TextKey::Close)] {
-            for _ in 0..3 {
-                let _ = frame(540.0, about);
-            }
-            let output = frame(540.0, about);
-            let button = text_rect(&output, tr(view.locale, key));
-            assert!(button.right() < 440.0 && button.bottom() < 540.0);
-            let id = egui::Id::unique(if about {
-                "app_about_modal"
-            } else {
-                "bookmark_properties_modal"
-            });
-            let Some(modal) = ctx.memory(|m| m.area_rect(id)) else {
-                panic!("missing modal {id:?}");
-            };
-            assert!(modal.left() >= 8.0 && modal.right() <= 432.0, "{modal:?}");
+        for _ in 0..3 {
+            let _ = frame(540.0);
         }
+        let output = frame(540.0);
+        let button = text_rect(&output, tr(view.locale, TextKey::Save));
+        assert!(button.right() < 440.0 && button.bottom() < 540.0);
+        let id = egui::Id::unique("bookmark_properties_modal");
+        let Some(modal) = ctx.memory(|m| m.area_rect(id)) else {
+            panic!("missing modal {id:?}");
+        };
+        assert!(modal.left() >= 8.0 && modal.right() <= 432.0, "{modal:?}");
     }
 
     #[test]
@@ -6610,6 +6564,7 @@ mod icon_tests {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(440.0, 540.0));
         let mut session = headless_session(1);
         session.target = "office-workstation-03.west.corporate.example.org:5901".into();
+        session.file_manager.remote_supported = true;
         session.file_manager.local_entries = (0..16)
             .map(|i| crate::file_manager::LocalFileEntry {
                 name: format!("report-{i}.txt"),
@@ -6640,11 +6595,11 @@ mod icon_tests {
             let out = frame();
             if info {
                 assert!(screen.contains_rect(text_rect(&out, &session.target)));
-                let version = text_rect(&out, "RFB Version:");
-                let resolution = text_rect(&out, "Resolution:");
+                let version = text_rect(&out, "Protocol");
+                let resolution = text_rect(&out, "Resolution");
                 assert!(resolution.center().y - version.center().y < 80.0);
             } else {
-                for label in ["Upload", "Download", "+"] {
+                for label in ["Upload", "Download", "Allow file transfer"] {
                     assert!(screen.contains_rect(text_rect(&out, label)), "{label}");
                 }
             }
@@ -6652,6 +6607,7 @@ mod icon_tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn local_headless_address_book_and_settings_check() {
         use crate::settings_ui::SettingsTab;
 
@@ -6680,13 +6636,11 @@ mod icon_tests {
                         mdns_scanning: false,
                         update_available_version: None,
                         settings_open: tab.is_some(),
-                        about_open: false,
                         listening_addr: None,
                         last_error: None,
                         info_note: None,
                         password_save_backend: Some(SecretBackend::OsKeyring),
                         locale,
-                        theme_pref: ThemePreference::Dark,
                         palette: &palette,
                     };
                     if let Some(tab) = tab {
@@ -6697,6 +6651,7 @@ mod icon_tests {
                                 ..Default::default()
                             },
                             &mut defaults,
+                            None,
                             &SettingsView {
                                 locale,
                                 theme_pref: ThemePreference::Dark,
@@ -6732,9 +6687,13 @@ mod icon_tests {
             (1064.0, Locale::En),
         ] {
             let first = render(width, locale, None);
-            let connect = text_rect(&first, tr(locale, TextKey::Connect));
-            assert!(connect.right() <= width && connect.center().x > width * 0.5);
-            assert!(text_rect(&first, t(locale, "+ Yeni cihaz", "+ New device")).right() <= width);
+            let field = t(
+                locale,
+                "Cihaz ara ya da adres yaz",
+                "Search devices or type an address",
+            );
+            assert!(text_rect(&first, field).right() <= width - 40.0);
+            assert!(text_rect(&first, t(locale, "Yeni cihaz", "New device")).right() <= width);
             for (tab, key) in [
                 (SettingsTab::Connection, TextKey::SettingsEncryptionLabel),
                 (SettingsTab::General, TextKey::SettingsLanguageLabel),
@@ -6742,9 +6701,10 @@ mod icon_tests {
             ] {
                 let _ = render(width, locale, Some(tab));
                 let page = render(width, locale, Some(tab));
-                let close = text_rect(&page, tr(locale, TextKey::Close));
+                let about = text_rect(&page, t(locale, "Hakkında", "About"));
                 assert!(
-                    close.left() > width * 0.75 && close.right() <= width && close.bottom() < 40.0
+                    about.left() >= 0.0 && about.right() <= width,
+                    "{width}: {about:?}"
                 );
                 let label = text_rect(&page, tr(locale, key));
                 assert!(label.left() >= 15.0, "{tab:?} at {width}: {label:?}");

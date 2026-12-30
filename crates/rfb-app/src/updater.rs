@@ -91,16 +91,10 @@ pub struct AvailableUpdate {
     pub current_version: String,
     /// Latest semantic version string without leading `v` (e.g., `"0.2.0"`).
     pub latest_version: String,
-    /// Original GitHub tag name (e.g., `"v0.2.0"`).
-    pub tag_name: String,
-    /// Release title from GitHub.
-    pub release_name: String,
     /// Markdown release notes body.
     pub release_notes: String,
     /// Browser URL for the GitHub release page.
     pub html_url: String,
-    /// Optional ISO-8601 publication timestamp.
-    pub published_at: Option<String>,
     /// Best matching downloadable artifact for the current OS / install mode.
     pub asset: Option<ReleaseAssetInfo>,
     /// Installation strategy for `asset`.
@@ -152,12 +146,8 @@ pub enum ApplyOutcome {
 struct GitHubReleaseDto {
     tag_name: String,
     #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
     body: Option<String>,
     html_url: String,
-    #[serde(default)]
-    published_at: Option<String>,
     #[serde(default)]
     assets: Vec<GitHubAssetDto>,
 }
@@ -343,20 +333,12 @@ pub async fn check_for_updates(repo: &str) -> Result<UpdateCheckResult, String> 
         None => Err("no compatible downloadable asset found for this platform".to_owned()),
     };
 
-    let release_name = dto
-        .name
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| dto.tag_name.clone());
-
     Ok(UpdateCheckResult::UpdateAvailable(Box::new(
         AvailableUpdate {
             current_version,
             latest_version: normalized_latest,
-            tag_name: dto.tag_name,
-            release_name,
             release_notes: dto.body.unwrap_or_default(),
             html_url: dto.html_url,
-            published_at: dto.published_at,
             asset,
             install_kind,
             expected_sha256,
@@ -662,11 +644,8 @@ mod tests {
         let update = AvailableUpdate {
             current_version: "0.1.0".to_owned(),
             latest_version: "0.2.0".to_owned(),
-            tag_name: "v0.2.0".to_owned(),
-            release_name: String::new(),
             release_notes: String::new(),
             html_url: String::new(),
-            published_at: None,
             asset: Some(ReleaseAssetInfo {
                 name: "rustvnc-v0.2.0-x64.msi".to_owned(),
                 download_url: "https://github.com/example/example/releases/download/a.msi"

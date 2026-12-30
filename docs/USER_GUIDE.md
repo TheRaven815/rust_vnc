@@ -4,12 +4,14 @@
 
 ## Quick Start
 
-### Launch the Desktop Address Book
+### Open the Desktop App
 ```bash
 rustvnc
 # or explicitly:
 rustvnc gui
 ```
+
+The field at the top of the window searches your devices and also takes an address. Type part of a name and press `Enter` to open the highlighted device, or type an address such as `192.0.2.10:5900` and press `Enter` to connect. `Ctrl+K` moves to the field. The button at its right end shows the options for this connection: user name, password, encryption, encoding and proxy.
 
 ### Direct Connect via CLI
 ```bash
@@ -32,33 +34,35 @@ If a `rustvnc` window is already running, the new target is forwarded over local
 ```bash
 rustvnc listen --bind 0.0.0.0:5500
 ```
-Or toggle **Start Listening** in the Address Book sidebar under **Tools -> Reverse VNC**.
+Or open **Local network** in the sidebar and choose **Start waiting** under **Reverse connection**.
 
 ### Local Network Discovery (mDNS / Bonjour)
 ```bash
 rustvnc discover --timeout-secs 3
 ```
-Or click **Scan LAN (mDNS)** in the Address Book sidebar to list `_rfb._tcp.local.` servers.
+Or open **Local network** in the sidebar and choose **Scan network** to list `_rfb._tcp.local.` servers.
 
 On Windows, RustVNC is a desktop program, so the terminal does not wait for its commands and shows the next prompt before their output. In scripts, use `start /wait rustvnc ...` or pipe the output, e.g. `rustvnc info | more`.
 
 ## Session Controls & Shortcuts
 
 - **Toolbar:**
-  - **Windowed mode:** Docked compact vector-icon bar above the remote desktop (never covers remote Linux/macOS top panels; collapsible with the chevron icon).
-  - **Fullscreen mode:** Auto-hiding floating pill revealed when the cursor touches the top `5px` edge (pin/unpin via the pin icon).
-- **Keyboard Grab (`Ctrl+Shift+G`):** Sends system shortcuts (`Alt+Tab`, `Win` / `Super`, `Ctrl+Esc`, `Alt+F4`, `PrtSc`) to the remote desktop instead of the local one. Turned on automatically in fullscreen and off in windowed mode; toggle it anytime from the toolbar or with the shortcut.
+  - Three menus hold the session controls. **View** has scaling, monitors, quality and pointer options. **Keyboard** has key combinations, system shortcuts, view only and clipboard options. **Tools** has files, chat, drawing, recording, audio and power.
+  - **Windowed mode:** The toolbar sits above the remote desktop and never covers it. Hide it with the arrow at its right end; **Show toolbar** in the status bar brings it back.
+  - **Full screen:** The toolbar appears when the pointer touches the top edge. Use the pin to keep it visible.
+- **Status bar:** The line below the remote desktop shows whether the connection is encrypted, whether you are only viewing, the resolution, the frame rate and the delay.
+- **Keyboard Grab (`Ctrl+Shift+G`):** Sends system shortcuts (`Alt+Tab`, `Win` / `Super`, `Ctrl+Esc`, `Alt+F4`, `PrtSc`) to the remote desktop instead of the local one. Turned on automatically in fullscreen and off in windowed mode; toggle it anytime with **Keyboard -> Send system shortcuts to remote** or with the shortcut.
   - It only works while the session has the keyboard focus. `F8`, `F11` and `Ctrl+Shift+G` stay local so that you can always leave.
-  - `Ctrl+Alt+Del` always stays with the local system; send it from the Special Keys menu.
+  - `Ctrl+Alt+Del` always stays with the local system; send it from the **Keyboard** menu.
   - On Linux it needs an X11 desktop or a Wayland compositor that supports `keyboard-shortcuts-inhibit` (GNOME, KDE Plasma, Sway and others). It is not available on macOS.
-- **Special Keys Menu:** Send `Ctrl+Alt+Del`, `Alt+Tab`, `Win/Super`, `PrtSc`, `Ctrl+Shift+Esc`, or type clipboard text as keystrokes (useful on login screens where clipboard paste is disabled).
+- **Keyboard Menu:** Send `Ctrl+Alt+Del`, `Alt+Tab`, `Win/Super`, `PrtSc`, `Ctrl+Shift+Esc`, or type clipboard text as keystrokes (useful on login screens where clipboard paste is disabled).
 - **Multi-Session & Multi-Monitor:**
   - Open multiple servers as tabs in one window.
-  - Click **Detach** on any tab to pop it into an independent OS window (and **Re-attach** anytime).
-  - Switch between **All Screens** or individual remote monitors, or open each monitor in its own window (`MultiSurface`).
+  - Choose **Tools -> Open in separate window** to move a session to its own window, and **Move back to main window** to return it.
+  - Under **View -> Monitors**, show all monitors or a single one, or open each monitor in its own window.
 - **Additional Channels:**
   - **Screen Recorder:** Saves frames to a pure-Rust RIFF/AVI file in your data directory.
-  - **File Manager:** Dual-pane local ↔ remote file browser over the UltraVNC `rfbFileTransfer (7)` protocol (supported by `rustvnc-server`, UltraVNC, and compatible servers).
+  - **Files:** Two-pane local ↔ remote file browser over the UltraVNC `rfbFileTransfer (7)` protocol (supported by `rustvnc-server`, UltraVNC, and compatible servers).
   - **Chat:** Real-time session chat over RFB `TextChat (11)`.
   - **Audio:** PCM playback stream over `QEMU Audio (-259)`.
   - **Annotations:** Draw pen, highlighter, arrow, and laser pointers over the viewport.
@@ -71,7 +75,7 @@ On Windows, RustVNC is a desktop program, so the terminal does not wait for its 
   - `PreferOn` *(default)* — negotiates strongest encryption; prompts before falling back to `VncAuth`/`None`.
   - `PreferOff` / `AlwaysOff` — legacy compatibility modes.
 - **TOFU Host Verification (`SecVerifier`):** On first connection to an encrypted server, `rustvnc` displays the SHA-256 fingerprint and human-readable word digest. If the host key changes, or if a known server switches between X.509 and RSA identity types, a strong warning prompts you to reject or explicitly trust the new identity.
-- **Encryption Downgrade Protection & Known Servers:** If a server previously completed an encrypted connection and later negotiates an unencrypted session, `rustvnc` displays a downgrade warning even if an older unencrypted approval exists; downgrade approvals apply only once and cannot be remembered. Open **Settings -> Known servers** to inspect or remove saved identities and unencrypted approvals (removing a server's records also clears its encrypted-session history so you can start over).
+- **Encryption Downgrade Protection & Known Servers:** If a server previously completed an encrypted connection and later negotiates an unencrypted session, `rustvnc` displays a downgrade warning even if an older unencrypted approval exists; downgrade approvals apply only once and cannot be remembered. Open **Settings -> Servers** to inspect or remove saved identities and unencrypted approvals (removing a server's records also clears its encrypted-session history so you can start over).
 - **Standalone Server Auth & Rate Limits (`rustvnc-server`):** When `--username` and `--password` are set, only username/password methods (`X509Plain` and `RA256` with username) are enabled by default. Use `--allow-x509-vnc` to opt in to `X509Vnc` or `--allow-vnc-auth` for legacy unencrypted `VncAuth` (both DES-based, using only the first 8 password bytes). The server enforces handshake timeouts, per-IP pending-handshake caps, and temporary IP blocking after 5 consecutive failed logins.
 - **Server Redirects (`ClientRedirect -311`):** Before following a server-requested redirect, `rustvnc` displays the sanitized destination address and closes the prior connection upon acceptance. The current session's password is never sent to the new server; if the new host requires authentication (and you do not already have a saved password for that new host and account), the credentials dialog opens in the same tab.
 - **Credential Storage:** Saved passwords are stored per `(host, port, username)` so multiple users on the same server never share or overwrite each other's entry (older `host:port` entries continue to work when unambiguous and are migrated only after a successful login). The native OS Keyring is used by default (Windows Credential Manager, macOS Keychain, Linux Secret Service). Under **Settings -> Passwords**, you can optionally create and switch to a local encrypted Master Password Vault (`Argon2id` + `AES-256-GCM`) with idle auto-lock (`PasswordMasterTimeout`, default 15 minutes), master password rotation, two-step wipe, and verified migration of known servers' saved passwords when switching backends. Set `RememberPasswords = false` in `config.toml` to disable saving passwords. Clearing password buffers and UI input undo history is best-effort and cannot guarantee that copies never linger in OS, GPU, or allocator memory.
@@ -79,7 +83,7 @@ On Windows, RustVNC is a desktop program, so the terminal does not wait for its 
 ## Diagnostics Bundle (`P7.6`)
 
 To share troubleshooting logs safely without leaking passwords or tokens:
-- **GUI:** Click **Diagnostics Bundle (.zip)** in the Address Book sidebar.
+- **GUI:** Open **Settings -> System** and choose **Export** next to **Diagnostics package**.
 - **CLI:**
   ```bash
   rustvnc diagnostics --output rustvnc-diag.zip
