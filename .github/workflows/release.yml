@@ -339,7 +339,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           DOWNLOAD_NOTES: |
-            **Viewer + Server** are built into the same app on Windows and Linux. To share your screen, open **This device → Start Server**.
+            **Viewer + Server** are built into the same app on Windows and Linux. To share your screen, open **This device → Start server**.
 
             - **Windows x64:** Run the `.exe` directly, extract the portable `.zip`, or install the `.msi`.
             - **Linux x64:** Extract the `.tar.gz` and run `./rustvnc` inside the extracted folder.

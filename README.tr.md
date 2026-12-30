@@ -44,7 +44,7 @@ Linux’ta her iki çalıştırılabilir dosya da X11 dâhil tüm oturumlarda `l
 
 **Bağlanmak için** **Bağlantılar** sekmesini açıp uzak bilgisayarın adresini girin. Örnek: `192.168.1.20:5900`.
 
-**Ekranınızı paylaşmak için** **Bu cihaz** sekmesinde **Erişim Parolası** belirleyin, bağlantı onayını açık bırakın ve **Sunucuyu Başlat**’a tıklayın. Varsayılan `0.0.0.0:5900` adresi tüm IPv4 ağ arayüzlerini dinler. Bağlanacak kişiye `0.0.0.0` yerine bilgisayarınızın yerel ağdaki IP adresini verin.
+**Ekranınızı paylaşmak için** **Bu cihaz** sekmesinde **Erişim Parolası** belirleyin, bağlantı onayını açık bırakın ve **Sunucuyu başlat**’a tıklayın. Varsayılan `0.0.0.0:5900` adresi tüm IPv4 ağ arayüzlerini dinler. Bağlanacak kişiye `0.0.0.0` yerine bilgisayarınızın yerel ağdaki IP adresini verin.
 
 > Parolayı boş bırakırsanız sunucu parolasız bağlantıya izin verir ve şifrelenmemiş `None` seçeneğini de sunar. Her bağlantıda onay isteme ayarı bundan bağımsızdır.
 

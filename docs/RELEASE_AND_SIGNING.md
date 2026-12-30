@@ -8,17 +8,17 @@
   ```powershell
   cargo build --release --locked -p rfb-app -p rfb-server
   wix build packaging/windows/main.wxs -arch x64 `
-    -d Version=0.1.4 `
+    -d Version=0.2.0 `
     -d BinaryPath=target/release/rustvnc.exe `
     -d ServerBinaryPath=target/release/rustvnc-server.exe `
     -d IconPath=packaging/windows/rustvnc.ico `
-    -o dist/rustvnc-v0.1.4-x64.msi
+    -o dist/rustvnc-v0.2.0-x64.msi
   ```
   Installs `rustvnc.exe`, `rustvnc-server.exe`, Start Menu shortcut, `.vnc` file association, and `rustvnc://` protocol handler.
 - **Authenticode Code Signing (`packaging/windows/sign.ps1`):**
   ```powershell
   # WIN_CERT_PFX_B64: the .pfx file as Base64, WIN_CERT_PASSWORD: its password
-  ./packaging/windows/sign.ps1 dist/rustvnc-v0.1.4-x64.msi
+  ./packaging/windows/sign.ps1 dist/rustvnc-v0.2.0-x64.msi
   ```
   The release workflow signs both programs and the MSI when these two repository secrets exist. Without them it shows a warning and the files stay unsigned.
 

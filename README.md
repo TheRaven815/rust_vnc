@@ -44,7 +44,7 @@ Both Linux executables link to `libpipewire-0.3.so.0`, including when running on
 
 **Connect:** Open **Connections** and enter the remote computer's address, for example `192.168.1.20:5900`.
 
-**Share your screen:** Open **This device**, set an **Access Password**, keep connection approval enabled, then select **Start Server**. The default bind address `0.0.0.0:5900` listens on all IPv4 interfaces. Give the viewer your computer's LAN address, not `0.0.0.0`.
+**Share your screen:** Open **This device**, set an **Access Password**, keep connection approval enabled, then select **Start server**. The default bind address `0.0.0.0:5900` listens on all IPv4 interfaces. Give the viewer your computer's LAN address, not `0.0.0.0`.
 
 > Leaving the password blank allows connections without a password and offers unencrypted `None` authentication. Local approval is a separate setting.
 
