@@ -1,11 +1,7 @@
-//! Multi-client inbound RFB Server orchestrator (`RfbServer` — `P6.1`–`P6.8`).
+//! Accepts viewers and connects them to the captured screen.
 //!
-//! Coordinates:
-//! - Dual-stack TCP listener (`0.0.0.0:5900` / `127.0.0.1:5900`) and relayed streams (`P6.8`),
-//! - Dedicated screen capture loop (`DXGI` / `GDI` / `Synthetic` — `P6.2`),
-//! - `max_viewers` cap and `ClientInit.shared` policy (`P6.1`),
-//! - `PrivacyController` leases held for the lifetime of each viewer (`P6.6`),
-//! - `CodeConnectRegistry` for one-time 9-digit inbound support codes (`P6.8`).
+//! One thread captures the screen for all viewers. The server enforces the viewer limit, limits
+//! failed logins and releases the privacy mode when the viewer that started it leaves.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -20,7 +16,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth::{AuthConfig, ServerIdentity};
 use crate::capture::{ScreenCapturer, create_default_capturer};
-use crate::cloud_inbound::CodeConnectRegistry;
 use crate::connection::{
     ConnectionContext, CursorUpdate, FrameUpdate, ServerEvent, SidebandEvent, run_server_connection,
 };
@@ -120,14 +115,10 @@ pub struct ServerHandle {
     pub active_viewers: Arc<AtomicUsize>,
     /// Shared Privacy Mode controller.
     pub privacy: Arc<PrivacyController>,
-    /// Shared 9-digit Code Connect ticket registry (`P6.8`).
-    pub code_connect: Arc<CodeConnectRegistry>,
     /// Stream of server lifecycle events (`ViewerConnected`, `ViewerDisconnected`, `ViewerRejected`).
     pub events_rx: mpsc::Receiver<ServerEvent>,
     /// Cancellation token that stops the TCP listener, capture loop, and all active viewers.
     pub cancel: CancellationToken,
-    /// Internal shared runtime for accepting external relayed streams (`P6.8`).
-    runtime: Arc<ServerRuntime>,
     /// Background listener task handle.
     pub task: tokio::task::JoinHandle<()>,
 }
@@ -146,16 +137,6 @@ impl std::fmt::Debug for ServerHandle {
 }
 
 impl ServerHandle {
-    /// Accepts an externally established stream (such as an Inbound Cloud / Code Connect relay
-    /// stream from [`crate::InboundCloudAgent`]) directly into this running `RfbServer` (`P6.8`).
-    ///
-    /// Relayed streams carry no remote TCP peer address, so they share the dedicated
-    /// [`ClientKey::Relayed`] bucket for both [`ServerConfig::max_pending_per_ip`] and
-    /// authentication failure throttling rather than bypassing those limits.
-    pub fn accept_relayed_stream(&self, stream: BoxedStream, peer_label: String) {
-        self.runtime.spawn_connection(stream, None, peer_label);
-    }
-
     /// Gracefully stops the server, releases Privacy Mode, and waits for the listener task.
     pub async fn shutdown(mut self) {
         self.cancel.cancel();
@@ -189,12 +170,8 @@ struct ServerRuntime {
 }
 
 impl ServerRuntime {
-    fn spawn_connection(
-        self: &Arc<Self>,
-        stream: BoxedStream,
-        peer_addr: Option<SocketAddr>,
-        peer_label: String,
-    ) {
+    fn spawn_connection(self: &Arc<Self>, stream: BoxedStream, peer_addr: SocketAddr) {
+        let peer_label = peer_addr.to_string();
         let client_key = ClientKey::from_peer(peer_addr);
 
         // Enforce pre-authentication pending-handshake caps (global and per-IP/bucket)
@@ -410,7 +387,7 @@ fn spawn_capture_pump(
     Ok(())
 }
 
-/// Builder / entry point for launching a pure-Rust inbound RFB server (`RfbServer`).
+/// Builder / entry point for launching an inbound RFB server (`RfbServer`).
 #[derive(Debug, Default)]
 pub struct RfbServer;
 
@@ -453,7 +430,7 @@ impl RfbServer {
     }
 
     /// Starts an inbound RFB server with explicit `capturer`, `injector`, and `approver` backends
-    /// (ideal for custom Tray UIs, Session Broker integration, and deterministic CI tests).
+    /// (for tests and other sources of pictures).
     /// Viewers can share a clipboard with each other, but not with this computer.
     pub async fn start_with_backends(
         config: ServerConfig,
@@ -516,7 +493,6 @@ impl RfbServer {
         }
         let privacy = Arc::new(PrivacyController::new(config.privacy.clone()));
         let active_viewers = Arc::new(AtomicUsize::new(0));
-        let code_connect = Arc::new(CodeConnectRegistry::new());
 
         spawn_capture_pump(
             capturer,
@@ -562,7 +538,7 @@ impl RfbServer {
             cancel: cancel.clone(),
         });
 
-        let task = spawn_accept_loop(listener, Arc::clone(&runtime), cancel.clone());
+        let task = spawn_accept_loop(listener, runtime, cancel.clone());
 
         tracing::info!(
             target: "RfbServer",
@@ -576,10 +552,8 @@ impl RfbServer {
             tls_cert_sha256: identity.tls_cert_sha256.clone(),
             active_viewers,
             privacy,
-            code_connect,
             events_rx,
             cancel,
-            runtime,
             task,
         })
     }
@@ -602,8 +576,7 @@ fn spawn_accept_loop(
                             }
                             runtime.spawn_connection(
                                 BoxedStream::new(tcp, "tcp-inbound"),
-                                Some(peer),
-                                peer.to_string(),
+                                peer,
                             );
                         }
                         Err(err) => {

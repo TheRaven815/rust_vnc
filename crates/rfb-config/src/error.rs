@@ -71,14 +71,14 @@ pub enum ConfigError {
     #[error("saving passwords is disabled by configuration")]
     RememberPasswordsDisabled,
 
-    /// Signed `.pkg` signature is invalid or untrusted.
-    #[error("invalid config package signature: {0}")]
+    /// Update manifest signature or file digest is wrong.
+    #[error("invalid signature: {0}")]
     InvalidSignature(String),
 
-    /// Signed `.pkg` has passed its `ExpiryTime`.
-    #[error("config package expired at unix timestamp {expires_unix}")]
-    PackageExpired {
-        /// Package expiration timestamp (UTC unix seconds).
+    /// The signed update manifest is too old.
+    #[error("update manifest expired at unix timestamp {expires_unix}")]
+    ManifestExpired {
+        /// Manifest expiration timestamp (UTC unix seconds).
         expires_unix: i64,
     },
 }

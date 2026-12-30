@@ -25,7 +25,7 @@ mod native {
     };
 
     use super::TrayAction;
-    use crate::i18n::{Locale, TextKey, t, tr};
+    use crate::i18n::{Locale, t};
 
     /// Live OS system tray icon handle.
     pub struct AppTray {
@@ -50,11 +50,15 @@ mod native {
         pub fn try_new(rgba: Vec<u8>, width: u32, height: u32, locale: Locale) -> Option<Self> {
             let icon = Icon::from_rgba(rgba, width, height).ok()?;
             let menu = Menu::new();
-            let show_item = MenuItem::new(tr(locale, TextKey::TrayShowWindow), true, None);
-            let toggle_server_item =
-                MenuItem::new(tr(locale, TextKey::TrayToggleServer), true, None);
+            let show_item =
+                MenuItem::new(t(locale, "RustVNC'yi göster", "Show RustVNC"), true, None);
+            let toggle_server_item = MenuItem::new(
+                t(locale, "Sunucuyu başlat / durdur", "Start / stop server"),
+                true,
+                None,
+            );
             let sep = PredefinedMenuItem::separator();
-            let quit_item = MenuItem::new(tr(locale, TextKey::TrayQuit), true, None);
+            let quit_item = MenuItem::new(t(locale, "Çık", "Quit"), true, None);
 
             let show_id = show_item.id().clone();
             let toggle_server_id = toggle_server_item.id().clone();
@@ -65,7 +69,7 @@ mod native {
             let _ = menu.append(&sep);
             let _ = menu.append(&quit_item);
 
-            let initial_tip = tr(locale, TextKey::TrayReady).to_owned();
+            let initial_tip = t(locale, "RustVNC", "RustVNC").to_owned();
             let tray = TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
                 .with_tooltip(&initial_tip)
@@ -93,17 +97,17 @@ mod native {
             let tip = if server_running {
                 format!(
                     "RustVNC — {} ({active_viewers} {}) | {active_tabs} {}",
-                    tr(locale, TextKey::TrayServerRunning),
+                    t(locale, "Sunucu çalışıyor", "Server running"),
                     t(locale, "izleyici", "viewer(s)"),
                     t(locale, "oturum", "session(s)"),
                 )
             } else if active_tabs > 0 {
                 format!(
                     "RustVNC — {active_tabs} {}",
-                    tr(locale, TextKey::TrayActiveSessions)
+                    t(locale, "aktif VNC oturumu", "active VNC session(s)")
                 )
             } else {
-                tr(locale, TextKey::TrayReady).to_owned()
+                t(locale, "RustVNC", "RustVNC").to_owned()
             };
             if tip != self.last_tooltip {
                 let _ = self.tray.set_tooltip(Some(&tip));

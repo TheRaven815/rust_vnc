@@ -16,7 +16,6 @@ rfb-core.workspace = true
 rfb-crypto.workspace = true
 rfb-decode.workspace = true
 rfb-framebuffer.workspace = true
-rfb-ipc.workspace = true
 rfb-transport.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

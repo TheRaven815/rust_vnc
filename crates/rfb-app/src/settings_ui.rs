@@ -12,16 +12,14 @@ use rfb_decode::QualityMode;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::dialogs::{clear_password_edit_state, secret_backend_label};
-use crate::i18n::{
-    Locale, TextKey, encryption_label, quality_label, scaling_label, t, theme_label, tr,
-};
+use crate::i18n::{Locale, encryption_label, quality_label, scaling_label, t, theme_label};
+use crate::launch::{EncodingPreset, LaunchOptions};
 use crate::session_state::ScalingMode;
 use crate::theme::{
     AppPalette, Icon, Notice, StyledButton, ThemePreference, block_row, caption, card, check,
     danger_button, drop_down, form_group, ghost_button, hint, icon_button, navigation_row, notice,
     primary_button, secondary_button, setting_row, strong, switch_row, text_field, title,
 };
-use crate::viewer::{EncodingPreset, LaunchOptions};
 
 /// Both licenses ask for their text to travel with the font, also in a bare executable.
 const FONT_LICENSES: [(&str, &str); 2] = [
@@ -73,11 +71,11 @@ impl SettingsTab {
 
     fn title(self, locale: Locale) -> &'static str {
         match self {
-            Self::General => tr(locale, TextKey::SettingsTabGeneral),
-            Self::Connection => tr(locale, TextKey::SettingsTabConnection),
+            Self::General => t(locale, "Genel", "General"),
+            Self::Connection => t(locale, "Bağlantı", "Connection"),
             Self::Passwords => t(locale, "Parolalar", "Passwords"),
             Self::KnownServers => t(locale, "Sunucular", "Servers"),
-            Self::System => tr(locale, TextKey::SettingsTabSystem),
+            Self::System => t(locale, "Sistem", "System"),
             Self::About => t(locale, "Hakkında", "About"),
         }
     }
@@ -510,7 +508,7 @@ fn render_general_tab(ui: &mut egui::Ui, view: &SettingsView<'_>, actions: &mut 
     let pal = view.palette;
     card(ui, pal, |ui| {
         let mut locale = loc;
-        let label = tr(loc, TextKey::SettingsLanguageLabel);
+        let label = t(loc, "Dil", "Language");
         if setting_row(ui, pal, label, None, |ui, width| {
             drop_down(
                 ui,
@@ -527,7 +525,7 @@ fn render_general_tab(ui: &mut egui::Ui, view: &SettingsView<'_>, actions: &mut 
             actions.set_locale = Some(locale);
         }
         let mut theme = view.theme_pref;
-        let label = tr(loc, TextKey::SettingsThemeLabel);
+        let label = t(loc, "Tema", "Theme");
         if setting_row(ui, pal, label, None, |ui, width| {
             drop_down(
                 ui,
@@ -546,6 +544,27 @@ fn render_general_tab(ui: &mut egui::Ui, view: &SettingsView<'_>, actions: &mut 
     });
 }
 
+/// Switches for sharing a new session and for only watching it. Returns whether one changed.
+fn session_switches(
+    ui: &mut egui::Ui,
+    defaults: &mut LaunchOptions,
+    pal: &AppPalette,
+    loc: Locale,
+) -> bool {
+    let shared = t(
+        loc,
+        "Oturumu diğer kullanıcılarla paylaş",
+        "Share the session with other viewers",
+    );
+    let view_only = t(
+        loc,
+        "Yalnızca izle; klavye ve fare gönderme",
+        "View only; do not send keyboard and mouse",
+    );
+    let shared_changed = switch_row(ui, pal, &mut defaults.shared, shared, None).changed();
+    switch_row(ui, pal, &mut defaults.view_only, view_only, None).changed() || shared_changed
+}
+
 fn render_connection_tab(
     ui: &mut egui::Ui,
     defaults: &mut LaunchOptions,
@@ -554,12 +573,20 @@ fn render_connection_tab(
 ) {
     let loc = view.locale;
     let pal = view.palette;
-    hint(ui, pal, tr(loc, TextKey::SettingsDefaultsHint));
+    hint(
+        ui,
+        pal,
+        t(
+            loc,
+            "Yeni bağlantılar bu ayarlarla açılır. Kayıtlı cihazların kendi ayarları vardır.",
+            "New connections start with these settings. Saved devices have their own.",
+        ),
+    );
     ui.add_space(6.0);
 
     let mut changed = false;
     card(ui, pal, |ui| {
-        let label = tr(loc, TextKey::SettingsEncryptionLabel);
+        let label = t(loc, "Şifreleme", "Encryption");
         changed |= setting_row(ui, pal, label, None, |ui, width| {
             drop_down(
                 ui,
@@ -572,7 +599,7 @@ fn render_connection_tab(
             )
         })
         .changed();
-        let label = tr(loc, TextKey::SettingsEncodingLabel);
+        let label = t(loc, "Kodlama", "Encoding");
         changed |= setting_row(ui, pal, label, None, |ui, width| {
             drop_down(
                 ui,
@@ -585,7 +612,7 @@ fn render_connection_tab(
             )
         })
         .changed();
-        let label = tr(loc, TextKey::SettingsQualityLabel);
+        let label = t(loc, "Görüntü kalitesi", "Image quality");
         changed |= setting_row(ui, pal, label, None, |ui, width| {
             drop_down(
                 ui,
@@ -598,7 +625,7 @@ fn render_connection_tab(
             )
         })
         .changed();
-        let label = tr(loc, TextKey::SettingsScalingLabel);
+        let label = t(loc, "Ölçekleme", "Scaling");
         changed |= setting_row(ui, pal, label, None, |ui, width| {
             drop_down(
                 ui,
@@ -611,7 +638,7 @@ fn render_connection_tab(
             )
         })
         .changed();
-        let label = tr(loc, TextKey::SettingsProxyLabel);
+        let label = t(loc, "Proxy", "Proxy");
         let description = t(
             loc,
             "direct, system veya socks5://adres:port",
@@ -625,12 +652,7 @@ fn render_connection_tab(
             )
         })
         .changed();
-        for (value, key) in [
-            (&mut defaults.shared, TextKey::SettingsSharedLabel),
-            (&mut defaults.view_only, TextKey::SettingsViewOnlyLabel),
-        ] {
-            changed |= switch_row(ui, pal, value, tr(loc, key), None).changed();
-        }
+        changed |= session_switches(ui, defaults, pal, loc);
     });
     actions.connection_defaults_changed = changed;
 }
@@ -900,7 +922,7 @@ fn render_backend_switch_confirm(
             switch = Some(false);
         }
         if ui
-            .add(ghost_button(pal, tr(loc, TextKey::Cancel)))
+            .add(ghost_button(pal, t(loc, "İptal", "Cancel")))
             .clicked()
         {
             state.passwords.pending_backend_switch = None;
@@ -1192,7 +1214,7 @@ fn render_vault_wipe_section(
                 actions.vault_action = Some(VaultSettingsAction::WipeVault);
             }
             if ui
-                .add(ghost_button(pal, tr(loc, TextKey::Cancel)))
+                .add(ghost_button(pal, t(loc, "İptal", "Cancel")))
                 .clicked()
             {
                 state.passwords.pending_wipe_confirm = false;
@@ -1449,7 +1471,7 @@ fn render_removal_controls(
         state.pending_removal = None;
     }
     if ui
-        .add(ghost_button(pal, tr(loc, TextKey::Cancel)))
+        .add(ghost_button(pal, t(loc, "İptal", "Cancel")))
         .clicked()
     {
         state.pending_removal = None;
@@ -1460,10 +1482,14 @@ fn render_system_tab(ui: &mut egui::Ui, view: &SettingsView<'_>, actions: &mut S
     let loc = view.locale;
     let pal = view.palette;
 
-    ui.label(strong(tr(loc, TextKey::SettingsUpdatesSection)));
+    ui.label(strong(t(loc, "Güncellemeler", "Updates")));
     card(ui, pal, |ui| {
         let mut startup = view.startup_update_check;
-        let label = tr(loc, TextKey::SettingsStartupUpdateCheck);
+        let label = t(
+            loc,
+            "Açılışta güncellemeleri denetle",
+            "Check for updates on startup",
+        );
         if switch_row(ui, pal, &mut startup, label, None).changed() {
             actions.set_startup_update_check = Some(startup);
         }
@@ -1493,30 +1519,41 @@ fn render_system_tab(ui: &mut egui::Ui, view: &SettingsView<'_>, actions: &mut S
         if switch_row(ui, pal, &mut save, label, Some(description)).changed() {
             actions.set_save_thumbnails = Some(save);
         }
-        let label = tr(loc, TextKey::SettingsClearThumbnails);
+        let label = t(loc, "Kayıtlı önizlemeleri sil", "Delete saved previews");
         actions.clear_thumbnails = setting_row(ui, pal, label, None, |ui, _| {
             ui.add(secondary_button(pal, t(loc, "Temizle", "Clear")))
         })
         .clicked();
     });
 
-    form_group(ui, tr(loc, TextKey::SettingsUtilitiesSection));
+    form_group(ui, t(loc, "Bakım", "Maintenance"));
     card(ui, pal, |ui| {
         for (label, description, button, action) in [
             (
-                TextKey::SettingsUriRegistration,
-                TextKey::SettingsUriRegistrationHint,
+                t(
+                    loc,
+                    "Bağlantı ve dosya ilişkilendirme",
+                    "Link and file association",
+                ),
+                t(
+                    loc,
+                    "rustvnc:// bağlantılarını ve .vnc dosyalarını bu uygulamayla açan .reg dosyası",
+                    "A .reg file that opens rustvnc:// links and .vnc files with this app",
+                ),
                 t(loc, "Dosya oluştur", "Create file"),
                 &mut actions.export_uri_registration,
             ),
             (
-                TextKey::SettingsDiagnosticsBundle,
-                TextKey::SettingsDiagnosticsBundleHint,
+                t(loc, "Tanılama paketi", "Diagnostics package"),
+                t(
+                    loc,
+                    "Günlükler, yapılandırma ve sistem bilgisi; parola içermez",
+                    "Logs, configuration and system information, without passwords",
+                ),
                 t(loc, "Dışa aktar", "Export"),
                 &mut actions.export_diagnostics_zip,
             ),
         ] {
-            let (label, description) = (tr(loc, label), tr(loc, description));
             *action = setting_row(ui, pal, label, Some(description), |ui, _| {
                 ui.add(secondary_button(pal, button))
             })
@@ -1525,7 +1562,7 @@ fn render_system_tab(ui: &mut egui::Ui, view: &SettingsView<'_>, actions: &mut S
         if let Ok(paths) = AppPaths::resolve_default() {
             block_row(ui, pal, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
-                ui.label(tr(loc, TextKey::SettingsStorageSection));
+                ui.label(t(loc, "Veri klasörü", "Data directory"));
                 ui.add(
                     egui::Label::new(caption(pal, paths.data_dir.display().to_string()))
                         .wrap()
@@ -1542,11 +1579,11 @@ fn render_update_check(
     actions: &mut SettingsActions,
 ) -> egui::Response {
     let label = if view.update_checking {
-        TextKey::SettingsCheckingUpdates
+        t(view.locale, "Denetleniyor…", "Checking…")
     } else {
-        TextKey::SettingsCheckUpdatesNow
+        t(view.locale, "Güncellemeleri denetle", "Check for updates")
     };
-    let button = secondary_button(view.palette, tr(view.locale, label));
+    let button = secondary_button(view.palette, label);
     let button = ui.add_enabled(!view.update_checking, button);
     actions.check_updates |= button.clicked();
     button
@@ -1582,7 +1619,14 @@ fn render_about_tab(
         });
     });
     ui.add_space(8.0);
-    ui.add(egui::Label::new(tr(loc, TextKey::AboutDescription)).wrap());
+    ui.add(
+        egui::Label::new(t(
+            loc,
+            "Windows, macOS ve Linux için VNC istemcisi ve sunucusu.",
+            "VNC viewer and server for Windows, macOS and Linux.",
+        ))
+        .wrap(),
+    );
     ui.add_space(4.0);
     hint(
         ui,

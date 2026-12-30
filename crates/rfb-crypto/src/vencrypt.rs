@@ -3,7 +3,6 @@
 //! Supports:
 //! - `X509None (260)`, `X509Vnc (261)`, `X509Plain (262)` (certificate-based TLS + TOFU `SecVerifier`)
 //! - `None (1)`, `VncAuth (2)` (unencrypted, only if the policy and `SecVerifier` permit it)
-//! - `Plain (256)` (only when explicitly permitted by policy and approved via `SecVerifier`)
 //!
 //! `TLSNone (257)`, `TLSVnc (258)` and `TLSPlain (259)` use anonymous TLS, which `rustls` does not
 //! implement. They end in [`RfbError::AnonymousTlsOnly`] if the server offers nothing else.
@@ -16,7 +15,6 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as RustlsError, SignatureScheme};
 use tokio_rustls::TlsConnector;
-use zeroize::Zeroizing;
 
 use crate::plain::{Credentials, write_vencrypt_plain_credentials};
 use crate::policy::{SecurityPolicy, VeNCryptSubtype};
@@ -225,7 +223,7 @@ pub async fn negotiate_vencrypt(
             let mut vnc = SecTypeVncAuth::new(pw);
             vnc.handshake(&mut stream).await?;
         }
-        VeNCryptSubtype::Plain | VeNCryptSubtype::X509Plain => {
+        VeNCryptSubtype::X509Plain => {
             let username = credentials.username_or_empty();
             let password = credentials.password_or_empty();
             if username.is_empty() && password.is_empty() {
@@ -237,12 +235,9 @@ pub async fn negotiate_vencrypt(
             }
             write_vencrypt_plain_credentials(&mut stream, username, password).await?;
         }
-        VeNCryptSubtype::TlsNone
-        | VeNCryptSubtype::TlsVnc
-        | VeNCryptSubtype::TlsPlain
-        | VeNCryptSubtype::Unknown(_) => {
+        other => {
             return Err(RfbError::ProtocolViolation(format!(
-                "unexpected VeNCrypt subtype {chosen:?}"
+                "unexpected VeNCrypt subtype {other:?}"
             )));
         }
     }
@@ -303,10 +298,4 @@ async fn upgrade_to_tls(
             )))
         }
     }
-}
-
-/// Helper to create a zeroized password from a string slice (convenience for callers/tests).
-#[must_use]
-pub fn zeroized_secret(s: &str) -> Zeroizing<String> {
-    Zeroizing::new(s.to_owned())
 }

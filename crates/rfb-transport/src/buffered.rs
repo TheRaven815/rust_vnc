@@ -60,11 +60,6 @@ impl BufferedStream {
         self.read_timeout = read_timeout;
     }
 
-    /// Updates the write timeout.
-    pub fn set_write_timeout(&mut self, write_timeout: Option<Duration>) {
-        self.write_timeout = write_timeout;
-    }
-
     /// Flushes any pending writes and unwraps the underlying [`BoxedStream`], preserving
     /// any already-buffered unread bytes so pipelined TLS (`VeNCrypt`) or `AES-EAX` (`RA2`/`RA256`)
     /// handshakes never lose bytes.
@@ -121,13 +116,6 @@ impl BufferedStream {
         let mut b = [0u8; 4];
         self.read_exact(&mut b).await?;
         Ok(u32::from_be_bytes(b))
-    }
-
-    /// Reads a big-endian `i32`.
-    pub async fn read_i32_be(&mut self) -> Result<i32, RfbError> {
-        let mut b = [0u8; 4];
-        self.read_exact(&mut b).await?;
-        Ok(i32::from_be_bytes(b))
     }
 
     /// Allocates and reads `len` bytes, rejecting any request exceeding `max_len`

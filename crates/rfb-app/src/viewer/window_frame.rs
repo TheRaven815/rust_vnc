@@ -484,7 +484,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::theme::configure_fonts(&ctx);
         let palette = crate::theme::apply_theme(&ctx, true);
-        let sessions = [super::super::icon_tests::headless_session(7)];
+        let sessions = [super::super::tests::headless_session(7)];
         let mut tab = MainTab::Session(7);
         let mut time = 0.0;
         let mut click = |pos: egui::Pos2, tab: &mut MainTab| {

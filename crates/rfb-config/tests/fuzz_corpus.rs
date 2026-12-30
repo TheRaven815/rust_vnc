@@ -1,14 +1,12 @@
 //! Deterministic in-workspace adversarial fuzzing harness for `rfb-config`.
 //!
 //! Mirrors `fuzz/fuzz_targets/fuzz_rfb_config.rs`, covering `.vnc` INI parsing,
-//! password hex deobfuscation, TOML config loading, signed `.pkg` envelopes, and PNG thumbnails.
+//! password hex deobfuscation, TOML config loading, and PNG thumbnails.
 
 #![forbid(unsafe_code)]
 
-use ed25519_dalek::SigningKey;
 use rfb_config::{
-    ConfigPriority, ConfigRegistry, SignedConfigPackage, decode_rgba_png,
-    deobfuscate_vnc_password_hex, parse_vnc_file,
+    ConfigPriority, ConfigRegistry, decode_rgba_png, deobfuscate_vnc_password_hex, parse_vnc_file,
 };
 
 struct XorShift64(u64);
@@ -34,23 +32,17 @@ impl XorShift64 {
 
 #[test]
 fn fuzz_rfb_config_parsers_never_panic_on_adversarial_inputs() {
-    let vk = SigningKey::from_bytes(&[7u8; 32]).verifying_key();
-
     let text_seeds = [
         "",
         "[Connection]\nHost=\nPort=999999999\nPassword=ZZZZ\n",
         "Host=::1\nPort=-1\nEncryption=Invalid\nViewOnly=maybe\n",
         "Encryption = 12345\nListenPort = -999\nSecurityTypes = [1, 2, 3]\n",
-        r#"{"version":999,"expires_unix":-1,"algorithm":"Ed25519","payload":"","signature_b64":"!!!"}"#,
     ];
     for s in text_seeds {
         let _ = parse_vnc_file(s);
         let _ = deobfuscate_vnc_password_hex(s);
         let mut reg = ConfigRegistry::with_standard_defaults();
         let _ = reg.load_toml_str(s, ConfigPriority::UserSetting, "fuzz.toml");
-        if let Ok(pkg) = serde_json::from_str::<SignedConfigPackage>(s) {
-            let _ = pkg.verify_ed25519(&vk, 1_700_000_000);
-        }
     }
 
     // Crafted malformed PNG headers (huge dimensions, truncated chunks, invalid zlib).
@@ -78,8 +70,5 @@ fn fuzz_rfb_config_parsers_never_panic_on_adversarial_inputs() {
         let _ = deobfuscate_vnc_password_hex(&s);
         let mut reg = ConfigRegistry::with_standard_defaults();
         let _ = reg.load_toml_str(&s, ConfigPriority::UserSetting, "fuzz.toml");
-        if let Ok(pkg) = serde_json::from_str::<SignedConfigPackage>(&s) {
-            let _ = pkg.verify_ed25519(&vk, 1_700_000_000);
-        }
     }
 }

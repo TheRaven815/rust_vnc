@@ -544,11 +544,6 @@ impl<K: SecretStore> CredentialManager<K> {
         self.vault.lock();
     }
 
-    /// Synchronously initializes a new Master Password vault.
-    pub fn initialize_vault(&mut self, master_password: &str) -> Result<(), ConfigError> {
-        self.vault.initialize(master_password)
-    }
-
     /// Commits a vault prepared off-thread via [`MasterPasswordVault::prepare_initialize`].
     pub fn commit_vault_initialize(
         &mut self,
@@ -557,24 +552,9 @@ impl<K: SecretStore> CredentialManager<K> {
         self.vault.commit_initialize(prepared)
     }
 
-    /// Synchronously unlocks the Master Password vault.
-    pub fn unlock_vault(&mut self, master_password: &str) -> Result<(), ConfigError> {
-        self.vault.unlock(master_password)
-    }
-
     /// Installs vault data decrypted off-thread via [`MasterPasswordVault::prepare_unlock`].
     pub fn apply_vault_unlocked(&mut self, data: UnlockedVaultData) {
         self.vault.apply_unlocked(data);
-    }
-
-    /// Synchronously changes the vault master password.
-    pub fn change_vault_master_password(
-        &mut self,
-        current_password: &str,
-        new_password: &str,
-    ) -> Result<(), ConfigError> {
-        self.vault
-            .change_master_password(current_password, new_password)
     }
 
     /// Commits a password change prepared off-thread via

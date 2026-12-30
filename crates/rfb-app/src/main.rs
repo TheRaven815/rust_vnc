@@ -1,5 +1,4 @@
-//! Desktop and CLI entrypoint for `rustvnc` (with single-instance `rustvnc://` & `.vnc` wakeup,
-//! OS process hardening `P7.2`, Ed25519 update verification `P7.5`, and redacted diagnostics `P7.6`).
+//! Desktop program and command line of `rustvnc`.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -16,6 +15,7 @@ mod file_manager;
 mod i18n;
 mod inbound_ui;
 mod input;
+mod launch;
 mod recorder;
 mod screen_copy;
 mod session_state;
@@ -35,6 +35,7 @@ use std::time::Duration;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use ed25519_dalek::VerifyingKey;
+use launch::{EncodingPreset, ExternalOptions, LaunchOptions};
 use rfb_config::{
     AppPaths, AppStore, ConfigPriority, ConfigRegistry, DiagnosticsBundleInput,
     SignedUpdateManifest, parse_vnc_file, verify_artifact_file, write_redacted_diagnostics_zip,
@@ -45,7 +46,6 @@ use rfb_hardening::{HardeningConfig, HardeningReport, apply_process_hardening};
 use rfb_ipc::logging::{MemoryLogBuffer, current_hostname, init_logging};
 use rfb_ipc::{parse_file_uri, parse_vnc_uri, try_forward_to_primary};
 use rfb_platform::ParentConsole;
-use viewer::{EncodingPreset, LaunchOptions};
 use zeroize::Zeroizing;
 
 /// Maximum accepted byte length for a password read via `--password-stdin`.
@@ -55,7 +55,7 @@ const MAX_STDIN_PASSWORD_BYTES: usize = 1024;
 #[command(
     name = branding::APP_NAME,
     version = branding::APP_VERSION,
-    about = "Pure-Rust cross-platform VNC Viewer (RFB 3.3–3.8, RA2/RA256, VeNCrypt TLS, ARD, Multi-Session)"
+    about = "Cross-platform VNC viewer (RFB 3.3–3.8, RA2/RA256, VeNCrypt TLS, ARD, Multi-Session)"
 )]
 struct Cli {
     /// Log filter level (`error`, `warn`, `info`, `debug`, `trace`).
@@ -612,11 +612,6 @@ fn run_info(log_buf: &MemoryLogBuffer, hardening_report: &HardeningReport) -> Ex
         "Channels   : ExtendedClipboard, FileTransfer, TextChat, QEMU Audio, XVP, AVI Recorder"
     );
     println!(
-        "Accelerators: turbojpeg={}, h264={}",
-        cfg!(feature = "turbojpeg"),
-        cfg!(feature = "h264")
-    );
-    println!(
         "Hardening  : restricted_mode={} ({} applied)",
         hardening_report.restricted_mode_enabled,
         hardening_report.applied_count()
@@ -724,10 +719,6 @@ fn run_diagnostics(
         config_summary,
         logs_text,
         bookmarks_json,
-        build_features: vec![
-            format!("turbojpeg={}", cfg!(feature = "turbojpeg")),
-            format!("h264={}", cfg!(feature = "h264")),
-        ],
     };
 
     match write_redacted_diagnostics_zip(&out_path, &input) {
@@ -930,7 +921,7 @@ fn run_open(
         return ExitCode::FAILURE;
     };
 
-    // Single-instance IPC handoff (`P4.1.5`): wake up existing desktop window if already running.
+    // Single-instance IPC handoff: wake up existing desktop window if already running.
     if let Ok(paths) = AppPaths::resolve_default() {
         let desc = paths.data_dir.join("instance.json");
         if let Ok(true) = rt.block_on(try_forward_to_primary(&desc, target)) {
@@ -943,19 +934,7 @@ fn run_open(
         ..LaunchOptions::default()
     };
     if let Some(uri) = parse_vnc_uri(target) {
-        opts.target = uri.target_string();
-        if let Some(u) = uri.username {
-            opts.username = u;
-        }
-        if let Some(enc) = uri.encryption.as_deref().and_then(EncryptionLevel::parse) {
-            opts.encryption = sanitize_cli_external_encryption(enc, "URI");
-        }
-        if let Some(vo) = uri.view_only {
-            opts.view_only = vo;
-        }
-        if let Some(sh) = uri.shared {
-            opts.shared = sh;
-        }
+        apply_external(&mut opts, uri, "URI");
     } else {
         let path = parse_file_uri(target).unwrap_or_else(|| PathBuf::from(target));
         if path.exists() {
@@ -979,41 +958,17 @@ fn run_open(
 fn apply_vnc_file(path: &std::path::Path, opts: &mut LaunchOptions) -> Result<(), String> {
     let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let vnc = parse_vnc_file(&raw).map_err(|e| e.to_string())?;
-    if opts.target.is_empty() {
-        opts.target = vnc.effective_target();
-    }
-    if opts.username.is_empty()
-        && let Some(u) = vnc.username
-    {
-        opts.username = u;
-    }
-    if opts.password.is_empty()
-        && let Some(pw) = vnc.password
-    {
-        opts.password = pw;
-    }
-    if let Some(enc_str) = vnc.encryption.as_deref()
-        && let Some(parsed) = EncryptionLevel::parse(enc_str)
-    {
-        opts.encryption = sanitize_cli_external_encryption(parsed, ".vnc file");
-    }
-    if let Some(vo) = vnc.view_only {
-        opts.view_only = vo;
-    }
-    if let Some(sh) = vnc.shared {
-        opts.shared = sh;
-    }
+    apply_external(opts, vnc, ".vnc file");
     Ok(())
 }
 
-fn sanitize_cli_external_encryption(requested: EncryptionLevel, source: &str) -> EncryptionLevel {
-    if requested == EncryptionLevel::AlwaysOff {
+/// Takes over the options of a `vnc://` address or a `.vnc` file, and warns if it asked for no
+/// encryption.
+fn apply_external(opts: &mut LaunchOptions, source: impl Into<ExternalOptions>, label: &str) {
+    if opts.apply_external(source) {
         eprintln!(
-            "WARNING: {source} requested Encryption=AlwaysOff; downgrading to PreferOff so interactive confirmation is required."
+            "WARNING: {label} requested Encryption=AlwaysOff; downgrading to PreferOff so interactive confirmation is required."
         );
-        EncryptionLevel::PreferOff
-    } else {
-        requested
     }
 }
 

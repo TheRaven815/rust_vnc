@@ -1,4 +1,4 @@
-//! Async wire-level rectangle payload framer (`P3.3.2` pipeline support).
+//! Async wire-level rectangle payload framer.
 //!
 //! Reads the exact encoded byte payload of any supported RFB rectangle without running
 //! zlib decompression, JPEG decoding, or pixel format conversion on the async network task.
@@ -6,10 +6,15 @@
 use rfb_core::{Encoding, EncodingId, PixelFormat, Rect, RectHeader, RfbError};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::jpeg::H264FrameHeader;
-use crate::rre::MAX_RRE_SUBRECTS;
+use crate::hextile::{
+    SUBENCODING_ANY_SUBRECTS, SUBENCODING_BG_SPECIFIED, SUBENCODING_FG_SPECIFIED, SUBENCODING_RAW,
+    SUBENCODING_SUBRECTS_COLOURED,
+};
+use crate::rre::SubrectLayout;
 use crate::tight::read_tight_rect_bytes;
+use crate::wire::read_u32_limited;
 use crate::zlib::{MAX_COMPRESSED_RECT_BYTES, MAX_DECOMPRESSED_RECT_BYTES};
+use crate::zlibhex::{SUBENCODING_ZLIB, SUBENCODING_ZLIB_RAW};
 use crate::zrle::{CpixelLayout, read_trle_rect_bytes};
 
 /// Reads the complete wire payload for `header` from `reader` into a newly allocated `Vec<u8>`.
@@ -53,17 +58,16 @@ pub async fn read_rect_payload<R: AsyncRead + Unpin + Send>(
             reader.read_exact(&mut out).await?;
             Ok(out)
         }
-        EncodingId::Encoding(Encoding::Rre) => read_rre_bytes(reader, pf, false).await,
-        EncodingId::Encoding(Encoding::CoRre) => read_rre_bytes(reader, pf, true).await,
+        EncodingId::Encoding(Encoding::Rre) => read_rre_bytes(reader, pf, SubrectLayout::Rre).await,
+        EncodingId::Encoding(Encoding::CoRre) => {
+            read_rre_bytes(reader, pf, SubrectLayout::CoRre).await
+        }
         EncodingId::Encoding(Encoding::Hextile) => {
             read_hextile_bytes(reader, rect, pf, false).await
         }
         EncodingId::Encoding(Encoding::ZlibHex) => read_hextile_bytes(reader, rect, pf, true).await,
         EncodingId::Encoding(Encoding::Zlib | Encoding::Zrle | Encoding::Jpeg) => {
             read_u32_length_prefixed(reader).await
-        }
-        EncodingId::Encoding(Encoding::H264 | Encoding::OpenH264) => {
-            read_h264_rect_bytes(reader).await
         }
         EncodingId::Encoding(Encoding::Trle) => {
             let mut out = Vec::new();
@@ -85,108 +89,29 @@ pub async fn read_rect_payload<R: AsyncRead + Unpin + Send>(
 async fn read_u32_length_prefixed<R: AsyncRead + Unpin + Send>(
     reader: &mut R,
 ) -> Result<Vec<u8>, RfbError> {
-    let mut len_bytes = [0u8; 4];
-    reader.read_exact(&mut len_bytes).await?;
-    let payload_len =
-        usize::try_from(u32::from_be_bytes(len_bytes)).map_err(|_| RfbError::LimitExceeded {
-            context: "Rect.compressed_length",
-            actual: usize::MAX,
-            limit: MAX_COMPRESSED_RECT_BYTES,
-        })?;
-    if payload_len > MAX_COMPRESSED_RECT_BYTES {
-        return Err(RfbError::LimitExceeded {
-            context: "Rect.compressed_length",
-            actual: payload_len,
-            limit: MAX_COMPRESSED_RECT_BYTES,
-        });
-    }
-    let mut out = Vec::with_capacity(4 + payload_len);
-    out.extend_from_slice(&len_bytes);
-    out.resize(4 + payload_len, 0);
-    if payload_len > 0 {
-        reader.read_exact(&mut out[4..]).await?;
-    }
-    Ok(out)
-}
-
-async fn read_h264_rect_bytes<R: AsyncRead + Unpin + Send>(
-    reader: &mut R,
-) -> Result<Vec<u8>, RfbError> {
-    let mut hdr_bytes = [0u8; H264FrameHeader::WIRE_LEN];
-    reader.read_exact(&mut hdr_bytes).await?;
-    let hdr = H264FrameHeader::from_be_bytes(hdr_bytes);
-    let payload_len = usize::try_from(hdr.payload_len).map_err(|_| RfbError::LimitExceeded {
-        context: "H264.length",
-        actual: usize::MAX,
-        limit: MAX_COMPRESSED_RECT_BYTES,
-    })?;
-    if payload_len > MAX_COMPRESSED_RECT_BYTES {
-        return Err(RfbError::LimitExceeded {
-            context: "H264.length",
-            actual: payload_len,
-            limit: MAX_COMPRESSED_RECT_BYTES,
-        });
-    }
-    let mut out = Vec::with_capacity(H264FrameHeader::WIRE_LEN + payload_len);
-    out.extend_from_slice(&hdr_bytes);
-    out.resize(H264FrameHeader::WIRE_LEN + payload_len, 0);
-    if payload_len > 0 {
-        reader
-            .read_exact(&mut out[H264FrameHeader::WIRE_LEN..])
-            .await?;
-    }
-    Ok(out)
+    let len = read_u32_limited(reader, "Rect.compressed_length", MAX_COMPRESSED_RECT_BYTES).await?;
+    read_counted(reader, len, len).await
 }
 
 async fn read_rre_bytes<R: AsyncRead + Unpin + Send>(
     reader: &mut R,
     pf: PixelFormat,
-    compact: bool,
+    layout: SubrectLayout,
 ) -> Result<Vec<u8>, RfbError> {
+    let count = layout.read_count(reader).await?;
     let bpp = pf.bytes_per_pixel();
-    let mut hdr = [0u8; 4];
-    reader.read_exact(&mut hdr).await?;
-    let num_subrects =
-        usize::try_from(u32::from_be_bytes(hdr)).map_err(|_| RfbError::LimitExceeded {
-            context: if compact {
-                "CoRRE.subrects"
-            } else {
-                "RRE.subrects"
-            },
-            actual: usize::MAX,
-            limit: MAX_RRE_SUBRECTS,
-        })?;
-    if num_subrects > MAX_RRE_SUBRECTS {
-        return Err(RfbError::LimitExceeded {
-            context: if compact {
-                "CoRRE.subrects"
-            } else {
-                "RRE.subrects"
-            },
-            actual: num_subrects,
-            limit: MAX_RRE_SUBRECTS,
-        });
-    }
-    let subrect_geom_bytes = if compact { 4 } else { 8 };
-    let body_len = num_subrects
-        .checked_mul(bpp + subrect_geom_bytes)
-        .and_then(|n| n.checked_add(bpp))
-        .ok_or(RfbError::LimitExceeded {
-            context: if compact { "CoRRE.bytes" } else { "RRE.bytes" },
-            actual: usize::MAX,
-            limit: MAX_DECOMPRESSED_RECT_BYTES,
-        })?;
-    if body_len > MAX_DECOMPRESSED_RECT_BYTES {
-        return Err(RfbError::LimitExceeded {
-            context: if compact { "CoRRE.bytes" } else { "RRE.bytes" },
-            actual: body_len,
-            limit: MAX_DECOMPRESSED_RECT_BYTES,
-        });
-    }
-    let mut out = Vec::with_capacity(4 + body_len);
-    out.extend_from_slice(&hdr);
-    out.resize(4 + body_len, 0);
-    reader.read_exact(&mut out[4..]).await?;
+    read_counted(reader, count, bpp + count * (bpp + layout.geometry_len())).await
+}
+
+/// Returns `count` as it is sent on the wire, followed by the next `len` bytes.
+async fn read_counted<R: AsyncRead + Unpin + Send>(
+    reader: &mut R,
+    count: usize,
+    len: usize,
+) -> Result<Vec<u8>, RfbError> {
+    let mut out = Vec::with_capacity(4 + len);
+    out.extend_from_slice(&u32::try_from(count).unwrap_or(u32::MAX).to_be_bytes());
+    append_exact(reader, len, &mut out).await?;
     Ok(out)
 }
 
@@ -196,14 +121,6 @@ async fn read_hextile_bytes<R: AsyncRead + Unpin + Send>(
     pf: PixelFormat,
     allow_zlibhex: bool,
 ) -> Result<Vec<u8>, RfbError> {
-    const SUB_RAW: u8 = 1 << 0;
-    const SUB_BG: u8 = 1 << 1;
-    const SUB_FG: u8 = 1 << 2;
-    const SUB_ANY: u8 = 1 << 3;
-    const SUB_COLOURED: u8 = 1 << 4;
-    const SUB_ZLIB_RAW: u8 = 1 << 5;
-    const SUB_ZLIB: u8 = 1 << 6;
-
     let mut out = Vec::new();
     if rect.is_empty() {
         return Ok(out);
@@ -221,32 +138,32 @@ async fn read_hextile_bytes<R: AsyncRead + Unpin + Send>(
             let flags = flags_buf[0];
             out.push(flags);
 
-            if allow_zlibhex && (flags & SUB_ZLIB_RAW) != 0 {
+            if allow_zlibhex && (flags & SUBENCODING_ZLIB_RAW) != 0 {
                 let mut len_be = [0u8; 2];
                 reader.read_exact(&mut len_be).await?;
                 out.extend_from_slice(&len_be);
                 let comp_len = usize::from(u16::from_be_bytes(len_be));
                 append_exact(reader, comp_len, &mut out).await?;
-            } else if (flags & SUB_RAW) != 0 {
+            } else if (flags & SUBENCODING_RAW) != 0 {
                 append_exact(reader, tw * th * bpp, &mut out).await?;
             } else {
-                if (flags & SUB_BG) != 0 {
+                if (flags & SUBENCODING_BG_SPECIFIED) != 0 {
                     append_exact(reader, bpp, &mut out).await?;
                 }
-                if (flags & SUB_FG) != 0 {
+                if (flags & SUBENCODING_FG_SPECIFIED) != 0 {
                     append_exact(reader, bpp, &mut out).await?;
                 }
-                if allow_zlibhex && (flags & SUB_ZLIB) != 0 {
+                if allow_zlibhex && (flags & SUBENCODING_ZLIB) != 0 {
                     let mut len_be = [0u8; 2];
                     reader.read_exact(&mut len_be).await?;
                     out.extend_from_slice(&len_be);
                     let comp_len = usize::from(u16::from_be_bytes(len_be));
                     append_exact(reader, comp_len, &mut out).await?;
-                } else if (flags & SUB_ANY) != 0 {
+                } else if (flags & SUBENCODING_ANY_SUBRECTS) != 0 {
                     let mut count = [0u8; 1];
                     reader.read_exact(&mut count).await?;
                     out.push(count[0]);
-                    let per_subrect = if (flags & SUB_COLOURED) != 0 {
+                    let per_subrect = if (flags & SUBENCODING_SUBRECTS_COLOURED) != 0 {
                         bpp + 2
                     } else {
                         2
@@ -273,7 +190,7 @@ async fn append_exact<R: AsyncRead + Unpin + Send>(
     let new_len = old_len.saturating_add(len);
     if new_len > MAX_DECOMPRESSED_RECT_BYTES {
         return Err(RfbError::LimitExceeded {
-            context: "Hextile.rect_bytes",
+            context: "Rect.encoded_bytes",
             actual: new_len,
             limit: MAX_DECOMPRESSED_RECT_BYTES,
         });

@@ -79,6 +79,8 @@ fuzz_target!(|data: &[u8]| {
         let _ = read_rect_payload(header, &mut frame_reader, pf, fb_w, fb_h).await;
 
         let mut decode_reader = payload;
-        let _ = dispatcher.dispatch(header, &mut decode_reader, &mut fb).await;
+        let _ = dispatcher
+            .dispatch(header, &mut decode_reader, &mut fb)
+            .await;
     });
 });

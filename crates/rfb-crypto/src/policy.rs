@@ -17,17 +17,6 @@ pub enum EncryptionLevel {
 }
 
 impl EncryptionLevel {
-    /// Human-readable display label.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::AlwaysMaximum => "AlwaysMaximum (Yalnızca şifreli)",
-            Self::PreferOn => "PreferOn (Şifreli tercih et — Varsayılan)",
-            Self::PreferOff => "PreferOff (Klasik tercih et)",
-            Self::AlwaysOff => "AlwaysOff (Yalnızca şifresiz)",
-        }
-    }
-
     /// Parses a case-insensitive policy name (matching `RealVNC` / `.vnc` config values).
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
@@ -134,30 +123,6 @@ impl VeNCryptSubtype {
     pub const fn is_anonymous_tls(self) -> bool {
         matches!(self, Self::TlsNone | Self::TlsVnc | Self::TlsPlain)
     }
-
-    /// Returns `true` if this subtype requires a username and password (`Plain` auth).
-    #[must_use]
-    pub const fn requires_username_password(self) -> bool {
-        matches!(self, Self::Plain | Self::TlsPlain | Self::X509Plain)
-    }
-
-    /// Returns `true` if this subtype uses classic `VncAuth` inside the transport.
-    #[must_use]
-    pub const fn uses_vnc_auth(self) -> bool {
-        matches!(self, Self::VncAuth | Self::TlsVnc | Self::X509Vnc)
-    }
-}
-
-/// Returns `true` if a top-level [`SecurityTypeId`] provides transport encryption for the RFB stream.
-#[must_use]
-pub const fn is_transport_encrypted(sec: SecurityTypeId) -> bool {
-    matches!(
-        sec,
-        SecurityTypeId::Ra256
-            | SecurityTypeId::Ra2
-            | SecurityTypeId::VeNCrypt
-            | SecurityTypeId::Tls
-    )
 }
 
 /// Policy engine governing top-level RFB security types and `VeNCrypt` subtype preference order.
@@ -167,8 +132,6 @@ pub struct SecurityPolicy {
     pub encryption_level: EncryptionLevel,
     /// Optional explicit ordered override for top-level security types.
     pub explicit_order: Option<Vec<SecurityTypeId>>,
-    /// Whether unencrypted `VeNCrypt::Plain (256)` may be selected (requires user warning).
-    pub allow_vencrypt_plain: bool,
 }
 
 impl Default for SecurityPolicy {
@@ -176,7 +139,6 @@ impl Default for SecurityPolicy {
         Self {
             encryption_level: EncryptionLevel::PreferOn,
             explicit_order: None,
-            allow_vencrypt_plain: false,
         }
     }
 }
@@ -188,7 +150,6 @@ impl SecurityPolicy {
         Self {
             encryption_level,
             explicit_order: None,
-            allow_vencrypt_plain: false,
         }
     }
 
@@ -232,13 +193,7 @@ impl SecurityPolicy {
             EncryptionLevel::AlwaysMaximum => encrypted.to_vec(),
             EncryptionLevel::PreferOn => encrypted.into_iter().chain(unencrypted).collect(),
             EncryptionLevel::PreferOff => unencrypted.into_iter().chain(encrypted).collect(),
-            EncryptionLevel::AlwaysOff => {
-                let mut out = unencrypted;
-                if self.allow_vencrypt_plain {
-                    out.push(SecurityTypeId::VeNCrypt);
-                }
-                out
-            }
+            EncryptionLevel::AlwaysOff => unencrypted,
         }
     }
 
@@ -280,9 +235,6 @@ impl SecurityPolicy {
             } else {
                 [VeNCryptSubtype::None, VeNCryptSubtype::VncAuth]
             });
-        }
-        if self.allow_vencrypt_plain && self.encryption_level != EncryptionLevel::AlwaysMaximum {
-            subtypes.push(VeNCryptSubtype::Plain);
         }
         subtypes
     }

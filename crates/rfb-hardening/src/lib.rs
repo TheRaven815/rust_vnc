@@ -1,4 +1,4 @@
-//! Operating-system process hardening (`P7.2`):
+//! Operating-system process hardening:
 //!
 //! - **Windows:** `SetProcessMitigationPolicy` (`DEP`, `ASLR`, `ExtensionPointDisable`,
 //!   `ImageLoadPolicy`, optional `DynamicCode`) with GPO / config / env opt-out (`RestrictedMode`).

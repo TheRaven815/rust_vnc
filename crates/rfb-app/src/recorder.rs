@@ -1,4 +1,4 @@
-//! Pure-Rust background local session screen recorder (`ScreenRecorder` — P4.3.1).
+//! Pure-Rust background local session screen recorder (`ScreenRecorder`).
 //!
 //! Captures remote framebuffer RGBA snapshots on a dedicated background OS thread at a
 //! configurable FPS and writes a standard playable RIFF/AVI video container

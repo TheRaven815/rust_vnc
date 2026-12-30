@@ -1,4 +1,4 @@
-//! Per-client RFB 3.3 / 3.7 / 3.8 server connection engine (`SConnection` / `SProto` — `P6.1`).
+//! Per-client RFB 3.3 / 3.7 / 3.8 server connection engine (`SConnection` / `SProto`).
 
 mod damage;
 mod outbox;
@@ -20,9 +20,9 @@ use rfb_core::protocol::{
     MAX_FILE_TRANSFER_LEN,
 };
 use rfb_core::{
-    ClientInit, ClientMessage, EncodingId, PixelFormat, PseudoEncoding, Rect, RectHeader, RfbError,
-    Screen, ServerInit, ServerMessage, TextChatPayload, XvpCode, extended_clipboard_flags,
-    fence_flags, pointer_buttons,
+    ClientInit, ClientMessage, EncodingId, PseudoEncoding, Rect, RectHeader, RfbError, Screen,
+    ServerInit, ServerMessage, TextChatPayload, XvpCode, extended_clipboard_flags, fence_flags,
+    pointer_buttons,
 };
 use rfb_transport::{BoxedStream, BufferedStream};
 use tokio::io::{AsyncReadExt, BufReader, ReadHalf};
@@ -117,8 +117,8 @@ pub type CursorUpdate = (u64, Arc<CapturedCursor>);
 pub struct ConnectionContext {
     /// Unique connection identifier.
     pub connection_id: u64,
-    /// Remote peer address if TCP, or `None` for relayed/duplex streams.
-    pub peer_addr: Option<SocketAddr>,
+    /// Remote peer address.
+    pub peer_addr: SocketAddr,
     /// Desktop title announced in `ServerInit`.
     pub desktop_name: String,
     /// Server authentication policy.
@@ -280,10 +280,10 @@ pub async fn run_server_connection(
     .await?;
     let mut stream = auth_out.stream;
 
-    // 1. Interactive / policy `AllowConnection` approval before `ServerInit` (`P6.5`).
+    // 1. Interactive / policy `AllowConnection` approval before `ServerInit`.
     let approval_req = ApprovalRequest {
         connection_id: ctx.connection_id,
-        peer_display: ApprovalRequest::peer_str(ctx.peer_addr),
+        peer_display: ctx.peer_addr.to_string(),
         username: auth_out.principal.username.clone(),
         security_detail: auth_out.security_detail.clone(),
         role: auth_out.principal.role,
@@ -1107,8 +1107,6 @@ async fn read_client_message(
     let frozen = raw.freeze();
     let mut slice: &[u8] = &frozen;
     let decoded = ClientMessage::decode_with_extended_pointer(&mut slice, extended_mouse_buttons)?;
-    // Touch PixelFormat to keep import tidy.
-    let _ = PixelFormat::WIRE_LEN;
     Ok(decoded)
 }
 
@@ -1180,7 +1178,7 @@ mod tests {
         let (ready, authenticated) = tokio::sync::oneshot::channel();
         let ctx = ConnectionContext {
             connection_id: 1,
-            peer_addr: None,
+            peer_addr: ([127, 0, 0, 1], 1).into(),
             desktop_name: "test".into(),
             identity: Arc::new(ServerIdentity::generate(&auth.tls_subject_alt_names, 1024)?),
             auth: Arc::new(auth),

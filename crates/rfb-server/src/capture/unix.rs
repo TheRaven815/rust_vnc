@@ -103,7 +103,7 @@ impl ScreenCapturer for UnixScreenCapturer {
         }
         #[cfg(target_os = "macos")]
         {
-            CaptureBackendKind::MacOsScreenCaptureKit
+            CaptureBackendKind::MacOsScreencapture
         }
     }
 

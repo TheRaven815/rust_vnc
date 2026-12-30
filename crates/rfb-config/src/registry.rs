@@ -6,7 +6,6 @@
 //! - `20`: User Setting (`ConfigPriority::UserSetting`)
 //! - `30`: Connection / `.vnc` File (`ConfigPriority::ConnectionFile`)
 //! - `40`: CLI Argument (`ConfigPriority::CliArg`)
-//! - `50`: Cloud / Admin Policy (`ConfigPriority::AdminCloud`)
 
 use std::collections::BTreeMap;
 
@@ -28,8 +27,6 @@ pub enum ConfigPriority {
     ConnectionFile = 30,
     /// `40` — Command-line flag override.
     CliArg = 40,
-    /// `50` — Enforced enterprise / cloud administrator policy.
-    AdminCloud = 50,
 }
 
 /// Typed configuration value stored in [`ConfigRegistry`].
@@ -363,12 +360,6 @@ impl ConfigRegistry {
         }
     }
 
-    /// Returns all entries with provenance for diagnostic inspection.
-    #[must_use]
-    pub const fn all_entries(&self) -> &BTreeMap<String, ConfigEntry> {
-        &self.entries
-    }
-
     /// Parses a TOML document and applies all recognized keys at `priority`.
     pub fn load_toml_str(
         &mut self,
@@ -392,7 +383,7 @@ impl ConfigRegistry {
         Ok(applied)
     }
 
-    /// Serializes all entries at or above `UserSetting` priority (excluding `AdminCloud`/`CliArg`)
+    /// Serializes all entries at or above `UserSetting` priority (excluding `CliArg`)
     /// into a deterministic `config.toml` document.
     pub fn export_user_toml(&self) -> Result<String, ConfigError> {
         let mut table = toml::Table::new();

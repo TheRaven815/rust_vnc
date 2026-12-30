@@ -4,15 +4,27 @@ use rfb_core::{Rect, RfbError};
 use rfb_framebuffer::WritableFramebuffer;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+use crate::rre::fill_subrect;
+
 /// Hextile subencoding bitflags (RFC 6143 §7.7.4).
-const SUBENCODING_RAW: u8 = 1 << 0;
-const SUBENCODING_BG_SPECIFIED: u8 = 1 << 1;
-const SUBENCODING_FG_SPECIFIED: u8 = 1 << 2;
-const SUBENCODING_ANY_SUBRECTS: u8 = 1 << 3;
-const SUBENCODING_SUBRECTS_COLOURED: u8 = 1 << 4;
+pub(crate) const SUBENCODING_RAW: u8 = 1 << 0;
+pub(crate) const SUBENCODING_BG_SPECIFIED: u8 = 1 << 1;
+pub(crate) const SUBENCODING_FG_SPECIFIED: u8 = 1 << 2;
+pub(crate) const SUBENCODING_ANY_SUBRECTS: u8 = 1 << 3;
+pub(crate) const SUBENCODING_SUBRECTS_COLOURED: u8 = 1 << 4;
 
 /// Maximum bytes for a single raw 16x16 tile at 32bpp (`16 * 16 * 4 = 1024`).
-const MAX_TILE_RAW_BYTES: usize = 16 * 16 * 4;
+pub(crate) const MAX_TILE_RAW_BYTES: usize = 16 * 16 * 4;
+
+/// Position and size of a subrectangle inside its tile, packed into 4 bits each.
+pub(crate) fn unpack_geometry([xy, wh]: [u8; 2]) -> Rect {
+    Rect::new(
+        u16::from(xy >> 4),
+        u16::from(xy & 0x0F),
+        u16::from(wh >> 4) + 1,
+        u16::from(wh & 0x0F) + 1,
+    )
+}
 
 /// Decodes `Hextile (5)` rectangles partitioned into 16x16 tiles.
 #[derive(Debug)]
@@ -101,24 +113,7 @@ impl HextileDecoder {
 
                             let mut xywh = [0u8; 2];
                             reader.read_exact(&mut xywh).await?;
-                            let sx = u16::from(xywh[0] >> 4);
-                            let sy = u16::from(xywh[0] & 0x0F);
-                            let sw = u16::from((xywh[1] >> 4) + 1);
-                            let sh = u16::from((xywh[1] & 0x0F) + 1);
-
-                            if sx + sw > tw || sy + sh > th {
-                                return Err(RfbError::RectOutOfBounds {
-                                    x: tile_rect.x + sx,
-                                    y: tile_rect.y + sy,
-                                    width: sw,
-                                    height: sh,
-                                    fb_width: fb.width(),
-                                    fb_height: fb.height(),
-                                });
-                            }
-
-                            let sub = Rect::new(tile_rect.x + sx, tile_rect.y + sy, sw, sh);
-                            fb.fill_rect(sub, color)?;
+                            fill_subrect(fb, tile_rect, unpack_geometry(xywh), color)?;
                         }
                     }
                 }

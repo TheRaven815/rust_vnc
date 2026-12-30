@@ -1,4 +1,4 @@
-//! On-screen ephemeral annotation & laser pointer overlay in framebuffer coordinates (P4.3.5).
+//! On-screen ephemeral annotation & laser pointer overlay in framebuffer coordinates.
 
 use std::time::{Duration, Instant};
 

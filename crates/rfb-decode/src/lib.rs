@@ -11,23 +11,19 @@ pub mod quality;
 pub mod raw;
 pub mod rre;
 pub mod tight;
+mod wire;
 pub mod zlib;
 pub mod zlibhex;
 pub mod zrle;
 
-use std::future::Future;
-
-use rfb_core::{Encoding, EncodingId, Rect, RectHeader, RfbError};
+use rfb_core::{Encoding, EncodingId, RectHeader, RfbError};
 use rfb_framebuffer::WritableFramebuffer;
 use tokio::io::AsyncRead;
 
 pub use copyrect::CopyRectDecoder;
 pub use framing::read_rect_payload;
 pub use hextile::HextileDecoder;
-pub use jpeg::{
-    H264Decoder, H264FrameHeader, JpegDecoder, UnavailableVideoDecoder, VideoDecoder,
-    count_annex_b_nal_units, h264_flags,
-};
+pub use jpeg::JpegDecoder;
 pub use quality::{ColorLevel, QualSelector, QualityMode, QualityProfile, QualityTier};
 pub use raw::RawDecoder;
 pub use rre::{CoRreDecoder, RreDecoder};
@@ -36,208 +32,11 @@ pub use zlib::{MAX_COMPRESSED_RECT_BYTES, MAX_DECOMPRESSED_RECT_BYTES, ZlibDecod
 pub use zlibhex::ZlibHexDecoder;
 pub use zrle::{TrleDecoder, ZrleDecoder};
 
-/// Common trait for stateful RFB rectangle decoders.
-pub trait Decoder: Send {
-    /// Encoding handled by this decoder.
-    fn encoding(&self) -> Encoding;
-
-    /// Decodes a single rectangle payload from `reader` into `fb`.
-    fn decode_rect<'a, R: AsyncRead + Unpin + Send>(
-        &'a mut self,
-        reader: &'a mut R,
-        rect: Rect,
-        fb: &'a mut dyn WritableFramebuffer,
-    ) -> impl Future<Output = Result<(), RfbError>> + Send + 'a;
-}
-
-impl Decoder for RawDecoder {
-    fn encoding(&self) -> Encoding {
-        Encoding::Raw
-    }
-
-    fn decode_rect<'a, R: AsyncRead + Unpin + Send>(
-        &'a mut self,
-        reader: &'a mut R,
-        rect: Rect,
-        fb: &'a mut dyn WritableFramebuffer,
-    ) -> impl Future<Output = Result<(), RfbError>> + Send + 'a {
-        self.decode(reader, rect, fb)
-    }
-}
-
-impl Decoder for CopyRectDecoder {
-    fn encoding(&self) -> Encoding {
-        Encoding::CopyRect
-    }
-
-    fn decode_rect<'a, R: AsyncRead + Unpin + Send>(
-        &'a mut self,
-        reader: &'a mut R,
-        rect: Rect,
-        fb: &'a mut dyn WritableFramebuffer,
-    ) -> impl Future<Output = Result<(), RfbError>> + Send + 'a {
-        Self::decode(reader, rect, fb)
-    }
-}
-
-impl Decoder for RreDecoder {
-    fn encoding(&self) -> Encoding {
-        Encoding::Rre
-    }
-
-    fn decode_rect<'a, R: AsyncRead + Unpin + Send>(
-        &'a mut self,
-        reader: &'a mut R,
-        rect: Rect,
-        fb: &'a mut dyn WritableFramebuffer,
-    ) -> impl Future<Output = Result<(), RfbError>> + Send + 'a {
-        Self::decode(reader, rect, fb)
-    }
-}
-
-impl Decoder for CoRreDecoder {
-    fn encoding(&self) -> Encoding {
-        Encoding::CoRre
-    }
-
-    fn decode_rect<'a, R: AsyncRead + Unpin + Send>(
-        &'a mut self,
-        reader: &'a mut R,
-        rect: Rect,
-        fb: &'a mut dyn WritableFramebuffer,
-    ) -> impl Future<Output = Result<(), RfbError>> + Send + 'a {
-        Self::decode(reader, rect, fb)
-    }
-}
-
-impl Decoder for ZlibHexDecoder {
-    fn encoding(&self) -> Encoding {
-        Encoding::ZlibHex
-    }
-
-    fn decode_rect<'a, R: AsyncRead + Unpin + Send>(
-        &'a mut self,
-        reader: &'a mut R,
-        rect: Rect,
-        fb: &'a mut dyn WritableFramebuffer,
-    ) -> impl Future<Output = Result<(), RfbError>> + Send + 'a {
-        self.decode(reader, rect, fb)
-    }
-}
-
-impl Decoder for H264Decoder {
-    fn encoding(&self) -> Encoding {
-        Encoding::OpenH264
-    }
-
-    fn decode_rect<'a, R: AsyncRead + Unpin + Send>(
-        &'a mut self,
-        reader: &'a mut R,
-        rect: Rect,
-        fb: &'a mut dyn WritableFramebuffer,
-    ) -> impl Future<Output = Result<(), RfbError>> + Send + 'a {
-        self.decode(reader, rect, fb)
-    }
-}
-
-impl Decoder for HextileDecoder {
-    fn encoding(&self) -> Encoding {
-        Encoding::Hextile
-    }
-
-    fn decode_rect<'a, R: AsyncRead + Unpin + Send>(
-        &'a mut self,
-        reader: &'a mut R,
-        rect: Rect,
-        fb: &'a mut dyn WritableFramebuffer,
-    ) -> impl Future<Output = Result<(), RfbError>> + Send + 'a {
-        self.decode(reader, rect, fb)
-    }
-}
-
-impl Decoder for ZlibDecoder {
-    fn encoding(&self) -> Encoding {
-        Encoding::Zlib
-    }
-
-    fn decode_rect<'a, R: AsyncRead + Unpin + Send>(
-        &'a mut self,
-        reader: &'a mut R,
-        rect: Rect,
-        fb: &'a mut dyn WritableFramebuffer,
-    ) -> impl Future<Output = Result<(), RfbError>> + Send + 'a {
-        self.decode(reader, rect, fb)
-    }
-}
-
-impl Decoder for TrleDecoder {
-    fn encoding(&self) -> Encoding {
-        Encoding::Trle
-    }
-
-    fn decode_rect<'a, R: AsyncRead + Unpin + Send>(
-        &'a mut self,
-        reader: &'a mut R,
-        rect: Rect,
-        fb: &'a mut dyn WritableFramebuffer,
-    ) -> impl Future<Output = Result<(), RfbError>> + Send + 'a {
-        self.decode(reader, rect, fb)
-    }
-}
-
-impl Decoder for ZrleDecoder {
-    fn encoding(&self) -> Encoding {
-        Encoding::Zrle
-    }
-
-    fn decode_rect<'a, R: AsyncRead + Unpin + Send>(
-        &'a mut self,
-        reader: &'a mut R,
-        rect: Rect,
-        fb: &'a mut dyn WritableFramebuffer,
-    ) -> impl Future<Output = Result<(), RfbError>> + Send + 'a {
-        self.decode(reader, rect, fb)
-    }
-}
-
-impl Decoder for TightDecoder {
-    fn encoding(&self) -> Encoding {
-        Encoding::Tight
-    }
-
-    fn decode_rect<'a, R: AsyncRead + Unpin + Send>(
-        &'a mut self,
-        reader: &'a mut R,
-        rect: Rect,
-        fb: &'a mut dyn WritableFramebuffer,
-    ) -> impl Future<Output = Result<(), RfbError>> + Send + 'a {
-        self.decode(reader, rect, fb)
-    }
-}
-
-impl Decoder for JpegDecoder {
-    fn encoding(&self) -> Encoding {
-        Encoding::Jpeg
-    }
-
-    fn decode_rect<'a, R: AsyncRead + Unpin + Send>(
-        &'a mut self,
-        reader: &'a mut R,
-        rect: Rect,
-        fb: &'a mut dyn WritableFramebuffer,
-    ) -> impl Future<Output = Result<(), RfbError>> + Send + 'a {
-        self.decode(reader, rect, fb)
-    }
-}
-
 /// Dispatches incoming [`RectHeader`] rectangles to the matching encoding decoder,
 /// returning [`RfbError::UnsupportedEncoding`] cleanly on unknown IDs.
 #[derive(Debug, Default)]
 pub struct Dispatcher {
     raw: RawDecoder,
-    copy_rect: CopyRectDecoder,
-    rre: RreDecoder,
-    corre: CoRreDecoder,
     hextile: HextileDecoder,
     zlib: ZlibDecoder,
     zlibhex: ZlibHexDecoder,
@@ -245,20 +44,16 @@ pub struct Dispatcher {
     zrle: ZrleDecoder,
     tight: TightDecoder,
     jpeg: JpegDecoder,
-    h264: H264Decoder,
 }
 
 impl Dispatcher {
-    /// Creates a new decoder dispatcher supporting all P1–P3 pure-Rust RFB encodings
-    /// (`Raw`, `CopyRect`, `RRE`, `CoRRE`, `Hextile`, `Zlib`, `ZlibHex`, `TRLE`, `ZRLE`,
-    /// `Tight`, `JPEG`, plus pluggable `H.264` / `OpenH264`).
+    /// Creates a new decoder dispatcher supporting these encodings:
+    /// `Raw`, `CopyRect`, `RRE`, `CoRRE`, `Hextile`, `Zlib`, `ZlibHex`, `TRLE`, `ZRLE`,
+    /// `Tight` and `JPEG`.
     #[must_use]
     pub fn new() -> Self {
         Self {
             raw: RawDecoder::new(),
-            copy_rect: CopyRectDecoder,
-            rre: RreDecoder,
-            corre: CoRreDecoder,
             hextile: HextileDecoder::new(),
             zlib: ZlibDecoder::new(),
             zlibhex: ZlibHexDecoder::new(),
@@ -266,40 +61,15 @@ impl Dispatcher {
             zrle: ZrleDecoder::new(),
             tight: TightDecoder::new(),
             jpeg: JpegDecoder::new(),
-            h264: H264Decoder::new(),
         }
     }
 
-    /// Replaces the pluggable [`VideoDecoder`] backend used for `H.264 (20)` / `OpenH264 (50)`.
-    pub fn set_video_decoder(&mut self, backend: Box<dyn VideoDecoder>) {
-        self.h264 = H264Decoder::with_backend(backend);
-    }
-
-    /// Resets all persistent zlib compression contexts and video reference frames.
+    /// Resets all persistent zlib compression contexts.
     pub fn reset_streams(&mut self) {
         self.zlib.reset();
         self.zlibhex.reset();
         self.zrle.reset();
         self.tight.reset();
-        self.h264.reset();
-    }
-
-    /// Returns the modern default P3 encoding preference list (`Tight`, `ZRLE`, `CopyRect`,
-    /// `Hextile`, `Zlib`, `TRLE`, `JPEG`, `RRE`, `Raw`).
-    #[must_use]
-    pub fn default_encodings() -> Vec<EncodingId> {
-        QualityProfile::for_tier(QualityTier::High).pixel_encodings
-    }
-
-    /// Returns the legacy MVP encoding preference list (`Hextile`, `CopyRect`, `RRE`, `Raw`).
-    #[must_use]
-    pub fn default_mvp_encodings() -> Vec<EncodingId> {
-        vec![
-            EncodingId::Encoding(Encoding::Hextile),
-            EncodingId::Encoding(Encoding::CopyRect),
-            EncodingId::Encoding(Encoding::Rre),
-            EncodingId::Encoding(Encoding::Raw),
-        ]
     }
 
     /// Dispatches a rectangle to the appropriate decoder based on `header.encoding`.
@@ -310,42 +80,29 @@ impl Dispatcher {
         fb: &mut dyn WritableFramebuffer,
     ) -> Result<(), RfbError> {
         match header.encoding {
-            EncodingId::Encoding(Encoding::Raw) => {
-                self.raw.decode_rect(reader, header.rect, fb).await
-            }
+            EncodingId::Encoding(Encoding::Raw) => self.raw.decode(reader, header.rect, fb).await,
             EncodingId::Encoding(Encoding::CopyRect) => {
-                self.copy_rect.decode_rect(reader, header.rect, fb).await
+                CopyRectDecoder::decode(reader, header.rect, fb).await
             }
             EncodingId::Encoding(Encoding::Rre) => {
-                self.rre.decode_rect(reader, header.rect, fb).await
+                RreDecoder::decode(reader, header.rect, fb).await
             }
             EncodingId::Encoding(Encoding::CoRre) => {
-                self.corre.decode_rect(reader, header.rect, fb).await
+                CoRreDecoder::decode(reader, header.rect, fb).await
             }
             EncodingId::Encoding(Encoding::Hextile) => {
-                self.hextile.decode_rect(reader, header.rect, fb).await
+                self.hextile.decode(reader, header.rect, fb).await
             }
-            EncodingId::Encoding(Encoding::Zlib) => {
-                self.zlib.decode_rect(reader, header.rect, fb).await
-            }
+            EncodingId::Encoding(Encoding::Zlib) => self.zlib.decode(reader, header.rect, fb).await,
             EncodingId::Encoding(Encoding::ZlibHex) => {
-                self.zlibhex.decode_rect(reader, header.rect, fb).await
+                self.zlibhex.decode(reader, header.rect, fb).await
             }
-            EncodingId::Encoding(Encoding::Trle) => {
-                self.trle.decode_rect(reader, header.rect, fb).await
-            }
-            EncodingId::Encoding(Encoding::Zrle) => {
-                self.zrle.decode_rect(reader, header.rect, fb).await
-            }
+            EncodingId::Encoding(Encoding::Trle) => self.trle.decode(reader, header.rect, fb).await,
+            EncodingId::Encoding(Encoding::Zrle) => self.zrle.decode(reader, header.rect, fb).await,
             EncodingId::Encoding(Encoding::Tight) => {
-                self.tight.decode_rect(reader, header.rect, fb).await
+                self.tight.decode(reader, header.rect, fb).await
             }
-            EncodingId::Encoding(Encoding::Jpeg) => {
-                self.jpeg.decode_rect(reader, header.rect, fb).await
-            }
-            EncodingId::Encoding(Encoding::H264 | Encoding::OpenH264) => {
-                self.h264.decode_rect(reader, header.rect, fb).await
-            }
+            EncodingId::Encoding(Encoding::Jpeg) => self.jpeg.decode(reader, header.rect, fb).await,
             other => Err(RfbError::UnsupportedEncoding(i32::from(other))),
         }
     }
@@ -356,7 +113,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use flate2::{Compress, Compression, FlushCompress};
-    use rfb_core::{CloseReason, PixelFormat};
+    use rfb_core::{CloseReason, PixelFormat, Rect};
     use rfb_framebuffer::{FullFramePixelBuffer, OutputPixelOrder};
 
     use super::*;
@@ -1017,72 +774,6 @@ mod tests {
         .await?;
         assert_eq!(fb.pixel_at(8, 0), Some([10, 10, 10, 255]));
         assert_eq!(fb.pixel_at(9, 1), Some([240, 200, 100, 255]));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn h264_framer_and_pluggable_video_decoder_work() -> Result<(), RfbError> {
-        #[derive(Debug)]
-        struct StubVideo {
-            resets: usize,
-        }
-        impl VideoDecoder for StubVideo {
-            fn codec_name(&self) -> &'static str {
-                "stub-h264"
-            }
-            fn encoding(&self) -> Option<Encoding> {
-                Some(Encoding::OpenH264)
-            }
-            fn decode_frame(
-                &mut self,
-                rect: Rect,
-                payload: &[u8],
-                fb: &mut dyn WritableFramebuffer,
-            ) -> Result<(), RfbError> {
-                assert_eq!(count_annex_b_nal_units(payload), 2);
-                fb.fill_rect(rect, [77, 88, 99, 255])
-            }
-            fn reset(&mut self) {
-                self.resets += 1;
-            }
-        }
-
-        let mut fb =
-            FullFramePixelBuffer::new(4, 4, PixelFormat::rgba8888(), OutputPixelOrder::Rgba8)?;
-        let mut disp = Dispatcher::new();
-        disp.set_video_decoder(Box::new(StubVideo { resets: 0 }));
-
-        let nals = [0u8, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x65, 0x88];
-        let mut wire = Vec::new();
-        wire.extend_from_slice(&u32::try_from(nals.len()).unwrap_or(0).to_be_bytes());
-        wire.extend_from_slice(&h264_flags::RESET_CONTEXT.to_be_bytes());
-        wire.extend_from_slice(&nals);
-
-        let mut fr = wire.as_slice();
-        let framed = read_rect_payload(
-            RectHeader {
-                rect: Rect::new(0, 0, 4, 4),
-                encoding: EncodingId::Encoding(Encoding::OpenH264),
-            },
-            &mut fr,
-            PixelFormat::rgba8888(),
-            4,
-            4,
-        )
-        .await?;
-        assert_eq!(framed, wire);
-
-        let mut s = framed.as_slice();
-        disp.dispatch(
-            RectHeader {
-                rect: Rect::new(0, 0, 4, 4),
-                encoding: EncodingId::Encoding(Encoding::OpenH264),
-            },
-            &mut s,
-            &mut fb,
-        )
-        .await?;
-        assert_eq!(fb.pixel_at(0, 0), Some([77, 88, 99, 255]));
         Ok(())
     }
 }

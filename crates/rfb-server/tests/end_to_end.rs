@@ -1,4 +1,4 @@
-//! End-to-end integration tests wiring real `rfb-client` <-> real `rfb-server` (`P6.1`–`P6.8`).
+//! End-to-end integration tests wiring real `rfb-client` <-> real `rfb-server`.
 #![allow(clippy::expect_used, clippy::too_many_lines)]
 
 mod common;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use rfb_client::{SessionConfig, SessionEvent, SessionInput, connect, connect_with_stream};
+use rfb_client::{SessionConfig, SessionEvent, SessionInput, connect};
 use rfb_core::{Encoding, EncodingId, Rect, RfbError, SecurityTypeId, TextChatPayload};
 use rfb_crypto::{
     InMemoryTrustStore, SecVerifier, SecurityPolicy, TrustDecision, VerificationCallback,
@@ -17,13 +17,10 @@ use rfb_decode::QualityMode;
 use rfb_framebuffer::OutputPixelOrder;
 use rfb_server::capture::{CaptureBackendKind, CapturedFrame, MonitorInfo, ScreenCapturer};
 use rfb_server::{
-    ApprovalDecision, AuthConfig, ChannelApprover, CloudInboundConfig, HostClipboard,
-    InboundCloudAgent, PrivacyConfig, RecordedInput, RecordingInputInjector, RelayControlMessage,
-    RfbServer, Role, ServerConfig, ServerError, ServerEvent, StaticApprover, SyntheticCapturer,
-    UserAccount, read_relay_control, write_relay_control,
+    ApprovalDecision, AuthConfig, ChannelApprover, HostClipboard, PrivacyConfig, RecordedInput,
+    RecordingInputInjector, RfbServer, Role, ServerConfig, ServerError, ServerEvent,
+    StaticApprover, SyntheticCapturer, UserAccount,
 };
-use rfb_transport::BoxedStream;
-use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use common::{FakeClipboard, FakeScreen};
@@ -53,7 +50,7 @@ async fn vencrypt_tls_full_session_tight_zrle_input_and_privacy() {
 
     let cfg = ServerConfig {
         bind_addr: "127.0.0.1:0".to_owned(),
-        desktop_name: "RustVNC-P6-TLS".to_owned(),
+        desktop_name: "RustVNC-TLS".to_owned(),
         auth,
         privacy: PrivacyConfig {
             apply_os_hooks: false,
@@ -92,7 +89,7 @@ async fn vencrypt_tls_full_session_tight_zrle_input_and_privacy() {
 
     let mut handle = connect(cli_cfg).await.expect("connect via VeNCrypt TLS");
     assert!(handle.info.encrypted);
-    assert_eq!(handle.info.desktop_name, "RustVNC-P6-TLS");
+    assert_eq!(handle.info.desktop_name, "RustVNC-TLS");
     assert_eq!((handle.info.width, handle.info.height), (160, 120));
 
     // Wait for first decoded frame and verify exact pixel color at (24, 24).
@@ -431,107 +428,6 @@ async fn interactive_approval_can_deny_incoming_viewer() {
     let res = connect(cli_cfg).await;
     assert!(res.is_err(), "denied viewer should fail before ServerInit");
     let _ = deny_task.await;
-    srv.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cloud_inbound_code_connect_bridges_e2ee_rfb_session() {
-    let mut auth = AuthConfig::default();
-    auth.users
-        .push(UserAccount::new("helper", "assist123", Role::Standard));
-
-    let cfg = ServerConfig {
-        bind_addr: "127.0.0.1:0".to_owned(),
-        desktop_name: "CodeConnect-Host".to_owned(),
-        auth,
-        rsa_bits: 1024,
-        ..ServerConfig::default()
-    };
-
-    let srv = RfbServer::start_with_backends(
-        cfg,
-        Box::new(SyntheticCapturer::new(128, 96)),
-        Box::new(RecordingInputInjector::new()),
-        Arc::new(StaticApprover::allow()),
-    )
-    .await
-    .expect("start server");
-
-    let ticket = srv
-        .code_connect
-        .mint("host-device-01", Duration::from_secs(60));
-    let agent = InboundCloudAgent::new(
-        CloudInboundConfig {
-            device_id: "host-device-01".to_owned(),
-            friendly_name: "CodeConnect-Host".to_owned(),
-            ..CloudInboundConfig::default()
-        },
-        Arc::clone(&srv.code_connect),
-    );
-
-    // Simulate an in-memory cloud relay duplex: host <-> relay <-> viewer.
-    let (host_side, mut relay_side) = tokio::io::duplex(64 * 1024);
-    let cancel = CancellationToken::new();
-    let code_for_host = ticket.display_code.clone();
-    let code_for_relay = ticket.display_code.clone();
-
-    let host_negotiate = tokio::spawn(async move {
-        agent
-            .negotiate_relay_stream(
-                BoxedStream::new(host_side, "cloud-relay"),
-                Some(code_for_host),
-                cancel,
-            )
-            .await
-    });
-
-    // Relay reads RegisterHost, replies RelayAck + BeginRfbBridge with the 9-digit code.
-    let reg = read_relay_control(&mut relay_side)
-        .await
-        .expect("read RegisterHost");
-    assert!(matches!(reg, RelayControlMessage::RegisterHost { .. }));
-    write_relay_control(
-        &mut relay_side,
-        &RelayControlMessage::RelayAck {
-            accepted: true,
-            note: None,
-        },
-    )
-    .await
-    .expect("send RelayAck");
-    write_relay_control(
-        &mut relay_side,
-        &RelayControlMessage::BeginRfbBridge {
-            relay_session_id: "relay-sess-99".to_owned(),
-            presented_code: Some(code_for_relay),
-        },
-    )
-    .await
-    .expect("send BeginRfbBridge");
-
-    let (bridged_stream, relay_sess_id) = host_negotiate
-        .await
-        .expect("join")
-        .expect("negotiate ok")
-        .expect("bridged");
-    assert_eq!(relay_sess_id, "relay-sess-99");
-
-    // Hand the relayed stream directly to `RfbServer`, while `rfb-client` connects from the other end!
-    srv.accept_relayed_stream(bridged_stream, format!("cloud:{relay_sess_id}"));
-
-    let mut cli_cfg = SessionConfig::new("cloud-relay:5900");
-    cli_cfg.username = Some("helper".to_owned());
-    cli_cfg.password = Some(Zeroizing::new("assist123".to_owned()));
-    cli_cfg.verifier = test_verifier();
-
-    let handle = connect_with_stream(BoxedStream::new(relay_side, "viewer-relay"), cli_cfg)
-        .await
-        .expect("viewer connects through Code Connect relay");
-    assert!(handle.info.encrypted);
-    assert_eq!(handle.info.desktop_name, "CodeConnect-Host");
-
-    let _ = handle.input_tx.send(SessionInput::Disconnect);
-    let _ = tokio::time::timeout(Duration::from_secs(2), handle.task).await;
     srv.shutdown().await;
 }
 

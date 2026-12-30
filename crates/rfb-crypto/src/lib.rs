@@ -19,7 +19,7 @@ use rfb_transport::{BoxedStream, BufferedStream};
 use zeroize::Zeroizing;
 
 pub use plain::{Credentials, SecTypeArd, write_vencrypt_plain_credentials};
-pub use policy::{EncryptionLevel, SecurityPolicy, VeNCryptSubtype, is_transport_encrypted};
+pub use policy::{EncryptionLevel, SecurityPolicy, VeNCryptSubtype};
 pub use ra2::{
     AesEaxStream, RA2_SUBTYPE_PASS_ONLY, RA2_SUBTYPE_USER_PASS, Ra2Outcome, Ra2Variant,
     negotiate_ra2, negotiate_ra2_with_client_key,

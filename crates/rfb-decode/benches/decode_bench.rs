@@ -1,4 +1,4 @@
-//! Criterion performance benchmarks for `rfb-decode` (`P7.3`):
+//! Criterion performance benchmarks for `rfb-decode`:
 //! - `Raw`, `Hextile`, `Zlib`, `ZRLE`, `Tight` (`CopyFilter` + Palette + Gradient)
 //!   decoding throughput on realistic 1920x1080 frames and 640x360 dirty regions.
 

@@ -1,6 +1,6 @@
 //! Build script for `rfb-app`: embeds the Windows `PerMonitorV2` + `asInvoker` application manifest
 //! and the multi-resolution application icon + version info resource into `rustvnc.exe` when
-//! targeting Windows MSVC (`P7.4`).
+//! targeting Windows MSVC.
 
 #![forbid(unsafe_code)]
 

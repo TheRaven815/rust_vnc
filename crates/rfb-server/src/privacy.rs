@@ -1,27 +1,22 @@
-//! Privacy Mode: physical screen blanking (`BlankablePixelBuffer` + custom `.jpg`/`.jpeg`
+//! Privacy Mode: physical screen blanking (custom `.jpg`/`.jpeg`
 //! curtain image + Windows capture-excluded privacy curtain) and local input lock preserving
-//! OS emergency `Ctrl+Alt+Del` escape (`P6.6`).
+//! OS emergency `Ctrl+Alt+Del` escape.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use rfb_core::Rect;
-use rfb_framebuffer::OutputPixelOrder;
-use serde::{Deserialize, Serialize};
 use zune_jpeg::JpegDecoder as ZuneJpeg;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
-use crate::capture::CapturedFrame;
-use crate::encoder::JpegTiles;
 use crate::rbac::ClientPermissions;
 
 /// Maximum accepted custom JPEG privacy curtain file size (16 MiB).
 const MAX_PRIVACY_JPEG_BYTES: usize = 16 * 1024 * 1024;
 
-/// Configuration for Privacy Mode (`P6.6`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Configuration for Privacy Mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrivacyConfig {
     /// Blank physical monitors while an authorized viewer is connected.
     pub blank_screen: bool,
@@ -30,7 +25,6 @@ pub struct PrivacyConfig {
     /// Optional custom RGB solid colour for the blanking buffer / curtain (default: deep charcoal).
     pub curtain_rgb: [u8; 3],
     /// Optional path to a custom `.jpg` / `.jpeg` privacy curtain image (`RealVNC` `BlankScreen` image).
-    #[serde(default)]
     pub curtain_jpeg_path: Option<PathBuf>,
     /// Optional custom privacy notice banner text.
     pub banner_text: String,
@@ -54,7 +48,7 @@ impl Default for PrivacyConfig {
 
 /// Live Privacy Mode status snapshot reported to Tray UI and Broker IPC. Describes what the
 /// computer really does, not what was asked for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PrivacyStatus {
     /// Physical screen blanking is currently engaged.
     pub screen_blanked: bool,
@@ -62,107 +56,6 @@ pub struct PrivacyStatus {
     pub local_input_locked: bool,
     /// Whether the OS `BlockInput` hook succeeded (may be `false` without admin/UIPI privilege).
     pub os_input_lock_active: bool,
-}
-
-/// `RealVNC` `BlankablePixelBuffer` equivalent: wraps a captured frame and can overlay or
-/// substitute a solid colour or custom `.jpg`/`.jpeg` privacy image for unauthorized observers.
-#[derive(Debug, Clone)]
-pub struct BlankablePixelBuffer {
-    blank_rgb: [u8; 3],
-    custom_rgba: Option<(u16, u16, Vec<u8>)>,
-}
-
-impl BlankablePixelBuffer {
-    /// Creates a new [`BlankablePixelBuffer`] using solid colour `blank_rgb`.
-    #[must_use]
-    pub const fn new(blank_rgb: [u8; 3]) -> Self {
-        Self {
-            blank_rgb,
-            custom_rgba: None,
-        }
-    }
-
-    /// Installs a custom decoded RGBA privacy image (e.g. decoded from a JPEG banner).
-    pub fn set_custom_image(&mut self, width: u16, height: u16, rgba: Vec<u8>) {
-        if rgba.len() == usize::from(width) * usize::from(height) * 4 {
-            self.custom_rgba = Some((width, height, rgba));
-        }
-    }
-
-    /// Decodes a JPEG byte slice into an RGBA8 custom privacy curtain image.
-    pub fn load_jpeg_bytes(&mut self, jpeg_bytes: &[u8]) -> Result<(u16, u16), String> {
-        let (w, h, rgba) = decode_privacy_jpeg_rgba(jpeg_bytes)?;
-        self.custom_rgba = Some((w, h, rgba));
-        Ok((w, h))
-    }
-
-    /// Loads and decodes a `.jpg` or `.jpeg` privacy curtain image from disk
-    /// (rejects non-JPEG extensions per `RealVNC` `os_blankscreen_err_not_jpeg`).
-    pub fn load_jpeg_file(&mut self, path: &Path) -> Result<(u16, u16), String> {
-        let (w, h, rgba) = load_privacy_jpeg_file_rgba(path)?;
-        self.custom_rgba = Some((w, h, rgba));
-        Ok((w, h))
-    }
-
-    /// Produces a blanked [`CapturedFrame`] matching `(width, height, order)`.
-    ///
-    /// If a custom JPEG/RGBA image is loaded, scales it smoothly to `(width, height)`.
-    #[must_use]
-    pub fn render_blank_frame(
-        &self,
-        width: u16,
-        height: u16,
-        order: OutputPixelOrder,
-    ) -> CapturedFrame {
-        let len = usize::from(width) * usize::from(height) * 4;
-        let mut pixels = vec![0u8; len];
-        if let Some((cw, ch, ref img)) = self.custom_rgba
-            && cw > 0
-            && ch > 0
-            && width > 0
-            && height > 0
-        {
-            let dst_w = usize::from(width);
-            let dst_h = usize::from(height);
-            let src_w = usize::from(cw);
-            let src_h = usize::from(ch);
-            for dy in 0..dst_h {
-                let sy = (dy * src_h) / dst_h;
-                for dx in 0..dst_w {
-                    let sx = (dx * src_w) / dst_w;
-                    let sp = (sy * src_w + sx) * 4;
-                    let dp = (dy * dst_w + dx) * 4;
-                    let px = order.pack_rgb(img[sp], img[sp + 1], img[sp + 2]);
-                    pixels[dp..dp + 4].copy_from_slice(&px);
-                }
-            }
-            return CapturedFrame {
-                width,
-                height,
-                origin: (0, 0),
-                order,
-                pixels: pixels.into(),
-                move_rects: Vec::new(),
-                dirty_rects: vec![Rect::new(0, 0, width, height)],
-                jpeg_tiles: JpegTiles::default(),
-            };
-        }
-
-        let fill = order.pack_rgb(self.blank_rgb[0], self.blank_rgb[1], self.blank_rgb[2]);
-        for px in pixels.as_chunks_mut::<4>().0 {
-            px.copy_from_slice(&fill);
-        }
-        CapturedFrame {
-            width,
-            height,
-            origin: (0, 0),
-            order,
-            pixels: pixels.into(),
-            move_rects: Vec::new(),
-            dirty_rects: vec![Rect::new(0, 0, width, height)],
-            jpeg_tiles: JpegTiles::default(),
-        }
-    }
 }
 
 /// Validates extension (`.jpg`/`.jpeg`) and decodes a privacy curtain JPEG file into RGBA8.
@@ -697,20 +590,6 @@ mod tests {
     use super::*;
     use crate::rbac::Role;
 
-    fn minimal_1x1_jpeg() -> Vec<u8> {
-        vec![
-            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00,
-            0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43, 0x00, 1, 1, 1, 1, 1, 1, 1,
-            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF,
-            0xC4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x00, 0xFF, 0xD9,
-        ]
-    }
-
     #[test]
     fn privacy_controller_toggles_and_auto_releases_on_drop() {
         let ctrl = PrivacyController::new(PrivacyConfig {
@@ -803,22 +682,5 @@ mod tests {
         assert_eq!(engaged(ctrl.status()), (false, false));
         drop(observer);
         assert_eq!(engaged(ctrl.status()), (false, false));
-    }
-
-    #[test]
-    fn blankable_pixel_buffer_decodes_and_scales_jpeg_curtain() -> Result<(), String> {
-        let mut blanker = BlankablePixelBuffer::new([10, 20, 30]);
-        let (w, h) = blanker.load_jpeg_bytes(&minimal_1x1_jpeg())?;
-        assert_eq!((w, h), (1, 1));
-
-        // Scales 1x1 JPEG cleanly up to 8x6 target framebuffer
-        let frame = blanker.render_blank_frame(8, 6, OutputPixelOrder::Rgba8);
-        assert_eq!(frame.pixels.len(), 8 * 6 * 4);
-        assert_eq!(frame.pixels[3], 255);
-        assert!(frame.pixels[0] >= 120 && frame.pixels[0] <= 136);
-
-        // Rejects non-JPEG extensions per RealVNC `os_blankscreen_err_not_jpeg`
-        assert!(blanker.load_jpeg_file(Path::new("curtain.png")).is_err());
-        Ok(())
     }
 }

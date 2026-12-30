@@ -9,8 +9,9 @@
 //! ```
 
 use std::borrow::Cow;
+use std::io::Read;
 
-use flate2::{Decompress, FlushDecompress, Status};
+use flate2::read::ZlibDecoder;
 
 use crate::error::RfbError;
 use crate::messages::RemoteFileEntry;
@@ -269,42 +270,19 @@ pub fn decode_file_packet_data(size: u32, payload: &[u8]) -> Result<Cow<'_, [u8]
     if size == 0 {
         return Ok(Cow::Borrowed(payload));
     }
-    let expected = usize::try_from(size).unwrap_or(MAX_FILE_TRANSFER_LEN);
-    let max_out = expected.min(MAX_FILE_TRANSFER_LEN).max(payload.len());
-    let limit = max_out.min(MAX_FILE_TRANSFER_LEN);
-
-    let mut decomp = Decompress::new(true);
-    let mut out = Vec::with_capacity(limit.min(64 * 1024));
-    let mut chunk = [0u8; 16 * 1024];
-    let mut offset = 0usize;
-
-    loop {
-        let before_in = decomp.total_in();
-        let before_out = decomp.total_out();
-        let status = decomp
-            .decompress(&payload[offset..], &mut chunk, FlushDecompress::Finish)
-            .map_err(|err| {
-                RfbError::ProtocolViolation(format!("invalid zlib FilePacket chunk: {err}"))
-            })?;
-        let consumed = usize::try_from(decomp.total_in() - before_in).unwrap_or(0);
-        let produced = usize::try_from(decomp.total_out() - before_out).unwrap_or(0);
-        offset += consumed;
-        if out.len().saturating_add(produced) > MAX_FILE_TRANSFER_LEN {
-            return Err(RfbError::LimitExceeded {
-                context: "FileTransfer.decompressed_chunk",
-                actual: out.len().saturating_add(produced),
-                limit: MAX_FILE_TRANSFER_LEN,
-            });
-        }
-        out.extend_from_slice(&chunk[..produced]);
-        match status {
-            Status::StreamEnd => break,
-            Status::Ok | Status::BufError => {
-                if consumed == 0 && produced == 0 {
-                    break;
-                }
-            }
-        }
+    let mut out = Vec::new();
+    ZlibDecoder::new(payload)
+        .take(MAX_FILE_TRANSFER_LEN as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|err| {
+            RfbError::ProtocolViolation(format!("invalid zlib FilePacket chunk: {err}"))
+        })?;
+    if out.len() > MAX_FILE_TRANSFER_LEN {
+        return Err(RfbError::LimitExceeded {
+            context: "FileTransfer.decompressed_chunk",
+            actual: out.len(),
+            limit: MAX_FILE_TRANSFER_LEN,
+        });
     }
     Ok(Cow::Owned(out))
 }

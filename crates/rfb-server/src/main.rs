@@ -1,4 +1,4 @@
-//! CLI & Service entrypoint for `rustvnc-server` (`P6`).
+//! CLI & Service entrypoint for `rustvnc-server`.
 
 #![forbid(unsafe_code)]
 
@@ -6,7 +6,7 @@ use std::fmt;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -15,14 +15,11 @@ use rfb_hardening::{HardeningConfig, apply_process_hardening};
 use rfb_ipc::logging::init_logging;
 use rfb_server::capture::{SyntheticCapturer, create_default_capturer};
 use rfb_server::identity::IDENTITY_FILE_NAME;
-use rfb_server::input::create_default_injector;
 use rfb_server::{
-    AuthConfig, BrokerHandler, BrokerRequest, BrokerResponse, ConnectionApprover, InputInjector,
-    NativePromptApprover, PrivacyConfig, PrivacyController, RfbServer, Role, ScreenArea,
-    ServerConfig, ServerError, ServerEvent, StaticApprover, UserAccount,
-    WINDOWS_SERVICE_LIMITATION, broker_endpoint_name, default_identity_path, prepare_process,
-    query_host_session_info, run_broker_server, run_windows_service_dispatcher,
-    windows_service_sc_commands,
+    AuthConfig, ConnectionApprover, NativePromptApprover, PrivacyConfig, RfbServer, Role,
+    ServerConfig, ServerEvent, StaticApprover, UserAccount, WINDOWS_SERVICE_LIMITATION,
+    default_identity_path, prepare_process, query_host_session_info,
+    run_windows_service_dispatcher, windows_service_sc_commands,
 };
 use zeroize::Zeroizing;
 
@@ -33,7 +30,7 @@ const MAX_STDIN_PASSWORD_BYTES: usize = 1024;
 #[command(
     name = "rustvnc-server",
     version = branding::APP_VERSION,
-    about = "Pure-Rust Inbound VNC Server (VeNCrypt TLS 1.3, RA256, DXGI/GDI, SendInput, RBAC, Privacy Mode, Service/Broker IPC)"
+    about = "VNC server (VeNCrypt TLS 1.3, RA256, DXGI/GDI, SendInput, RBAC, Privacy Mode, Windows service)"
 )]
 struct Cli {
     /// Log level (`error`, `warn`, `info`, `debug`, `trace`).
@@ -125,16 +122,6 @@ enum Command {
         #[arg(long)]
         password_file: PathBuf,
     },
-    /// [Experimental] Run the User-Session Named Pipe Broker agent
-    /// (`\\.\pipe\RustVnc.<Session>.Broker`). The service does not use it yet.
-    Broker {
-        /// OS session ID to bind (defaults to active console session).
-        #[arg(long)]
-        session_id: Option<u32>,
-        /// Secret that programs using the broker must present.
-        #[arg(long, env = "RUSTVNC_BROKER_TOKEN", hide_env_values = true)]
-        token: String,
-    },
     /// Print host capture/session info, Windows Service install commands, and hardening status.
     Info,
 }
@@ -167,99 +154,7 @@ impl fmt::Debug for Command {
                 .field("bind", bind)
                 .field("password_file", password_file)
                 .finish(),
-            Self::Broker { session_id, .. } => f
-                .debug_struct("Broker")
-                .field("session_id", session_id)
-                .field("token", &"[REDACTED]")
-                .finish(),
             Self::Info => f.write_str("Info"),
-        }
-    }
-}
-
-struct DefaultBrokerHandler {
-    session_id: u32,
-    privacy: Arc<PrivacyController>,
-    /// Kept between requests: it knows which buttons and modifiers are held.
-    injector: Mutex<Box<dyn InputInjector>>,
-}
-
-impl fmt::Debug for DefaultBrokerHandler {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DefaultBrokerHandler")
-            .field("session_id", &self.session_id)
-            .finish_non_exhaustive()
-    }
-}
-
-impl DefaultBrokerHandler {
-    fn inject(
-        &self,
-        event: impl FnOnce(&mut dyn InputInjector) -> Result<(), ServerError>,
-    ) -> BrokerResponse {
-        let mut injector = self.injector.lock().unwrap_or_else(PoisonError::into_inner);
-        match event(&mut **injector) {
-            Ok(()) => BrokerResponse::Ok,
-            Err(err) => BrokerResponse::Error(err.to_string()),
-        }
-    }
-}
-
-impl BrokerHandler for DefaultBrokerHandler {
-    fn handle(&self, req: BrokerRequest) -> BrokerResponse {
-        match req {
-            BrokerRequest::Heartbeat => {
-                let info = query_host_session_info();
-                BrokerResponse::Pong {
-                    session_id: self.session_id,
-                    desktop_name: info.input_desktop_name,
-                }
-            }
-            BrokerRequest::GetDesktopState => {
-                let info = query_host_session_info();
-                let (w, h, count) = create_default_capturer().map_or((1920, 1080, 1), |c| {
-                    let (cw, ch) = c.dimensions();
-                    (cw, ch, c.monitors().len())
-                });
-                BrokerResponse::DesktopState {
-                    session_id: self.session_id,
-                    desktop_name: info.input_desktop_name,
-                    width: w,
-                    height: h,
-                    monitor_count: count,
-                }
-            }
-            BrokerRequest::SetPrivacyMode {
-                blank_screen,
-                lock_local_input,
-            } => BrokerResponse::PrivacyUpdated(
-                self.privacy.set_privacy(blank_screen, lock_local_input),
-            ),
-            BrokerRequest::InjectPointer {
-                button_mask,
-                ext_buttons,
-                x,
-                y,
-                fb_width,
-                fb_height,
-            } => {
-                let area = ScreenArea {
-                    x: 0,
-                    y: 0,
-                    width: fb_width,
-                    height: fb_height,
-                };
-                self.inject(|inj| inj.inject_pointer(button_mask, ext_buttons, x, y, area))
-            }
-            BrokerRequest::InjectKey {
-                down,
-                keysym,
-                xt_scancode,
-            } => self.inject(|inj| inj.inject_key(down, keysym, xt_scancode)),
-            BrokerRequest::InjectSas => self.inject(|inj| inj.inject_sas()),
-            BrokerRequest::ShowApprovalDialog(_req) => {
-                BrokerResponse::ApprovalResult(rfb_server::ApprovalDecision::Deny)
-            }
         }
     }
 }
@@ -460,7 +355,6 @@ fn main() -> ExitCode {
             println!("Active Session : {}", sess.active_console_session_id);
             println!("Input Desktop  : {}", sess.input_desktop_name);
             println!("Session 0 Mode : {}", sess.running_in_session_zero);
-            println!("Broker IPC     : {}", sess.broker_endpoint);
             println!(
                 "Hardening      : {}/{} mitigations applied ({})",
                 hardening.applied_count(),
@@ -488,39 +382,6 @@ fn main() -> ExitCode {
                 }
             }
             ExitCode::SUCCESS
-        }
-        Command::Broker { session_id, token } => {
-            let sid =
-                session_id.unwrap_or_else(|| query_host_session_info().active_console_session_id);
-            let endpoint = broker_endpoint_name(sid);
-            let tok = Zeroizing::new(token);
-            let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-            else {
-                eprintln!("Failed to initialize Tokio runtime");
-                return ExitCode::FAILURE;
-            };
-            let handler = Arc::new(DefaultBrokerHandler {
-                session_id: sid,
-                privacy: Arc::new(PrivacyController::new(PrivacyConfig::default())),
-                injector: Mutex::new(create_default_injector()),
-            });
-            println!("Broker listening on {endpoint} (session {sid})");
-            let cancel = tokio_util::sync::CancellationToken::new();
-            let cancel_sig = cancel.clone();
-            rt.spawn(async move {
-                wait_for_shutdown_signal().await;
-                cancel_sig.cancel();
-            });
-            let res = rt.block_on(run_broker_server(endpoint, tok, handler, cancel));
-            match res {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("Broker failed: {e}");
-                    ExitCode::FAILURE
-                }
-            }
         }
         Command::Service {
             bind,
@@ -967,12 +828,8 @@ mod tests {
             .find_subcommand("run")
             .and_then(|c| c.get_arguments().find(|a| a.get_id() == "password"));
         assert!(run_pw_arg.is_some_and(clap::Arg::is_hide_env_values_set));
-        let broker_tok_arg = cmd
-            .find_subcommand("broker")
-            .and_then(|c| c.get_arguments().find(|a| a.get_id() == "token"));
-        assert!(broker_tok_arg.is_some_and(clap::Arg::is_hide_env_values_set));
 
-        // Redacting Debug on Cli never exposes password or token
+        // Redacting Debug on Cli never exposes the password
         let parsed = Cli::try_parse_from(["rustvnc-server", "run", "-p", "DoNotLeakServerPw!"])?;
         let dbg = format!("{parsed:?}");
         assert!(!dbg.contains("DoNotLeakServerPw!"));

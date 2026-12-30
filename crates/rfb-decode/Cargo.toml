@@ -9,12 +9,6 @@ publish = false
 [lints]
 workspace = true
 
-[features]
-default = []
-# Optional native C accelerator feature flags (disabled by default for 100% pure Rust builds).
-turbojpeg = []
-h264 = []
-
 [dependencies]
 flate2.workspace = true
 rfb-core.workspace = true

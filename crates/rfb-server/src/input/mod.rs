@@ -1,8 +1,8 @@
-//! Cross-platform OS input injection (`P6.3`):
+//! Cross-platform OS input injection:
 //! - **Windows:** Win32 `SendInput` (absolute virtual desktop pointer, wheel, XT Set 1 scancodes,
 //!   reverse `KeySym -> VK` mapping, `KEYEVENTF_UNICODE` for full Turkish/Unicode text) + `SendSAS`
-//! - **Linux:** `xdg-desktop-portal` `RemoteDesktop` or X11 `xdotool`
-//! - **macOS:** `CGEventPost` descriptor
+//! - **Linux:** `xdg-desktop-portal` `RemoteDesktop` or X11 `XTest`
+//! - **macOS:** CoreGraphics `CGEventPost`
 //! - **Recording:** In-memory deterministic injector for CI & unit tests
 
 pub mod hub;

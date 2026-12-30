@@ -1,8 +1,8 @@
-//! Cross-platform screen capture abstraction (`P6.2`):
+//! Cross-platform screen capture abstraction:
 //! - **Windows:** Hardware-accelerated DXGI Desktop Duplication (`dirty_rects` + `move_rects` for
 //!   `CopyRect`) with automatic Win32 GDI `BitBlt` fallback (`EnumDisplayMonitors` multi-monitor)
-//! - **Linux:** Wayland (`xdg-desktop-portal` + `PipeWire`) / X11 (`import`)
-//! - **macOS:** `ScreenCaptureKit` backend selector
+//! - **Linux:** Wayland (`xdg-desktop-portal` + `PipeWire`) / X11 (`XShm`/`GetImage`)
+//! - **macOS:** the `screencapture` tool
 //! - **Synthetic:** Deterministic offscreen test capturer for CI & headless benchmarks
 
 #[cfg(windows)]
@@ -16,7 +16,7 @@ mod x11;
 
 use std::sync::Arc;
 
-use rfb_core::{Rect, Screen};
+use rfb_core::Rect;
 use rfb_framebuffer::OutputPixelOrder;
 
 use crate::encoder::{JpegTiles, MoveRect, TileDiffer};
@@ -34,8 +34,8 @@ pub enum CaptureBackendKind {
     LinuxPipeWire,
     /// Linux X11.
     LinuxX11,
-    /// macOS `ScreenCaptureKit`.
-    MacOsScreenCaptureKit,
+    /// macOS `screencapture` tool.
+    MacOsScreencapture,
     /// Deterministic in-memory test framebuffer.
     Synthetic,
 }
@@ -57,30 +57,6 @@ pub struct MonitorInfo {
     pub height: u16,
     /// Whether this monitor is the primary OS display.
     pub primary: bool,
-}
-
-impl MonitorInfo {
-    /// Converts `monitors` into normalized RFB [`Screen`] entries with non-negative coordinates.
-    #[must_use]
-    pub fn to_rfb_screens(monitors: &[Self]) -> Vec<Screen> {
-        let min_x = monitors.iter().map(|m| m.x).min().unwrap_or(0);
-        let min_y = monitors.iter().map(|m| m.y).min().unwrap_or(0);
-        monitors
-            .iter()
-            .map(|m| {
-                let nx = u16::try_from(m.x.saturating_sub(min_x).max(0)).unwrap_or(0);
-                let ny = u16::try_from(m.y.saturating_sub(min_y).max(0)).unwrap_or(0);
-                Screen {
-                    id: m.id,
-                    x: nx,
-                    y: ny,
-                    width: m.width,
-                    height: m.height,
-                    flags: u32::from(m.primary),
-                }
-            })
-            .collect()
-    }
 }
 
 /// Host mouse cursor bitmap captured separately from the desktop image (e.g. Windows DXGI).

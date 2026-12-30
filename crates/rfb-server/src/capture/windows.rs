@@ -1,4 +1,4 @@
-//! Windows screen capture backend (`P6.2`):
+//! Windows screen capture backend:
 //! - Primary: **DXGI Desktop Duplication API** (`IDXGIOutput1::DuplicateOutput`) reading GPU
 //!   frames plus hardware `GetFrameDirtyRects` and `GetFrameMoveRects` (direct RFB `CopyRect`!)
 //! - Automatic fallback: **Win32 GDI** (`BitBlt` to a DIB section) for UAC/Winlogon/RDP/headless

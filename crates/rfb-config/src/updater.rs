@@ -1,4 +1,4 @@
-//! Ed25519-signed automatic update manifest and SHA-256 artifact verifier (`P7.5`).
+//! Ed25519-signed automatic update manifest and SHA-256 artifact verifier.
 //!
 //! Ensures the viewer never downloads or executes unverified updates:
 //! - Manifest JSON is signed with an offline Ed25519 release key over a domain-separated payload.
@@ -112,7 +112,7 @@ impl UpdateManifest {
             )));
         }
         if now_unix >= self.expires_unix {
-            return Err(ConfigError::PackageExpired {
+            return Err(ConfigError::ManifestExpired {
                 expires_unix: self.expires_unix,
             });
         }
@@ -202,20 +202,6 @@ impl SignedUpdateManifest {
         manifest.validate(now_unix)?;
         Ok(manifest)
     }
-}
-
-/// Computes the lowercase hex SHA-256 digest of an in-memory buffer and compares it with `expected_hex`.
-pub fn verify_artifact_sha256(bytes: &[u8], expected_hex: &str) -> Result<String, ConfigError> {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let actual = hex::encode(hasher.finalize());
-    if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
-        return Err(ConfigError::InvalidSignature(format!(
-            "artifact SHA-256 mismatch: expected {}, got {actual}",
-            expected_hex.trim()
-        )));
-    }
-    Ok(actual)
 }
 
 /// Streams a downloaded artifact file in 64 KiB chunks and verifies its SHA-256 digest and byte size.
@@ -471,13 +457,17 @@ mod tests {
         let art = verified
             .artifact_for_target("x86_64-pc-windows-msvc")
             .unwrap_or_else(|| panic!("expected windows artifact"));
-        verify_artifact_sha256(b"rustvnc-test-installer-binary", &art.sha256_hex)?;
-        assert!(verify_artifact_sha256(b"tampered-binary", &art.sha256_hex).is_err());
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("installer.msi");
+        std::fs::write(&file, b"rustvnc-test-installer-binary")?;
+        verify_artifact_file(&file, &art.sha256_hex, Some(art.size_bytes))?;
+        std::fs::write(&file, b"rustvnc-test-installer-BINARY")?;
+        assert!(verify_artifact_file(&file, &art.sha256_hex, None).is_err());
 
         // Expired manifest rejected.
         assert!(matches!(
             signed.verify_ed25519(&key.verifying_key(), 1_800_000_000),
-            Err(ConfigError::PackageExpired { .. })
+            Err(ConfigError::ManifestExpired { .. })
         ));
 
         // Tampered manifest rejected.

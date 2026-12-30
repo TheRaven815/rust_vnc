@@ -15,11 +15,6 @@ workspace = true
 name = "rustvnc"
 path = "src/main.rs"
 
-[features]
-default = []
-turbojpeg = ["rfb-decode/turbojpeg"]
-h264 = ["rfb-decode/h264"]
-
 [dependencies]
 arboard.workspace = true
 clap.workspace = true
@@ -62,7 +57,7 @@ name = "rustvnc"
 maintainer = "RustVNC Contributors <maintainers@example.com>"
 copyright = "2026, RustVNC Contributors"
 license-file = ["../../LICENSE-MIT", "0"]
-extended-description = "Pure-Rust cross-platform VNC Viewer supporting RFB 3.3-3.8, VeNCrypt TLS, RA2/RA256, Apple ARD, Tight/JPEG, ZRLE, multi-session tabs, file transfer, chat, QEMU audio, and screen recording."
+extended-description = "Cross-platform VNC viewer supporting RFB 3.3-3.8, VeNCrypt TLS, RA2/RA256, Apple ARD, Tight/JPEG, ZRLE, multi-session tabs, file transfer, chat, QEMU audio, and screen recording."
 section = "net"
 priority = "optional"
 assets = [

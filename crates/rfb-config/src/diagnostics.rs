@@ -1,15 +1,15 @@
-//! Secret-redacted diagnostics ZIP bundle generator (`P7.6`).
+//! Diagnostics ZIP file without secrets.
 //!
-//! Produces a standards-compliant PKZIP v2.0 archive (pure Rust, Deflate via `flate2`/`zlib-rs`,
-//! IEEE CRC-32) containing redacted logs, effective configuration summary, redacted bookmark
-//! inventory, and OS/hardening system metadata.
+//! It contains the logs, the configuration, the bookmarks and information about the system, all
+//! with passwords and other secrets removed.
 
-use std::io::Write;
+use std::io::{Cursor, Write};
 use std::path::Path;
 
-use flate2::Compression;
-use flate2::write::DeflateEncoder;
 use serde::Serialize;
+use zip::ZipWriter;
+use zip::result::ZipError;
+use zip::write::SimpleFileOptions;
 
 use crate::ConfigError;
 
@@ -33,8 +33,6 @@ pub struct DiagnosticsBundleInput {
     pub logs_text: String,
     /// Bookmarks inventory JSON (will be scrubbed before inclusion).
     pub bookmarks_json: String,
-    /// Extra environment / build flags metadata.
-    pub build_features: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -43,7 +41,6 @@ struct SystemInfoDoc<'a> {
     version: &'a str,
     os: &'a str,
     arch: &'a str,
-    build_features: &'a [String],
     hardening_report: Option<serde_json::Value>,
 }
 
@@ -217,7 +214,7 @@ fn redact_url_credentials(line: &str) -> String {
     result
 }
 
-/// Builds a secret-redacted PKZIP v2.0 diagnostics archive in memory.
+/// Builds a secret-redacted diagnostics ZIP in memory.
 pub fn build_redacted_diagnostics_zip(
     input: &DiagnosticsBundleInput,
 ) -> Result<Vec<u8>, ConfigError> {
@@ -231,7 +228,6 @@ pub fn build_redacted_diagnostics_zip(
         version: &input.app_version,
         os: &input.os,
         arch: &input.arch,
-        build_features: &input.build_features,
         hardening_report: hardening_val,
     };
     let sys_json = serde_json::to_string_pretty(&sys_doc)
@@ -271,103 +267,20 @@ pub fn write_redacted_diagnostics_zip(
     Ok(bytes.len())
 }
 
-/// Pure-Rust PKZIP 2.0 archive writer using raw Deflate (`flate2` / `zlib-rs`) and IEEE CRC-32.
 fn build_zip_archive(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, ConfigError> {
-    let mut out = Vec::new();
-    let mut central_dir = Vec::new();
-    let mut entry_count = 0u16;
-
+    let failed = |err: ZipError| ConfigError::Io(err.into());
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     for (name, data) in entries {
-        let name_bytes = name.as_bytes();
-        let name_len = u16::try_from(name_bytes.len())
-            .map_err(|_| ConfigError::Parse("ZIP entry filename too long".to_owned()))?;
-        let uncomp_len = u32::try_from(data.len())
-            .map_err(|_| ConfigError::Parse("ZIP entry exceeds 4 GiB".to_owned()))?;
-        let crc = crc32_ieee(data);
-
-        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
-        enc.write_all(data)?;
-        let compressed = enc.finish()?;
-        let comp_len = u32::try_from(compressed.len())
-            .map_err(|_| ConfigError::Parse("ZIP compressed entry exceeds 4 GiB".to_owned()))?;
-
-        let local_offset = u32::try_from(out.len())
-            .map_err(|_| ConfigError::Parse("ZIP archive exceeds 4 GiB".to_owned()))?;
-
-        // Local File Header (PK\x03\x04)
-        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        out.extend_from_slice(&20u16.to_le_bytes()); // version needed (2.0)
-        out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
-        out.extend_from_slice(&8u16.to_le_bytes()); // compression method: Deflate (8)
-        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
-        out.extend_from_slice(&0x0021u16.to_le_bytes()); // mod date (1980-01-01)
-        out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&comp_len.to_le_bytes());
-        out.extend_from_slice(&uncomp_len.to_le_bytes());
-        out.extend_from_slice(&name_len.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        out.extend_from_slice(name_bytes);
-        out.extend_from_slice(&compressed);
-
-        // Central Directory File Header (PK\x01\x02)
-        central_dir.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        central_dir.extend_from_slice(&20u16.to_le_bytes()); // version made by
-        central_dir.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        central_dir.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
-        central_dir.extend_from_slice(&8u16.to_le_bytes()); // Deflate
-        central_dir.extend_from_slice(&0u16.to_le_bytes());
-        central_dir.extend_from_slice(&0x0021u16.to_le_bytes());
-        central_dir.extend_from_slice(&crc.to_le_bytes());
-        central_dir.extend_from_slice(&comp_len.to_le_bytes());
-        central_dir.extend_from_slice(&uncomp_len.to_le_bytes());
-        central_dir.extend_from_slice(&name_len.to_le_bytes());
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // comment len
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // disk number
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-        central_dir.extend_from_slice(&0u32.to_le_bytes()); // external attrs
-        central_dir.extend_from_slice(&local_offset.to_le_bytes());
-        central_dir.extend_from_slice(name_bytes);
-
-        entry_count = entry_count.saturating_add(1);
+        zip.start_file(*name, SimpleFileOptions::default())
+            .map_err(failed)?;
+        zip.write_all(data)?;
     }
-
-    let cd_offset = u32::try_from(out.len())
-        .map_err(|_| ConfigError::Parse("ZIP archive exceeds 4 GiB".to_owned()))?;
-    let cd_size = u32::try_from(central_dir.len())
-        .map_err(|_| ConfigError::Parse("ZIP central directory exceeds 4 GiB".to_owned()))?;
-    out.extend_from_slice(&central_dir);
-
-    // End of Central Directory Record (PK\x05\x06)
-    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // disk number
-    out.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
-    out.extend_from_slice(&entry_count.to_le_bytes());
-    out.extend_from_slice(&entry_count.to_le_bytes());
-    out.extend_from_slice(&cd_size.to_le_bytes());
-    out.extend_from_slice(&cd_offset.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
-
-    Ok(out)
-}
-
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
+    Ok(zip.finish().map_err(failed)?.into_inner())
 }
 
 #[cfg(test)]
 mod tests {
     use std::io::Read;
-
-    use flate2::read::DeflateDecoder;
 
     use super::*;
 
@@ -412,8 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_zip_has_valid_pkzip_structure_and_redacted_contents() -> Result<(), ConfigError>
-    {
+    fn diagnostics_zip_can_be_read_and_has_no_secrets() -> Result<(), ConfigError> {
         let zip = build_redacted_diagnostics_zip(&DiagnosticsBundleInput {
             app_version: "0.1.0".to_owned(),
             os: "windows".to_owned(),
@@ -422,39 +334,22 @@ mod tests {
             config_summary: "Encryption = \"AlwaysMaximum\"\nPassword = \"leaked123\"\n".to_owned(),
             logs_text: "INFO connected\nDEBUG token=topsecret999\n".to_owned(),
             bookmarks_json: r#"[{"host":"192.0.2.10","port":5900}]"#.to_owned(),
-            build_features: vec!["pure-rust".to_owned()],
         })?;
 
-        // Check PKZIP local header and EOCD magic signatures.
-        assert_eq!(&zip[..4], b"PK\x03\x04");
-        assert!(zip.windows(4).any(|w| w == b"PK\x01\x02"));
-        assert!(zip.windows(4).any(|w| w == b"PK\x05\x06"));
-
-        // Walk every local file entry, inflate it, and confirm secrets are gone.
-        let mut cursor = 0usize;
+        // Read the archive back and confirm that the secrets are gone.
+        let mut archive =
+            zip::ZipArchive::new(Cursor::new(zip)).map_err(|err| ConfigError::Io(err.into()))?;
         let mut names = Vec::new();
-        while cursor + 30 <= zip.len() && &zip[cursor..cursor + 4] == b"PK\x03\x04" {
-            let comp_len = usize::try_from(u32::from_le_bytes(
-                zip[cursor + 18..cursor + 22].try_into().unwrap_or([0; 4]),
-            ))
-            .unwrap_or(0);
-            let name_len = usize::from(u16::from_le_bytes(
-                zip[cursor + 26..cursor + 28].try_into().unwrap_or([0; 2]),
-            ));
-            let extra_len = usize::from(u16::from_le_bytes(
-                zip[cursor + 28..cursor + 30].try_into().unwrap_or([0; 2]),
-            ));
-            let name_start = cursor + 30;
-            let data_start = name_start + name_len + extra_len;
-            let name = std::str::from_utf8(&zip[name_start..name_start + name_len]).unwrap_or("");
-            names.push(name.to_owned());
-
-            let mut dec = DeflateDecoder::new(&zip[data_start..data_start + comp_len]);
+        for index in 0..archive.len() {
+            let mut file = archive
+                .by_index(index)
+                .map_err(|err| ConfigError::Io(err.into()))?;
+            let name = file.name().to_owned();
             let mut text = String::new();
-            dec.read_to_string(&mut text)?;
+            file.read_to_string(&mut text)?;
             assert!(!text.contains("leaked123"), "secret leaked in {name}");
             assert!(!text.contains("topsecret999"), "token leaked in {name}");
-            cursor = data_start + comp_len;
+            names.push(name);
         }
 
         assert_eq!(

@@ -18,22 +18,6 @@ pub enum QualityMode {
     Medium,
     /// 16-bit RGB565 colour, aggressive JPEG (`3`), high compression (`8`).
     Low,
-    /// Custom user-defined parameters (never overwritten by auto adaptation).
-    Custom,
-}
-
-impl QualityMode {
-    /// Turkish display label for UI dropdowns.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "Kalite: Otomatik",
-            Self::High => "Kalite: Yüksek",
-            Self::Medium => "Kalite: Orta",
-            Self::Low => "Kalite: Düşük",
-            Self::Custom => "Kalite: Özel",
-        }
-    }
 }
 
 /// Effective wire colour depth chosen by [`QualSelector`].
@@ -165,7 +149,6 @@ impl QualityProfile {
 pub struct QualSelector {
     mode: QualityMode,
     current_profile: QualityProfile,
-    custom_profile: QualityProfile,
     samples: VecDeque<(Instant, usize)>,
     window: Duration,
     smoothed_rtt_ms: Option<f64>,
@@ -185,7 +168,7 @@ impl QualSelector {
     #[must_use]
     pub fn new(mode: QualityMode) -> Self {
         let initial_tier = match mode {
-            QualityMode::Auto | QualityMode::High | QualityMode::Custom => QualityTier::High,
+            QualityMode::Auto | QualityMode::High => QualityTier::High,
             QualityMode::Medium => QualityTier::Medium,
             QualityMode::Low => QualityTier::Low,
         };
@@ -194,7 +177,6 @@ impl QualSelector {
         Self {
             mode,
             current_profile: profile.clone(),
-            custom_profile: profile,
             samples: VecDeque::with_capacity(64),
             window: Duration::from_secs(2),
             smoothed_rtt_ms: None,
@@ -224,7 +206,6 @@ impl QualSelector {
             QualityMode::High => QualityProfile::for_tier(QualityTier::High),
             QualityMode::Medium => QualityProfile::for_tier(QualityTier::Medium),
             QualityMode::Low => QualityProfile::for_tier(QualityTier::Low),
-            QualityMode::Custom => self.custom_profile.clone(),
         };
         if next == self.current_profile {
             None
@@ -233,15 +214,6 @@ impl QualSelector {
             self.last_switch = Instant::now();
             Some(next)
         }
-    }
-
-    /// Configures a custom profile and switches to [`QualityMode::Custom`].
-    pub fn set_custom_profile(&mut self, profile: QualityProfile) -> QualityProfile {
-        self.custom_profile = profile.clone();
-        self.mode = QualityMode::Custom;
-        self.current_profile = profile.clone();
-        self.last_switch = Instant::now();
-        profile
     }
 
     /// Records `bytes` received from the RFB server at `now`.

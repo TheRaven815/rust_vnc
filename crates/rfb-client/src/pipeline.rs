@@ -1,4 +1,4 @@
-//! Dedicated CPU decoder thread pipeline (`P3.3.2`).
+//! Dedicated CPU decoder thread pipeline.
 //!
 //! Decouples heavy `Tight`/`ZRLE`/`Zlib`/`JPEG` CPU decompression from the async Tokio
 //! network loop and the 60fps `wgpu`/`egui` UI render thread via a bounded channel

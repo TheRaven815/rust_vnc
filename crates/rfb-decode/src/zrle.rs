@@ -6,7 +6,8 @@ use rfb_core::{PixelFormat, Rect, RfbError};
 use rfb_framebuffer::{ColorConverter, ColourMap, WritableFramebuffer, expand_3byte_row};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::zlib::{MAX_COMPRESSED_RECT_BYTES, MAX_DECOMPRESSED_RECT_BYTES, inflate_bounded};
+use crate::wire::read_compressed;
+use crate::zlib::{MAX_DECOMPRESSED_RECT_BYTES, inflate_bounded};
 
 /// `TRLE` tile edge length in pixels (RFC 6143 §7.7.5).
 const TRLE_TILE_DIM: u16 = 16;
@@ -465,28 +466,7 @@ impl ZrleDecoder {
     ) -> Result<(), RfbError> {
         rect.validate_bounds(fb.width(), fb.height())?;
 
-        let mut len_bytes = [0u8; 4];
-        reader.read_exact(&mut len_bytes).await?;
-        let comp_len = usize::try_from(u32::from_be_bytes(len_bytes)).map_err(|_| {
-            RfbError::LimitExceeded {
-                context: "ZRLE.compressed_length",
-                actual: usize::MAX,
-                limit: MAX_COMPRESSED_RECT_BYTES,
-            }
-        })?;
-        if comp_len > MAX_COMPRESSED_RECT_BYTES {
-            return Err(RfbError::LimitExceeded {
-                context: "ZRLE.compressed_length",
-                actual: comp_len,
-                limit: MAX_COMPRESSED_RECT_BYTES,
-            });
-        }
-
-        self.compressed_buf.resize(comp_len, 0);
-        if comp_len > 0 {
-            reader.read_exact(&mut self.compressed_buf).await?;
-        }
-
+        read_compressed(reader, &mut self.compressed_buf).await?;
         if rect.is_empty() {
             return Ok(());
         }
@@ -554,7 +534,7 @@ impl TrleDecoder {
 
 /// Reads the exact wire byte sequence for an uncompressed `TRLE (15)` rectangle into `out`.
 ///
-/// Used both by [`TrleDecoder`] and by the async network wire framer (`P3.3.2`).
+/// Used both by [`TrleDecoder`] and by the async network wire framer.
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn read_trle_rect_bytes<R: AsyncRead + Unpin + Send>(
     reader: &mut R,

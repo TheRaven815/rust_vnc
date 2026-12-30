@@ -1,4 +1,4 @@
-//! Server-side `UltraVNC` `rfbFileTransfer (7)` engine (`P6`).
+//! Server-side `UltraVNC` `rfbFileTransfer (7)` engine.
 //!
 //! Handles directory listing, drives enumeration, streaming file downloads, atomic staged file
 //! uploads (with strict size verification and `Drop` cleanup), directory creation, deletion,

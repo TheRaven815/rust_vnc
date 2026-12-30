@@ -71,13 +71,6 @@ impl Region {
         }
     }
 
-    /// Merges all rectangles from another [`Region`] into `self`.
-    pub fn union_with(&mut self, other: &Self) {
-        for &r in &other.rects {
-            self.add_rect(r);
-        }
-    }
-
     /// Resets the region to empty.
     pub fn clear(&mut self) {
         self.rects.clear();

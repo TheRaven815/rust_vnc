@@ -1,5 +1,5 @@
 //! `Tight (7)` decoder with 4 persistent zlib streams, `Fill` / `JPEG` / `Basic` modes,
-//! and `Copy` / `Palette` / `Gradient` filters (100% pure Rust via `flate2` + `zune-jpeg`).
+//! and `Copy` / `Palette` / `Gradient` filters.
 
 use flate2::Decompress;
 use rfb_core::{PixelFormat, Rect, RfbError};
@@ -7,6 +7,7 @@ use rfb_framebuffer::{ColorConverter, ColourMap, WritableFramebuffer};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::jpeg::{JpegBuffers, decode_jpeg_into_rect};
+use crate::wire::read_into;
 use crate::zlib::{MAX_COMPRESSED_RECT_BYTES, inflate_exact};
 
 /// Minimum uncompressed byte length required before Tight applies zlib compression.
@@ -207,10 +208,7 @@ impl TightDecoder {
                 limit: MAX_COMPRESSED_RECT_BYTES,
             });
         }
-        self.comp_buf.resize(jpeg_len, 0);
-        if jpeg_len > 0 {
-            reader.read_exact(&mut self.comp_buf).await?;
-        }
+        read_into(reader, &mut self.comp_buf, jpeg_len).await?;
         decode_jpeg_into_rect(&self.comp_buf, rect, &mut self.jpeg, fb)
     }
 
@@ -253,11 +251,7 @@ impl TightDecoder {
         uncompressed_len: usize,
     ) -> Result<(), RfbError> {
         if uncompressed_len < TIGHT_MIN_TO_COMPRESS {
-            self.raw_buf.resize(uncompressed_len, 0);
-            if uncompressed_len > 0 {
-                reader.read_exact(&mut self.raw_buf).await?;
-            }
-            return Ok(());
+            return read_into(reader, &mut self.raw_buf, uncompressed_len).await;
         }
 
         let comp_len = read_compact_len(reader, None).await?;
@@ -268,10 +262,7 @@ impl TightDecoder {
                 limit: MAX_COMPRESSED_RECT_BYTES,
             });
         }
-        self.comp_buf.resize(comp_len, 0);
-        if comp_len > 0 {
-            reader.read_exact(&mut self.comp_buf).await?;
-        }
+        read_into(reader, &mut self.comp_buf, comp_len).await?;
         inflate_exact(
             &mut self.streams[stream_id],
             &self.comp_buf,
@@ -450,7 +441,7 @@ fn undo_gradient(above: &[u8], row: &mut [u8]) {
 
 /// Reads the exact wire byte sequence for a `Tight (7)` rectangle without decompressing it.
 ///
-/// Used by the async network wire framer (`P3.3.2`) so heavy zlib/JPEG work executes off the
+/// Used by the async network wire framer so heavy zlib/JPEG work executes off the
 /// network I/O task on the dedicated CPU decoder thread.
 pub(crate) async fn read_tight_rect_bytes<R: AsyncRead + Unpin + Send>(
     reader: &mut R,

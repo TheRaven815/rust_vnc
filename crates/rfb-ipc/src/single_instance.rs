@@ -1,4 +1,4 @@
-//! Pure-Rust single-instance local IPC wakeup server & client (P4.1.5).
+//! Pure-Rust single-instance local IPC wakeup server & client.
 //!
 //! Uses a localhost-only ephemeral TCP listener (`127.0.0.1:0`) paired with a random 256-bit
 //! session token stored in `<data_dir>/instance.json`. When a second process is launched by

@@ -499,7 +499,7 @@ async fn mock_rfb38_p3_extensions_pipeline_clipboard_and_flow_control() -> Resul
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
         }
 
-        // Send FramebufferUpdate announcing P3 pseudo-encodings + Tight Fill rect + LastRect
+        // Send FramebufferUpdate announcing pseudo-encodings + Tight Fill rect + LastRect
         ServerMessage::FramebufferUpdate {
             number_of_rectangles: 0xFFFF, // terminated by LastRect (-224)
         }
@@ -579,7 +579,7 @@ async fn mock_rfb38_p3_extensions_pipeline_clipboard_and_flow_control() -> Resul
             .encode(&mut upd)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-        let provide = encode_ext_provide_text("Merhaba P3 ğşİı")
+        let provide = encode_ext_provide_text("Merhaba ğşİı")
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         ServerMessage::ExtendedCutText(provide)
             .encode(&mut upd)
@@ -650,14 +650,14 @@ async fn mock_rfb38_p3_extensions_pipeline_clipboard_and_flow_control() -> Resul
                 got_frame = true;
             }
             SessionEvent::ClipboardText(text) => {
-                assert_eq!(text, "Merhaba P3 ğşİı");
+                assert_eq!(text, "Merhaba ğşİı");
                 got_clip = true;
             }
             _ => {}
         }
     }
 
-    // Exercise P3 client-to-server messages now that server capabilities are confirmed:
+    // Exercise client-to-server messages now that server capabilities are confirmed:
     let _ = handle.input_tx.send(SessionInput::RequestDesktopSize {
         width: 1280,
         height: 720,
@@ -797,7 +797,7 @@ async fn mock_rfb38_p4_xvp_audio_chat_and_file_transfer() -> Result<(), RfbError
             .encode(&mut out)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-        ServerMessage::TextChat(TextChatPayload::Text("Merhaba P4!".to_owned()))
+        ServerMessage::TextChat(TextChatPayload::Text("Merhaba!".to_owned()))
             .encode(&mut out)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
 
@@ -853,7 +853,7 @@ async fn mock_rfb38_p4_xvp_audio_chat_and_file_transfer() -> Result<(), RfbError
                 got_audio = true;
             }
             SessionEvent::ChatReceived(TextChatPayload::Text(t)) => {
-                assert_eq!(t, "Merhaba P4!");
+                assert_eq!(t, "Merhaba!");
                 got_chat = true;
             }
             SessionEvent::FileTransferReceived {

@@ -5,18 +5,41 @@
 
 #![allow(clippy::expect_used)] // Test-only tool: a failure should stop with its reason.
 
-use super::icon_tests::{headless_session, text_rect};
-use super::*;
+use super::tests::{headless_session, text_rect};
+use std::collections::HashMap;
+
+use rfb_config::{BookmarkEntry, SecretBackend};
+use rfb_core::CloseReason;
+use rfb_crypto::VerificationPrompt;
+use zeroize::Zeroizing;
+
+use super::surface::load_app_icon_texture;
+use super::{MainTab, window_frame};
+use crate::address_book::{AddressBookState, AddressBookView, render_address_book};
 use crate::address_book::{BookmarkEditorState, SidebarFilter, ViewLayout};
 use crate::annotation::AnnotationTool;
 use crate::dialogs::VaultUnlockPurpose;
+use crate::dialogs::{
+    AuthDialogState, ConnectingEntry, UpdateDialogState, VaultUnlockDialogState,
+    render_auth_dialog, render_connecting_modal, render_security_prompt_modal,
+    render_update_dialog, render_vault_unlock_dialog,
+};
 use crate::file_manager::{LocalFileEntry, TransferDirection, TransferItem, TransferStatus};
+use crate::i18n::Locale;
+use crate::inbound_ui::InboundServerState;
+use crate::launch::LaunchOptions;
 use crate::session_state::ChatMessage;
+use crate::session_state::SessionTab;
+use crate::session_ui::render_session_view;
 use crate::settings_ui::SettingsTab;
+use crate::settings_ui::{
+    PasswordStorageView, SettingsDialogState, SettingsView, VaultStatus, render_settings_page,
+};
+use crate::theme::{AppPalette, ThemePreference, apply_theme};
+use rfb_client::ConnectStage;
 use rfb_config::{RecentEntry, TofuIdentityRecord, UnencryptedApprovalRecord};
 use rfb_core::RemoteFileEntry;
 use rfb_crypto::{HostFingerprint, HostIdentityKind};
-use rfb_ipc::ConnectStage;
 
 struct Gallery {
     device: wgpu::Device,

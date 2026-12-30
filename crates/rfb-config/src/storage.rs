@@ -2,7 +2,7 @@
 //! for address book bookmarks, recent connections, TOFU host fingerprints, and thumbnails.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use directories::ProjectDirs;
 use rfb_core::branding;
@@ -37,16 +37,6 @@ impl AppPaths {
             data_dir: proj.data_local_dir().to_path_buf(),
             cache_dir: proj.cache_dir().to_path_buf(),
         })
-    }
-
-    /// Creates isolated paths rooted under `root` (useful for tests or portable mode).
-    #[must_use]
-    pub fn from_root(root: &Path) -> Self {
-        Self {
-            config_dir: root.join("config"),
-            data_dir: root.join("data"),
-            cache_dir: root.join("cache"),
-        }
     }
 
     /// Ensures all directories exist on disk.
@@ -217,12 +207,15 @@ impl AppStore {
         Ok(store)
     }
 
+    fn lock(&self) -> Result<MutexGuard<'_, Connection>, ConfigError> {
+        self.conn
+            .lock()
+            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))
+    }
+
     fn init_schema(&self) -> Result<(), ConfigError> {
         const CURRENT_SCHEMA_VERSION: i64 = 1;
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let mut conn = self.lock()?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(
             "
@@ -316,10 +309,7 @@ impl AppStore {
 
     /// Inserts or updates an address book bookmark.
     pub fn upsert_bookmark(&self, entry: &BookmarkEntry) -> Result<(), ConfigError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         conn.execute(
             "
             INSERT INTO address_book
@@ -362,10 +352,7 @@ impl AppStore {
 
     /// Lists all bookmarks ordered by favorites first, then friendly name.
     pub fn list_bookmarks(&self) -> Result<Vec<BookmarkEntry>, ConfigError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         let mut stmt = conn.prepare(
             "SELECT id, host, port, friendly_name, username, labels, encryption, view_only, shared, favorite, last_connected_unix, quality, scaling, scope
              FROM address_book
@@ -400,20 +387,14 @@ impl AppStore {
 
     /// Deletes an address book entry by `id`.
     pub fn delete_bookmark(&self, id: &str) -> Result<bool, ConfigError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         let deleted = conn.execute("DELETE FROM address_book WHERE id = ?1", params![id])?;
         Ok(deleted > 0)
     }
 
     /// Saves a desktop preview PNG thumbnail for bookmark `id`.
     pub fn save_thumbnail(&self, id: &str, png_bytes: &[u8]) -> Result<(), ConfigError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         conn.execute(
             "UPDATE address_book SET thumbnail_png = ?2 WHERE id = ?1",
             params![id, png_bytes],
@@ -423,10 +404,7 @@ impl AppStore {
 
     /// Loads a cached thumbnail PNG for bookmark `id`, if present.
     pub fn load_thumbnail(&self, id: &str) -> Result<Option<Vec<u8>>, ConfigError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         let bytes = conn
             .query_row(
                 "SELECT thumbnail_png FROM address_book WHERE id = ?1",
@@ -440,10 +418,7 @@ impl AppStore {
 
     /// Clears all stored desktop thumbnails (used by privacy wipe).
     pub fn clear_all_thumbnails(&self) -> Result<(), ConfigError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         conn.execute("UPDATE address_book SET thumbnail_png = NULL", [])?;
         Ok(())
     }
@@ -455,10 +430,7 @@ impl AppStore {
         username: Option<&str>,
     ) -> Result<(), ConfigError> {
         let now = now_unix();
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         conn.execute(
             "
             INSERT INTO recents (host_port, username, last_connected_unix, connect_count)
@@ -475,10 +447,7 @@ impl AppStore {
 
     /// Lists up to `limit` most recent connections.
     pub fn list_recents(&self, limit: usize) -> Result<Vec<RecentEntry>, ConfigError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         let lim_i64 = i64::try_from(limit).unwrap_or(50);
         let mut stmt = conn.prepare(
             "SELECT host_port, username, last_connected_unix, connect_count
@@ -507,10 +476,7 @@ impl AppStore {
         host_port: &str,
         kind: &str,
     ) -> Result<Option<String>, ConfigError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         let key = host_port.to_ascii_lowercase();
         let fp = conn
             .query_row(
@@ -532,10 +498,7 @@ impl AppStore {
     ) -> Result<(), ConfigError> {
         let now = now_unix();
         let key = host_port.to_ascii_lowercase();
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         conn.execute(
             "
             INSERT INTO tofu_identities (host_port, kind, sha256_hex, words, first_seen_unix, last_seen_unix)
@@ -552,10 +515,7 @@ impl AppStore {
 
     /// Lists all stored TOFU identities.
     pub fn list_tofu_identities(&self) -> Result<Vec<TofuIdentityRecord>, ConfigError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         let mut stmt = conn.prepare(
             "SELECT host_port, kind, sha256_hex, words, first_seen_unix, last_seen_unix
              FROM tofu_identities
@@ -584,10 +544,7 @@ impl AppStore {
     /// or the host's last stored identity so the user can legitimately start over.
     pub fn delete_tofu_identity(&self, host_port: &str, kind: &str) -> Result<bool, ConfigError> {
         let key = host_port.to_ascii_lowercase();
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         let deleted = conn.execute(
             "DELETE FROM tofu_identities WHERE host_port = ?1 AND kind = ?2",
             params![key, kind],
@@ -610,10 +567,7 @@ impl AppStore {
 
     /// Returns whether `host_port` has a persisted unencrypted-connection approval.
     pub fn is_unencrypted_allowed(&self, host_port: &str) -> Result<bool, ConfigError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         let found: Option<i64> = conn
             .query_row(
                 "SELECT approved_unix FROM unencrypted_exceptions WHERE host_port = ?1",
@@ -627,10 +581,7 @@ impl AppStore {
     /// Records a persisted unencrypted-connection approval for `host_port`.
     pub fn allow_unencrypted(&self, host_port: &str) -> Result<(), ConfigError> {
         let now = now_unix();
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         conn.execute(
             "INSERT OR REPLACE INTO unencrypted_exceptions (host_port, approved_unix) VALUES (?1, ?2)",
             params![host_port.to_ascii_lowercase(), now],
@@ -642,10 +593,7 @@ impl AppStore {
     pub fn list_unencrypted_approvals(
         &self,
     ) -> Result<Vec<UnencryptedApprovalRecord>, ConfigError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         let mut stmt = conn.prepare(
             "SELECT host_port, approved_unix
              FROM unencrypted_exceptions
@@ -669,10 +617,7 @@ impl AppStore {
     /// If no TOFU identities remain for `host_port`, also clears encrypted-session evidence.
     pub fn delete_unencrypted_approval(&self, host_port: &str) -> Result<bool, ConfigError> {
         let key = host_port.to_ascii_lowercase();
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         let deleted = conn.execute(
             "DELETE FROM unencrypted_exceptions WHERE host_port = ?1",
             params![key],
@@ -696,10 +641,7 @@ impl AppStore {
     /// Records evidence that `host_port` completed an encrypted handshake.
     pub fn record_encrypted_host(&self, host_port: &str) -> Result<(), ConfigError> {
         let now = now_unix();
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         conn.execute(
             "INSERT OR REPLACE INTO encrypted_hosts (host_port, last_encrypted_unix) VALUES (?1, ?2)",
             params![host_port.to_ascii_lowercase(), now],
@@ -711,10 +653,7 @@ impl AppStore {
     /// `encrypted_hosts` or via an existing `x509` TLS certificate row in `tofu_identities`.
     pub fn has_encrypted_host(&self, host_port: &str) -> Result<bool, ConfigError> {
         let key = host_port.to_ascii_lowercase();
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         let found: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM encrypted_hosts WHERE host_port = ?1
@@ -730,10 +669,7 @@ impl AppStore {
 
     /// Lists all hosts with explicit encrypted-session evidence ordered by `host_port`.
     pub fn list_encrypted_hosts(&self) -> Result<Vec<String>, ConfigError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         let mut stmt =
             conn.prepare("SELECT host_port FROM encrypted_hosts ORDER BY host_port ASC")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
@@ -746,10 +682,7 @@ impl AppStore {
 
     /// Removes encrypted-session evidence for `host_port`.
     pub fn delete_encrypted_host(&self, host_port: &str) -> Result<bool, ConfigError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         let deleted = conn.execute(
             "DELETE FROM encrypted_hosts WHERE host_port = ?1",
             params![host_port.to_ascii_lowercase()],
@@ -763,10 +696,7 @@ impl AppStore {
         name: &str,
         placement: WindowPlacement,
     ) -> Result<(), ConfigError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         conn.execute(
             "INSERT OR REPLACE INTO window_state (name, x, y, width, height, maximized)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -787,10 +717,7 @@ impl AppStore {
         &self,
         name: &str,
     ) -> Result<Option<WindowPlacement>, ConfigError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         let row = conn
             .query_row(
                 "SELECT x, y, width, height, maximized FROM window_state WHERE name = ?1",
@@ -812,10 +739,7 @@ impl AppStore {
     /// Updates `last_connected_unix` on any bookmark matching `host:port`.
     pub fn touch_bookmark_connected(&self, host: &str, port: u16) -> Result<(), ConfigError> {
         let now = now_unix();
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         conn.execute(
             "UPDATE address_book SET last_connected_unix = ?3 WHERE lower(host) = lower(?1) AND port = ?2",
             params![host, i64::from(port), now],
@@ -830,10 +754,7 @@ impl AppStore {
         port: u16,
         png_bytes: &[u8],
     ) -> Result<(), ConfigError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         conn.execute(
             "UPDATE address_book SET thumbnail_png = ?3 WHERE lower(host) = lower(?1) AND port = ?2",
             params![host, i64::from(port), png_bytes],
@@ -843,10 +764,7 @@ impl AppStore {
 
     /// Lists all `(bookmark_id, thumbnail_png)` pairs currently stored.
     pub fn list_thumbnails(&self) -> Result<Vec<(String, Vec<u8>)>, ConfigError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         let mut stmt = conn.prepare(
             "SELECT id, thumbnail_png FROM address_book WHERE thumbnail_png IS NOT NULL",
         )?;
@@ -860,10 +778,7 @@ impl AppStore {
 
     /// Reads a persisted application preference value by `key` (e.g., `"locale"`, `"theme"`).
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, ConfigError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         let value = conn
             .query_row(
                 "SELECT value FROM app_settings WHERE key = ?1",
@@ -876,10 +791,7 @@ impl AppStore {
 
     /// Persists an application preference `value` under `key`.
     pub fn set_setting(&self, key: &str, value: &str) -> Result<(), ConfigError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))?;
+        let conn = self.lock()?;
         conn.execute(
             "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?1, ?2)",
             params![key, value],

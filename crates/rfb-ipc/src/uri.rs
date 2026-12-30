@@ -1,4 +1,4 @@
-//! Custom URI scheme (`rustvnc://`) parser and OS file/URI association descriptors (P4.1.5).
+//! Custom URI scheme (`rustvnc://`) parser and OS file/URI association descriptors.
 
 use std::path::PathBuf;
 

@@ -1,5 +1,5 @@
 //! Pure-Rust RFB server encoders (`CopyRect`, `Raw`, `Hextile`, `ZRLE`, `Tight`) and
-//! 64x64 tile-based frame diffing (`P6.4`).
+//! 64x64 tile-based frame diffing.
 //!
 //! Every client owns an independent [`ClientEncoderState`] tracking its negotiated `PixelFormat`,
 //! encoding priority, persistent `flate2::Compress` streams (`ZRLE` and `Tight`), compression
@@ -141,7 +141,7 @@ pub(crate) fn push_merged(rects: &mut Vec<Rect>, rect: Rect) {
     }
 }
 
-/// Per-client negotiated capabilities, pixel format, and persistent compression streams (`P6.4`).
+/// Per-client negotiated capabilities, pixel format, and persistent compression streams.
 #[allow(clippy::struct_excessive_bools)]
 pub struct ClientEncoderState {
     /// Active wire `PixelFormat` requested by the viewer.

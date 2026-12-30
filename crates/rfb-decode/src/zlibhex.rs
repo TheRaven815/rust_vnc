@@ -6,17 +6,18 @@ use rfb_core::{Rect, RfbError};
 use rfb_framebuffer::WritableFramebuffer;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+use crate::hextile::{
+    MAX_TILE_RAW_BYTES, SUBENCODING_ANY_SUBRECTS, SUBENCODING_BG_SPECIFIED,
+    SUBENCODING_FG_SPECIFIED, SUBENCODING_RAW, SUBENCODING_SUBRECTS_COLOURED, unpack_geometry,
+};
+use crate::rre::fill_subrect;
+use crate::wire::read_into;
 use crate::zlib::{inflate_bounded, inflate_exact};
 
-const SUBENCODING_RAW: u8 = 1 << 0;
-const SUBENCODING_BG_SPECIFIED: u8 = 1 << 1;
-const SUBENCODING_FG_SPECIFIED: u8 = 1 << 2;
-const SUBENCODING_ANY_SUBRECTS: u8 = 1 << 3;
-const SUBENCODING_SUBRECTS_COLOURED: u8 = 1 << 4;
-const SUBENCODING_ZLIB_RAW: u8 = 1 << 5;
-const SUBENCODING_ZLIB: u8 = 1 << 6;
+/// Bits that `ZlibHex` adds to those of `Hextile`.
+pub(crate) const SUBENCODING_ZLIB_RAW: u8 = 1 << 5;
+pub(crate) const SUBENCODING_ZLIB: u8 = 1 << 6;
 
-const MAX_TILE_RAW_BYTES: usize = 16 * 16 * 4;
 /// Maximum decompressed payload for a single `ZlibHex` tile (worst case: 255 coloured subrects at 32bpp).
 const MAX_TILE_ZLIB_BYTES: usize = 1 + 255 * 6 + 16;
 
@@ -95,10 +96,7 @@ impl ZlibHexDecoder {
                     let mut len_be = [0u8; 2];
                     reader.read_exact(&mut len_be).await?;
                     let comp_len = usize::from(u16::from_be_bytes(len_be));
-                    self.compressed_buf.resize(comp_len, 0);
-                    if comp_len > 0 {
-                        reader.read_exact(&mut self.compressed_buf).await?;
-                    }
+                    read_into(reader, &mut self.compressed_buf, comp_len).await?;
                     inflate_exact(
                         &mut self.raw_stream,
                         &self.compressed_buf,
@@ -130,10 +128,7 @@ impl ZlibHexDecoder {
                         let mut len_be = [0u8; 2];
                         reader.read_exact(&mut len_be).await?;
                         let comp_len = usize::from(u16::from_be_bytes(len_be));
-                        self.compressed_buf.resize(comp_len, 0);
-                        if comp_len > 0 {
-                            reader.read_exact(&mut self.compressed_buf).await?;
-                        }
+                        read_into(reader, &mut self.compressed_buf, comp_len).await?;
                         inflate_bounded(
                             &mut self.encoded_stream,
                             &self.compressed_buf,
@@ -218,24 +213,9 @@ fn decode_subrects_slice(
                 "ZlibHex subrect geometry truncated".to_owned(),
             ));
         }
-        let xy = data[pos];
-        let wh = data[pos + 1];
+        let geometry = unpack_geometry([data[pos], data[pos + 1]]);
         pos += 2;
-        let sx = u16::from(xy >> 4);
-        let sy = u16::from(xy & 0x0F);
-        let sw = u16::from((wh >> 4) + 1);
-        let sh = u16::from((wh & 0x0F) + 1);
-        if sx + sw > tile_rect.width || sy + sh > tile_rect.height {
-            return Err(RfbError::RectOutOfBounds {
-                x: tile_rect.x + sx,
-                y: tile_rect.y + sy,
-                width: sw,
-                height: sh,
-                fb_width: fb.width(),
-                fb_height: fb.height(),
-            });
-        }
-        fb.fill_rect(Rect::new(tile_rect.x + sx, tile_rect.y + sy, sw, sh), color)?;
+        fill_subrect(fb, tile_rect, geometry, color)?;
     }
     Ok(())
 }

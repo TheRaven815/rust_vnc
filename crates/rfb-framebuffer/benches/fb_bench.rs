@@ -1,4 +1,4 @@
-//! Criterion performance benchmarks for `rfb-framebuffer` (`P7.3`):
+//! Criterion performance benchmarks for `rfb-framebuffer`:
 //! - 1080p full-frame color conversion (`BGRA`, `RGBA`, `RGB565`, `Indexed8`)
 //! - Overlapping `copy_rect` memmove blit
 //! - Dirty-region (`Region`) damage tracking and coalescing

@@ -11,26 +11,21 @@ use std::time::{Duration, Instant};
 ///
 /// - IPv4 addresses and IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) map to [`Self::Ipv4`].
 /// - Native IPv6 addresses are grouped by their `/64` prefix ([`Self::Ipv6Prefix64`]).
-/// - Relayed streams with no TCP peer address (`accept_relayed_stream`) share [`Self::Relayed`]
-///   so relayed connections stay subject to pending-handshake limits and password-guessing limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClientKey {
     /// IPv4 address (including IPv4-mapped IPv6 `::ffff:0:0/96`).
     Ipv4(Ipv4Addr),
     /// Top 64 bits of a native IPv6 address (`/64` subnet prefix).
     Ipv6Prefix64(u64),
-    /// Relayed stream with no TCP peer address.
-    Relayed,
 }
 
 impl ClientKey {
-    /// Normalizes an optional TCP peer socket address into a [`ClientKey`].
+    /// Normalizes a peer address into a [`ClientKey`].
     #[must_use]
-    pub fn from_peer(peer_addr: Option<SocketAddr>) -> Self {
-        match peer_addr.map(|addr| addr.ip()) {
-            None => Self::Relayed,
-            Some(IpAddr::V4(v4)) => Self::Ipv4(v4),
-            Some(IpAddr::V6(v6)) => {
+    pub fn from_peer(peer_addr: SocketAddr) -> Self {
+        match peer_addr.ip() {
+            IpAddr::V4(v4) => Self::Ipv4(v4),
+            IpAddr::V6(v6) => {
                 if let Some(v4) = v6.to_ipv4_mapped() {
                     Self::Ipv4(v4)
                 } else {
@@ -394,12 +389,9 @@ mod tests {
             0,
             0,
         ));
+        assert_eq!(ClientKey::from_peer(v4), ClientKey::from_peer(mapped));
         assert_eq!(
-            ClientKey::from_peer(Some(v4)),
-            ClientKey::from_peer(Some(mapped))
-        );
-        assert_eq!(
-            ClientKey::from_peer(Some(mapped)),
+            ClientKey::from_peer(mapped),
             ClientKey::Ipv4(Ipv4Addr::new(203, 0, 113, 5))
         );
 
@@ -421,15 +413,8 @@ mod tests {
             0,
             0,
         ));
-        assert_eq!(
-            ClientKey::from_peer(Some(v6_a)),
-            ClientKey::from_peer(Some(v6_b))
-        );
-        assert_ne!(
-            ClientKey::from_peer(Some(v6_a)),
-            ClientKey::from_peer(Some(v6_other))
-        );
-        assert_eq!(ClientKey::from_peer(None), ClientKey::Relayed);
+        assert_eq!(ClientKey::from_peer(v6_a), ClientKey::from_peer(v6_b));
+        assert_ne!(ClientKey::from_peer(v6_a), ClientKey::from_peer(v6_other));
     }
 
     #[test]

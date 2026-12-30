@@ -1,14 +1,11 @@
-//! Pure-Rust RGBA PNG thumbnail encoder/decoder (`zlib-rs`) for SQLite address book previews.
+//! Small PNG previews for the address book.
 
-use std::io::{Read, Write};
-
-use flate2::Compression;
-use flate2::read::ZlibDecoder;
-use flate2::write::ZlibEncoder;
+use std::io::Cursor;
 
 use crate::ConfigError;
 
-const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+/// Largest width and height [`decode_rgba_png`] accepts.
+const MAX_DIMENSION: u32 = 2048;
 
 /// Downscales an RGBA8 framebuffer (`src_w × src_h`) into a crisp preview thumbnail
 /// (at most `max_w × max_h`, preserving aspect ratio) and encodes it as a standard 8-bit RGBA PNG.
@@ -65,118 +62,43 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, 
         });
     }
 
-    let mut raw_scanlines = Vec::with_capacity((row_bytes + 1) * (height as usize));
-    for y in 0..(height as usize) {
-        raw_scanlines.push(0u8); // Filter type 0 (None)
-        let start = y * row_bytes;
-        raw_scanlines.extend_from_slice(&rgba[start..start + row_bytes]);
-    }
-
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-    encoder.write_all(&raw_scanlines)?;
-    let idat = encoder.finish()?;
-
-    let mut out = Vec::with_capacity(64 + idat.len());
-    out.extend_from_slice(&PNG_SIGNATURE);
-
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8] = 8; // bit depth
-    ihdr[9] = 6; // color type RGBA
-    ihdr[10] = 0; // compression deflate
-    ihdr[11] = 0; // filter adaptive
-    ihdr[12] = 0; // interlace none
-    write_png_chunk(&mut out, *b"IHDR", &ihdr);
-    write_png_chunk(&mut out, *b"IDAT", &idat);
-    write_png_chunk(&mut out, *b"IEND", &[]);
+    let failed = |err: png::EncodingError| ConfigError::InvalidValue {
+        key: "thumbnail".to_owned(),
+        reason: format!("PNG encoding failed: {err}"),
+    };
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header().map_err(failed)?;
+    writer.write_image_data(&rgba[..expected]).map_err(failed)?;
+    writer.finish().map_err(failed)?;
     Ok(out)
 }
 
-/// Decodes a standard non-interlaced 8-bit RGBA PNG (such as thumbnails produced by
-/// [`encode_rgba_thumbnail_png`]) into `(width, height, rgba_bytes)`.
+/// Decodes an 8-bit RGBA PNG of at most 2048x2048 pixels, such as one made by
+/// [`encode_rgba_thumbnail_png`], into `(width, height, rgba_bytes)`.
 pub fn decode_rgba_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), ConfigError> {
-    if bytes.len() < 33 || bytes[0..8] != PNG_SIGNATURE {
-        return Err(ConfigError::InvalidValue {
-            key: "thumbnail".to_owned(),
-            reason: "invalid PNG signature".to_owned(),
-        });
+    let invalid = |reason: String| ConfigError::InvalidValue {
+        key: "thumbnail".to_owned(),
+        reason,
+    };
+    let mut reader = png::Decoder::new(Cursor::new(bytes))
+        .read_info()
+        .map_err(|err| invalid(format!("invalid PNG: {err}")))?;
+    let info = reader.info();
+    let (width, height) = (info.width, info.height);
+    if width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return Err(invalid(format!("PNG is too large: {width}x{height}")));
     }
-
-    let mut pos = 8usize;
-    let mut width = 0u32;
-    let mut height = 0u32;
-    let mut idat_all = Vec::new();
-
-    while pos + 12 <= bytes.len() {
-        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-            as usize;
-        let kind = &bytes[pos + 4..pos + 8];
-        let data_start = pos + 8;
-        let Some(data_end) = data_start.checked_add(len) else {
-            break;
-        };
-        if data_end + 4 > bytes.len() {
-            break;
-        }
-        let chunk = &bytes[data_start..data_end];
-        match kind {
-            b"IHDR" if chunk.len() == 13 => {
-                width = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                height = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                if chunk[8] != 8 || chunk[9] != 6 || chunk[12] != 0 {
-                    return Err(ConfigError::InvalidValue {
-                        key: "thumbnail".to_owned(),
-                        reason: "unsupported PNG format (expected 8-bit RGBA)".to_owned(),
-                    });
-                }
-            }
-            b"IDAT" => {
-                if idat_all.len().saturating_add(chunk.len()) > 8 * 1024 * 1024 {
-                    return Err(ConfigError::InvalidValue {
-                        key: "thumbnail".to_owned(),
-                        reason: "PNG IDAT exceeds 8 MiB limit".to_owned(),
-                    });
-                }
-                idat_all.extend_from_slice(chunk);
-            }
-            b"IEND" => break,
-            _ => {}
-        }
-        pos = data_end + 4;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return Err(invalid("PNG is not 8-bit RGBA".to_owned()));
     }
-
-    if width == 0 || height == 0 || width > 2048 || height > 2048 {
-        return Err(ConfigError::InvalidValue {
-            key: "thumbnail".to_owned(),
-            reason: "invalid PNG thumbnail dimensions".to_owned(),
-        });
-    }
-
-    let row_bytes = (width as usize) * 4;
-    let expected_raw = (row_bytes + 1) * (height as usize);
-    let mut inflated = Vec::with_capacity(expected_raw);
-    let mut dec = ZlibDecoder::new(idat_all.as_slice()).take((expected_raw + 1) as u64);
-    dec.read_to_end(&mut inflated)?;
-    if inflated.len() < expected_raw {
-        return Err(ConfigError::InvalidValue {
-            key: "thumbnail".to_owned(),
-            reason: "truncated PNG scanline stream".to_owned(),
-        });
-    }
-
-    let mut rgba = Vec::with_capacity(row_bytes * (height as usize));
-    for y in 0..(height as usize) {
-        let row_start = y * (row_bytes + 1);
-        let filter = inflated[row_start];
-        if filter != 0 {
-            return Err(ConfigError::InvalidValue {
-                key: "thumbnail".to_owned(),
-                reason: format!("unsupported PNG scanline filter {filter}"),
-            });
-        }
-        rgba.extend_from_slice(&inflated[row_start + 1..row_start + 1 + row_bytes]);
-    }
+    let mut rgba = vec![0; width as usize * height as usize * 4];
+    reader
+        .next_frame(&mut rgba)
+        .map_err(|err| invalid(format!("invalid PNG: {err}")))?;
     Ok((width, height, rgba))
 }
 
@@ -192,25 +114,4 @@ fn fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let h = ((f64::from(src_h) * scale).round() as u32).clamp(1, max_h);
     (w, h)
-}
-
-fn write_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
-    let len = u32::try_from(data.len()).unwrap_or(0);
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(&chunk_type);
-    out.extend_from_slice(data);
-    let crc = crc32_chunk(chunk_type, data);
-    out.extend_from_slice(&crc.to_be_bytes());
-}
-
-fn crc32_chunk(chunk_type: [u8; 4], data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in chunk_type.iter().chain(data.iter()) {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = 0u32.wrapping_sub(crc & 1);
-            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
-        }
-    }
-    !crc
 }

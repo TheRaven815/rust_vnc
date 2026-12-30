@@ -133,18 +133,9 @@ impl ProxyConfig {
         }
     }
 
-    /// Resolves `ProxyConfig::System` against environment variables and `NO_PROXY` rules.
-    #[must_use]
-    pub fn resolve_for_target(&self, target_host: &str) -> Self {
-        match self {
-            Self::System => detect_system_proxy(target_host),
-            other => other.clone(),
-        }
-    }
-
-    /// Async-safe version of [`Self::resolve_for_target`] that offloads blocking OS WPAD/PAC
-    /// lookups to Tokio's blocking thread pool.
-    pub async fn resolve_for_target_async(&self, target_host: &str) -> Self {
+    /// Resolves `ProxyConfig::System` against environment variables and `NO_PROXY` rules. Blocking
+    /// OS WPAD/PAC lookups run on Tokio's blocking thread pool.
+    pub async fn resolve_for_target(&self, target_host: &str) -> Self {
         match self {
             Self::System => {
                 let host = target_host.to_owned();
@@ -432,7 +423,7 @@ pub async fn connect_via_proxy(
     tcp_cfg: &TcpConfig,
     proxy_cfg: &ProxyConfig,
 ) -> Result<(BoxedStream, SocketAddr), RfbError> {
-    match proxy_cfg.resolve_for_target_async(target_host).await {
+    match proxy_cfg.resolve_for_target(target_host).await {
         ProxyConfig::Direct | ProxyConfig::System => {
             connect_tcp(target_host, target_port, tcp_cfg).await
         }

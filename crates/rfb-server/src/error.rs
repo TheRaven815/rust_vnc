@@ -27,10 +27,7 @@ pub enum ServerError {
     /// Server configuration that must not be started.
     #[error("invalid server configuration: {0}")]
     Config(String),
-    /// Broker IPC / Windows Service error.
-    #[error("broker/service error: {0}")]
-    Broker(String),
-    /// Inbound Cloud / Code Connect error.
-    #[error("cloud inbound error: {0}")]
-    Cloud(String),
+    /// Windows Service error.
+    #[error("service error: {0}")]
+    Service(String),
 }

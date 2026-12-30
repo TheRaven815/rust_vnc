@@ -1,5 +1,5 @@
 //! Dual-pane local <-> remote File Manager state & transfer queue speaking the standard
-//! `UltraVNC` `rfbFileTransfer (7)` wire protocol (`P4.3.2`).
+//! `UltraVNC` `rfbFileTransfer (7)` wire protocol.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};

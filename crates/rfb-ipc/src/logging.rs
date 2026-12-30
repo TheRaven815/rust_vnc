@@ -107,16 +107,6 @@ impl MemoryLogBuffer {
         guard.entries.iter().cloned().collect()
     }
 
-    /// Drains and returns all currently buffered entries in chronological order.
-    #[must_use]
-    pub fn drain_entries(&self) -> Vec<LogEntry> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.entries.drain(..).collect()
-    }
-
     /// Returns the total number of oldest entries dropped due to ring-buffer overflow.
     #[must_use]
     pub fn dropped_count(&self) -> u64 {
@@ -137,19 +127,6 @@ impl MemoryLogBuffer {
         pid: u32,
     ) -> io::Result<usize> {
         let entries = self.snapshot();
-        write_entries_into(&entries, writer, host, process, pid)
-    }
-
-    /// Replays all buffered entries into `writer` using the `RealVNC`-compatible line format,
-    /// draining the buffer afterward.
-    pub fn replay_into<W: io::Write>(
-        &self,
-        writer: &mut W,
-        host: &str,
-        process: &str,
-        pid: u32,
-    ) -> io::Result<usize> {
-        let entries = self.drain_entries();
         write_entries_into(&entries, writer, host, process, pid)
     }
 
@@ -350,10 +327,10 @@ mod tests {
         });
 
         let mut output = Vec::new();
-        let replayed = buf.replay_into(&mut output, "TESTHOST", "rustvnc", 100);
+        let replayed = buf.snapshot_into(&mut output, "TESTHOST", "rustvnc", 100);
         assert!(replayed.is_ok());
         assert_eq!(replayed.unwrap_or_default(), 2);
-        assert_eq!(buf.snapshot(), []);
+        assert_eq!(buf.snapshot().len(), 2);
 
         let text = String::from_utf8(output).unwrap_or_default();
         let lines: Vec<&str> = text.lines().collect();

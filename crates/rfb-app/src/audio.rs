@@ -376,25 +376,6 @@ impl AudioEngine {
         }
     }
 
-    /// Drains up to `out.len()` normalized samples into `out` (zero-padding underflows).
-    #[allow(dead_code)]
-    pub fn drain_into(&mut self, out: &mut [f32]) -> usize {
-        let mut count = 0;
-        if let Ok(mut guard) = self.ring.lock() {
-            for slot in out.iter_mut() {
-                if let Some(s) = guard.samples.pop_front() {
-                    *slot = s;
-                    count += 1;
-                } else {
-                    *slot = 0.0;
-                }
-            }
-        } else {
-            out.fill(0.0);
-        }
-        count
-    }
-
     /// Clears buffered samples and closes the OS audio output stream when stopping audio playback.
     pub fn clear(&mut self) {
         if let Ok(mut guard) = self.ring.lock() {
@@ -623,9 +604,8 @@ mod tests {
         eng.push_pcm(QemuAudioSampleFormat::S16, 1, 44_100, &max_pos);
         assert!(eng.peak_level > 0.99);
 
-        let mut buf = [0.0f32; 2];
-        assert_eq!(eng.drain_into(&mut buf), 1);
-        assert!(buf[0] > 0.99);
+        let queued = eng.ring.lock().ok().and_then(|mut r| r.samples.pop_front());
+        assert!(queued.is_some_and(|sample| sample > 0.99));
 
         eng.muted = true;
         eng.peak_level = 0.0;

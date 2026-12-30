@@ -1,9 +1,8 @@
 //! Role-Based Access Control (`VncAuthUser`), fine-grained per-client permissions,
-//! and interactive `AllowConnection` approval workflow (`P6.5`).
+//! and interactive `AllowConnection` approval workflow.
 
 use std::fmt;
 use std::future::Future;
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
 /// `RealVNC`-style server user role (`Admin`, `Standard`, `ViewOnly`, `InputOnly`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum Role {
     /// Full administrative control (input, clipboard, file transfer, chat, privacy/blanking, local lock).
     Admin,
@@ -92,8 +91,8 @@ impl Role {
     }
 }
 
-/// Fine-grained per-client capability permissions enforced by `SConnection` (`P6.5`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Fine-grained per-client capability permissions enforced by `SConnection`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ClientPermissions {
     /// Receive framebuffer pixel updates (`false` for `InputOnly`).
@@ -158,13 +157,6 @@ impl UserAccount {
         }
     }
 
-    /// Overrides the fine-grained permissions on this account.
-    #[must_use]
-    pub const fn with_permissions(mut self, permissions: ClientPermissions) -> Self {
-        self.permissions = permissions;
-        self
-    }
-
     /// Constant-time password verification.
     #[must_use]
     pub fn verify_password(&self, candidate: &str) -> bool {
@@ -189,11 +181,11 @@ pub struct AuthenticatedPrincipal {
 }
 
 /// Details presented to the host user in an interactive `AllowConnection` approval prompt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalRequest {
     /// Unique viewer connection ID.
     pub connection_id: u64,
-    /// Remote peer IP/port (if TCP) or `"cloud-relay"`.
+    /// Remote peer address and port.
     pub peer_display: String,
     /// Authenticated username.
     pub username: String,
@@ -205,16 +197,8 @@ pub struct ApprovalRequest {
     pub permissions: ClientPermissions,
 }
 
-impl ApprovalRequest {
-    /// Helper to format a TCP `SocketAddr` into `peer_display`.
-    #[must_use]
-    pub fn peer_str(addr: Option<SocketAddr>) -> String {
-        addr.map_or_else(|| "tunnel".to_owned(), |a| a.to_string())
-    }
-}
-
 /// Outcome of an `AllowConnection` host approval check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalDecision {
     /// Allow the viewer with its full negotiated permissions.
     Allow,

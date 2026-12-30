@@ -191,7 +191,7 @@ impl Screen {
     }
 }
 
-/// Client-to-Server RFB messages (RFC 6143 §7.5 + standard P3 extensions).
+/// Client-to-Server RFB messages (RFC 6143 §7.5 + common extensions).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientMessage {
     /// `SetPixelFormat (0)`: sets pixel format used by server in subsequent updates.
@@ -527,46 +527,7 @@ pub struct RemoteFileEntry {
     pub modified_unix: i64,
 }
 
-impl RemoteFileEntry {
-    /// Encodes a slice of [`RemoteFileEntry`] values into compact big-endian binary format.
-    pub fn encode_list(entries: &[Self], dst: &mut impl BufMut) {
-        let count = u32::try_from(entries.len()).unwrap_or(u32::MAX);
-        dst.put_u32(count);
-        for entry in entries {
-            let name_bytes = entry.name.as_bytes();
-            let name_len = u16::try_from(name_bytes.len()).unwrap_or(u16::MAX);
-            dst.put_u16(name_len);
-            dst.put_slice(&name_bytes[..usize::from(name_len)]);
-            dst.put_u8(u8::from(entry.is_dir));
-            dst.put_u64(entry.size);
-            dst.put_i64(entry.modified_unix);
-        }
-    }
-
-    /// Decodes a binary list encoded by [`Self::encode_list`].
-    pub fn decode_list(mut src: &[u8]) -> Result<Vec<Self>, RfbError> {
-        ensure_remaining(&src, 4)?;
-        let count = usize::try_from(src.get_u32()).unwrap_or(0).min(65_536);
-        let mut out = Vec::with_capacity(count.min(1024));
-        for _ in 0..count {
-            ensure_remaining(&src, 2)?;
-            let name_len = usize::from(src.get_u16());
-            ensure_remaining(&src, name_len + 17)?;
-            let mut name_buf = vec![0u8; name_len];
-            src.copy_to_slice(&mut name_buf);
-            let is_dir = src.get_u8() != 0;
-            let size = src.get_u64();
-            let modified_unix = src.get_i64();
-            out.push(Self {
-                name: String::from_utf8_lossy(&name_buf).into_owned(),
-                is_dir,
-                size,
-                modified_unix,
-            });
-        }
-        Ok(out)
-    }
-}
+impl RemoteFileEntry {}
 
 impl ClientMessage {
     /// Serializes this message into RFC 6143 big-endian wire bytes.

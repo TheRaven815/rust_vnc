@@ -326,65 +326,6 @@ impl KeyboardState {
     }
 }
 
-/// Maps a logical viewport point `(px, py)` inside `viewport` onto remote framebuffer
-/// coordinates `(fb_x, fb_y)` clamped to `0..fb_width` and `0..fb_height`.
-#[must_use]
-#[allow(dead_code)]
-pub fn viewport_to_framebuffer(
-    pos: egui::Pos2,
-    viewport: egui::Rect,
-    fb_width: u16,
-    fb_height: u16,
-) -> Option<(u16, u16)> {
-    if !viewport.contains(pos)
-        || viewport.width() <= 0.0
-        || viewport.height() <= 0.0
-        || fb_width == 0
-        || fb_height == 0
-    {
-        return None;
-    }
-
-    let nx = ((pos.x - viewport.left()) / viewport.width()).clamp(0.0, 1.0);
-    let ny = ((pos.y - viewport.top()) / viewport.height()).clamp(0.0, 1.0);
-
-    let max_x = fb_width.saturating_sub(1);
-    let max_y = fb_height.saturating_sub(1);
-
-    let x = floor_clamped_u16(nx * f32::from(fb_width), max_x);
-    let y = floor_clamped_u16(ny * f32::from(fb_height), max_y);
-    Some((x, y))
-}
-
-/// Maps a remote framebuffer coordinate `(fb_x, fb_y)` back into logical screen coordinates
-/// inside `viewport` (pixel-center aligned) for rendering the remote cursor overlay.
-#[must_use]
-#[allow(dead_code)]
-pub fn framebuffer_to_viewport(
-    fb_x: u16,
-    fb_y: u16,
-    viewport: egui::Rect,
-    fb_width: u16,
-    fb_height: u16,
-) -> Option<egui::Pos2> {
-    if viewport.width() <= 0.0 || viewport.height() <= 0.0 || fb_width == 0 || fb_height == 0 {
-        return None;
-    }
-    let clamped_x = fb_x.min(fb_width.saturating_sub(1));
-    let clamped_y = fb_y.min(fb_height.saturating_sub(1));
-    let u = (f32::from(clamped_x) + 0.5) / f32::from(fb_width);
-    let v = (f32::from(clamped_y) + 0.5) / f32::from(fb_height);
-    Some(egui::pos2(
-        viewport.left() + u * viewport.width(),
-        viewport.top() + v * viewport.height(),
-    ))
-}
-
-#[allow(dead_code, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn floor_clamped_u16(val: f32, max_val: u16) -> u16 {
-    (val.floor().clamp(0.0, f32::from(max_val)) as u16).min(max_val)
-}
-
 /// Converts a `winit::event::MouseButton` into its RFC 6143 standard button mask bit (bits 0..=6).
 #[must_use]
 pub const fn mouse_button_bit(button: MouseButton) -> Option<u8> {
@@ -636,41 +577,6 @@ impl ScrollAccumulator {
     }
 }
 
-/// Converts a `winit::event::MouseScrollDelta` into `(vertical_bit, horizontal_bit)` pulses.
-///
-/// RFB encodes mouse wheel steps as momentary button presses (bit 3=up, 4=down, 5=left, 6=right)
-/// immediately followed by a release.
-#[must_use]
-#[allow(dead_code)]
-pub fn scroll_delta_bits(delta: MouseScrollDelta) -> (Option<u8>, Option<u8>) {
-    let (dx, dy) = match delta {
-        MouseScrollDelta::LineDelta(x, y) => (x, y),
-        MouseScrollDelta::PixelDelta(pos) =>
-        {
-            #[allow(clippy::cast_possible_truncation)]
-            ((pos.x as f32), (pos.y as f32))
-        }
-    };
-
-    let vert = if dy > 0.0 {
-        Some(pointer_buttons::WHEEL_UP)
-    } else if dy < 0.0 {
-        Some(pointer_buttons::WHEEL_DOWN)
-    } else {
-        None
-    };
-
-    let horiz = if dx < 0.0 {
-        Some(pointer_buttons::WHEEL_LEFT)
-    } else if dx > 0.0 {
-        Some(pointer_buttons::WHEEL_RIGHT)
-    } else {
-        None
-    };
-
-    (vert, horiz)
-}
-
 const fn is_numlock_numpad_key(physical: PhysicalKey, location: KeyLocation) -> bool {
     matches!(
         physical,
@@ -902,65 +808,6 @@ const fn map_winit_named(named: WinitNamedKey, location: KeyLocation) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn viewport_coordinate_mapping_clamps_and_scales() {
-        let vp = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(200.0, 100.0));
-        assert_eq!(
-            viewport_to_framebuffer(egui::pos2(10.0, 20.0), vp, 1920, 1080),
-            Some((0, 0))
-        );
-        assert_eq!(
-            viewport_to_framebuffer(egui::pos2(210.0, 120.0), vp, 1920, 1080),
-            Some((1919, 1079))
-        );
-        assert_eq!(
-            viewport_to_framebuffer(egui::pos2(110.0, 70.0), vp, 101, 101),
-            Some((50, 50))
-        );
-        assert_eq!(
-            viewport_to_framebuffer(egui::pos2(5.0, 20.0), vp, 1920, 1080),
-            None
-        );
-    }
-
-    #[test]
-    fn framebuffer_and_viewport_round_trip_with_letterbox() {
-        // 16:9 image centered inside a taller 4:3 window (60px top/bottom letterbox bars).
-        let vp = egui::Rect::from_min_size(egui::pos2(0.0, 86.0), egui::vec2(960.0, 540.0));
-        // Point inside top black bar must not map.
-        assert_eq!(
-            viewport_to_framebuffer(egui::pos2(480.0, 50.0), vp, 1920, 1080),
-            None
-        );
-        // Round-trip remote coordinate (1234, 789) -> viewport -> framebuffer.
-        let screen_pos = framebuffer_to_viewport(1234, 789, vp, 1920, 1080);
-        assert!(screen_pos.is_some());
-        if let Some(pos) = screen_pos {
-            let mapped = viewport_to_framebuffer(pos, vp, 1920, 1080);
-            assert_eq!(mapped, Some((1234, 789)));
-        }
-    }
-
-    #[test]
-    fn scroll_delta_maps_vertical_and_horizontal_bits() {
-        assert_eq!(
-            scroll_delta_bits(MouseScrollDelta::LineDelta(0.0, 1.0)),
-            (Some(pointer_buttons::WHEEL_UP), None)
-        );
-        assert_eq!(
-            scroll_delta_bits(MouseScrollDelta::LineDelta(0.0, -1.0)),
-            (Some(pointer_buttons::WHEEL_DOWN), None)
-        );
-        assert_eq!(
-            scroll_delta_bits(MouseScrollDelta::LineDelta(-1.0, 0.0)),
-            (None, Some(pointer_buttons::WHEEL_LEFT))
-        );
-        assert_eq!(
-            scroll_delta_bits(MouseScrollDelta::LineDelta(1.0, 0.0)),
-            (None, Some(pointer_buttons::WHEEL_RIGHT))
-        );
-    }
 
     #[test]
     fn xt_scancodes_and_extended_mouse_buttons_map_correctly() {

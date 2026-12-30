@@ -4,7 +4,6 @@
 
 pub mod clipboard;
 pub mod cursor;
-pub mod manager;
 pub mod pipeline;
 pub mod queue;
 pub mod session;
@@ -16,11 +15,10 @@ pub use clipboard::{
     encode_ext_provide_text, encode_ext_request_text, encode_legacy_cut_text,
 };
 pub use cursor::CursorShape;
-pub use manager::{emit_session_event_on_bus, ui_command_to_session_input};
 pub use queue::{QueueClosed, QueueReceiver, QueueSender, queue};
 pub use session::{
-    DEFAULT_POINTER_EVENT_INTERVAL, SessionConfig, SessionEvent, SessionHandle, SessionInfo,
-    SessionInput, SessionStats, SharedFramebuffer, connect, connect_with_stream,
+    ConnectStage, DEFAULT_POINTER_EVENT_INTERVAL, SessionConfig, SessionEvent, SessionHandle,
+    SessionInfo, SessionInput, SessionStats, SharedFramebuffer, connect, connect_with_stream,
     default_pseudo_encodings,
 };
 pub use trust::SqliteTrustStore;

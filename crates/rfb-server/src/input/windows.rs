@@ -1,4 +1,4 @@
-//! Windows OS input injection via Win32 `SendInput` and `SendSAS` (`sas.dll`) (`P6.3`).
+//! Windows OS input injection via Win32 `SendInput` and `SendSAS` (`sas.dll`).
 
 #![allow(unsafe_code)]
 

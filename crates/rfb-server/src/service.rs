@@ -1,12 +1,6 @@
-//! Windows Service Mode (Session 0 `SYSTEM` lifecycle via Win32 SCM), active console session &
-//! input desktop detection (`WTSGetActiveConsoleSessionId` / `OpenInputDesktop`), and User Mode
-//! System Tray state model (`P6.7`).
+//! Experimental Windows service, and the session and desktop that this process belongs to.
 
 use std::path::Path;
-
-use serde::{Deserialize, Serialize};
-
-use crate::broker::broker_endpoint_name;
 
 /// Canonical Windows Service name registered with Service Control Manager (SCM).
 pub const WINDOWS_SERVICE_NAME: &str = "RustVncServer";
@@ -15,46 +9,15 @@ pub const WINDOWS_SERVICE_DISPLAY_NAME: &str = "RustVNC Server (Experimental)";
 /// What the service cannot do yet, shown wherever it is offered.
 pub const WINDOWS_SERVICE_LIMITATION: &str = "Experimental: the service runs in Session 0 and cannot show or control the desktop of a signed-in user yet. Use `rustvnc-server run` in the user's own session instead.";
 
-/// Execution mode for `rustvnc-server`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ServerRunMode {
-    /// Non-admin single-user session mode (with optional system tray indicator).
-    UserMode,
-    /// Windows Service Control Manager (Session 0 `SYSTEM`) delegating desktop capture to Broker.
-    ServiceMode,
-    /// Interactive user-session Broker agent serving `\\.\pipe\RustVnc.<Session>.Broker`.
-    BrokerAgent {
-        /// OS session ID served by this broker agent.
-        session_id: u32,
-    },
-}
-
 /// Snapshot of the host OS session and active Win32 input desktop (e.g. `Default` vs `Winlogon`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostSessionInfo {
     /// Active physical console session ID (`WTSGetActiveConsoleSessionId` on Windows, `0` elsewhere).
     pub active_console_session_id: u32,
     /// Active input desktop name (`"Default"`, `"Winlogon"`, `"Screen-saver"`, or `"unknown"`).
     pub input_desktop_name: String,
-    /// Expected Session Broker IPC endpoint for the active console session.
-    pub broker_endpoint: String,
     /// Whether this process is running in Session 0 (typically a Windows Service).
     pub running_in_session_zero: bool,
-}
-
-/// System Tray status snapshot for User Mode & Service companion UI (`P6.7`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TrayStatusSnapshot {
-    /// Current server execution mode.
-    pub mode: ServerRunMode,
-    /// Listening bind address (e.g. `"0.0.0.0:5900"`).
-    pub listen_addr: String,
-    /// Number of currently authenticated connected viewers.
-    pub active_viewers: usize,
-    /// Whether Privacy Mode (blanking / local lock) is currently engaged.
-    pub privacy_active: bool,
-    /// Optional active 9-digit Code Connect code.
-    pub active_code_connect: Option<String>,
 }
 
 /// Queries the current OS session and active input desktop (`Winlogon` / `Default`).
@@ -68,7 +31,6 @@ pub fn query_host_session_info() -> HostSessionInfo {
         HostSessionInfo {
             active_console_session_id: active_id,
             input_desktop_name: desktop,
-            broker_endpoint: broker_endpoint_name(active_id),
             running_in_session_zero: current_id == 0,
         }
     }
@@ -78,7 +40,6 @@ pub fn query_host_session_info() -> HostSessionInfo {
             active_console_session_id: 1,
             input_desktop_name: std::env::var("XDG_SESSION_TYPE")
                 .unwrap_or_else(|_| "headless".to_owned()),
-            broker_endpoint: broker_endpoint_name(1),
             running_in_session_zero: false,
         }
     }
@@ -344,7 +305,7 @@ pub fn run_windows_service_dispatcher(
 
     // SAFETY: `table` is NUL-terminated as required by `StartServiceCtrlDispatcherW`.
     unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) }.map_err(|e| {
-        crate::error::ServerError::Broker(format!(
+        crate::error::ServerError::Service(format!(
             "StartServiceCtrlDispatcherW failed ({e}). Start via Windows Service Manager (`sc.exe start {WINDOWS_SERVICE_NAME}`) or use `rustvnc-server run` for User Mode."
         ))
     })
@@ -354,7 +315,7 @@ pub fn run_windows_service_dispatcher(
 pub fn run_windows_service_dispatcher(
     _on_run: ServiceMain,
 ) -> Result<(), crate::error::ServerError> {
-    Err(crate::error::ServerError::Broker(
+    Err(crate::error::ServerError::Service(
         "Windows Service Mode is only supported on Windows; use `rustvnc-server run` (systemd/launchd)".to_owned(),
     ))
 }
@@ -366,7 +327,6 @@ mod tests {
     #[test]
     fn host_session_info_and_sc_commands_are_well_formed() {
         let info = query_host_session_info();
-        assert_ne!(info.broker_endpoint, "");
         assert_ne!(info.input_desktop_name, "");
 
         let cmds =

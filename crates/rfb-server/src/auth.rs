@@ -1,4 +1,4 @@
-//! Server-side RFB 3.3 / 3.7 / 3.8 security negotiation (`P6.1`):
+//! Server-side RFB 3.3 / 3.7 / 3.8 security negotiation:
 //! - **`VeNCrypt (19)` v0.2 TLS 1.3** (`X509Plain`, `X509Vnc`, `X509None`) — default mandatory transport
 //! - **`RA256 (129)` & `RA2 (5)`** (`RSA-2048` + `AES-256-EAX` / `AES-128-EAX`)
 //! - Optional **`VncAuth (2)`** (DES challenge-response) and **`None (1)`** (explicit opt-in only)
@@ -967,11 +967,6 @@ async fn negotiate_server_ra2(
 /// Constant-time comparison of two byte slices (length equality checked without leaking content).
 fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && bool::from(a.ct_eq(b))
-}
-
-/// Ensures `RfbError` is used in auth helper conversions.
-pub(crate) fn _check_rfb_err(err: RfbError) -> ServerError {
-    ServerError::Rfb(err)
 }
 
 #[cfg(test)]

@@ -1,12 +1,11 @@
 //! Priority-layered configuration registry, `config.toml` + SQLite persistence,
-//! `.vnc` file parsing, OS Keyring / Master Password vault, and signed `.pkg` verification.
+//! `.vnc` file parsing, OS Keyring / Master Password vault, and signed update manifests.
 
 #![forbid(unsafe_code)]
 
 pub mod credentials;
 pub mod diagnostics;
 pub mod error;
-pub mod pkg;
 pub mod registry;
 pub mod secrets;
 pub mod storage;
@@ -24,7 +23,6 @@ pub use diagnostics::{
     redact_sensitive_text, write_redacted_diagnostics_zip,
 };
 pub use error::ConfigError;
-pub use pkg::{SignatureAlgorithm, SignedConfigPackage};
 pub use registry::{
     ConfigEntry, ConfigKind, ConfigPriority, ConfigRegistry, ConfigValue, ParamSpec,
 };
@@ -43,7 +41,7 @@ pub use thumbnail::{decode_rgba_png, encode_rgba_png, encode_rgba_thumbnail_png}
 pub use updater::{
     ReleaseAssetInfo, SemVer, SignedUpdateManifest, UpdateArtifact, UpdateInstallKind,
     UpdateManifest, is_trusted_release_url, parse_sha256_sums, select_release_asset,
-    verify_artifact_file, verify_artifact_sha256,
+    verify_artifact_file,
 };
 pub use vnc_file::{
     VncConnectionFile, deobfuscate_vnc_password_hex, format_vnc_file, obfuscate_vnc_password_hex,
@@ -53,9 +51,6 @@ pub use vnc_file::{
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
-
-    use ed25519_dalek::SigningKey;
-    use rsa::{PrivateKey, PublicKey};
 
     use super::*;
 
@@ -73,25 +68,25 @@ mod tests {
         )?);
         assert_eq!(reg.get_str("Encryption"), Some("AlwaysMaximum"));
 
-        // Admin policy (50) overrides User setting (20)
+        // CLI (40) overrides User setting (20)
         assert!(reg.set(
             "Encryption",
-            ConfigValue::String("AlwaysMaximum".to_owned()),
-            ConfigPriority::AdminCloud,
-            "admin.pkg",
-        )?);
-
-        // CLI (40) cannot downgrade Admin policy (50)
-        assert!(!reg.set(
-            "Encryption",
-            ConfigValue::String("AlwaysOff".to_owned()),
+            ConfigValue::String("PreferOff".to_owned()),
             ConfigPriority::CliArg,
             "cli",
         )?);
-        assert_eq!(reg.get_str("Encryption"), Some("AlwaysMaximum"));
+
+        // A connection file (30) does not replace what the command line (40) says
+        assert!(!reg.set(
+            "Encryption",
+            ConfigValue::String("AlwaysOff".to_owned()),
+            ConfigPriority::ConnectionFile,
+            "server.vnc",
+        )?);
+        assert_eq!(reg.get_str("Encryption"), Some("PreferOff"));
         assert_eq!(
             reg.entry("Encryption").map(|e| e.source.as_str()),
-            Some("admin.pkg")
+            Some("cli")
         );
 
         // Schema rejects invalid range & invalid enum string
@@ -283,42 +278,6 @@ mod tests {
         vault.wipe_all()?;
         assert!(!vault.exists());
         let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
-    }
-
-    #[test]
-    fn signed_pkg_verifies_ed25519_rsa_pss_and_expiry() -> Result<(), ConfigError> {
-        let mut rng = rand::rng();
-        let ed_key = SigningKey::generate(&mut rng);
-        let pkg =
-            SignedConfigPackage::sign_ed25519(&ed_key, "Encryption = \"AlwaysMaximum\"\n", 2_000);
-        assert_eq!(
-            pkg.verify_ed25519(&ed_key.verifying_key(), 1_000)?,
-            "Encryption = \"AlwaysMaximum\"\n"
-        );
-        // Expired
-        assert!(matches!(
-            pkg.verify_ed25519(&ed_key.verifying_key(), 2_000),
-            Err(ConfigError::PackageExpired { .. })
-        ));
-        // Tampered
-        let mut tampered = pkg.clone();
-        tampered.payload.push_str("# evil");
-        assert!(matches!(
-            tampered.verify_ed25519(&ed_key.verifying_key(), 1_000),
-            Err(ConfigError::InvalidSignature(_))
-        ));
-
-        // RSA-PSS-SHA256
-        let rsa_priv = PrivateKey::new(&mut rng, 1024)
-            .map_err(|e| ConfigError::InvalidSignature(e.to_string()))?;
-        let rsa_pub = PublicKey::from(&rsa_priv);
-        let rsa_pkg =
-            SignedConfigPackage::sign_rsa_pss_sha256(&rsa_priv, "ViewOnly = true\n", 5_000)?;
-        assert_eq!(
-            rsa_pkg.verify_rsa_pss_sha256(&rsa_pub, 4_000)?,
-            "ViewOnly = true\n"
-        );
         Ok(())
     }
 }

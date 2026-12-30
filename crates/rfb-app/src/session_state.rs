@@ -1,5 +1,5 @@
 //! Per-session UI state, scaling/zoom/bump-scroll geometry, multi-monitor cropping,
-//! special key combos, chat history, and auto-reconnect backoff state (P4.2 & P4.3).
+//! special key combos, chat history, and auto-reconnect backoff state.
 
 use std::time::{Duration, Instant};
 
@@ -19,10 +19,11 @@ use crate::annotation::AnnotationState;
 use crate::audio::AudioEngine;
 use crate::file_manager::FileManagerState;
 use crate::input::{KeyboardState, ScrollAccumulator, TranslatedKey};
+use crate::launch::{EncodingPreset, LaunchOptions};
 use crate::recorder::{RecorderConfig, ScreenRecorder};
-use crate::viewer::{CursorMode, EncodingPreset};
+use crate::viewer::CursorMode;
 
-/// Viewport scaling modes supported by the session toolbar (P4.2.1).
+/// Viewport scaling modes supported by the session toolbar.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ScalingMode {
     /// Fit entire remote desktop/monitor inside viewport preserving aspect ratio.
@@ -68,7 +69,7 @@ impl ScalingMode {
     }
 }
 
-/// Selected remote monitor view (`All` virtual desktop or one specific screen — P4.2.3).
+/// Selected remote monitor view (`All` virtual desktop or one specific screen).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MonitorSelection {
     /// Show entire combined virtual desktop.
@@ -78,7 +79,7 @@ pub enum MonitorSelection {
     Single(usize),
 }
 
-/// Special remote key combinations available from the toolbar and F8 menu (P4.2.1).
+/// Special remote key combinations available from the toolbar and F8 menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpecialKeyCombo {
     /// `Ctrl + Alt + Delete`
@@ -134,7 +135,7 @@ impl SpecialKeyCombo {
     }
 }
 
-/// One message in the in-session chat transcript (P4.3.3).
+/// One message in the in-session chat transcript.
 #[derive(Debug, Clone)]
 pub struct ChatMessage {
     /// `true` if sent by local viewer, `false` if received from remote peer.
@@ -145,8 +146,8 @@ pub struct ChatMessage {
     pub timestamp: String,
 }
 
-/// Auto-reconnect exponential backoff state displayed when a session drops unexpectedly (P4.1.3).
-#[derive(Clone)]
+/// Auto-reconnect exponential backoff state displayed when a session drops unexpectedly.
+#[derive(Debug, Clone)]
 pub struct ReconnectState {
     /// Attempt counter (`1`, `2`, `3`, ...).
     pub attempt: u32,
@@ -154,42 +155,8 @@ pub struct ReconnectState {
     pub next_attempt_at: Instant,
     /// Current delay in seconds (`2 -> 4 -> 8 -> 16 -> 30`).
     pub delay_secs: u64,
-    /// Original target parameters for re-dialing.
-    pub target: String,
-    /// Optional username.
-    pub username: String,
-    /// Optional password (zeroized on drop; redacted in `Debug`).
-    pub password: Zeroizing<String>,
-    /// Encryption policy.
-    pub encryption: EncryptionLevel,
-    /// Proxy setting.
-    pub proxy_setting: String,
-    /// Shared flag.
-    pub shared: bool,
-    /// View-only flag.
-    pub view_only: bool,
-    /// Encoding preset.
-    pub encoding: EncodingPreset,
-    /// Quality mode.
-    pub quality_mode: QualityMode,
-}
-
-impl std::fmt::Debug for ReconnectState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ReconnectState")
-            .field("attempt", &self.attempt)
-            .field("delay_secs", &self.delay_secs)
-            .field("target", &self.target)
-            .field("username", &self.username)
-            .field("password", &"[REDACTED]")
-            .field("encryption", &self.encryption)
-            .field("proxy_setting", &self.proxy_setting)
-            .field("shared", &self.shared)
-            .field("view_only", &self.view_only)
-            .field("encoding", &self.encoding)
-            .field("quality_mode", &self.quality_mode)
-            .finish_non_exhaustive()
-    }
+    /// Options of the new connection.
+    pub options: LaunchOptions,
 }
 
 impl ReconnectState {
