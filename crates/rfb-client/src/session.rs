@@ -1036,6 +1036,8 @@ struct ServerCapabilities {
     fence: bool,
     continuous_updates: bool,
     continuous_updates_active: bool,
+    /// They were switched off, but the server has not confirmed it yet.
+    continuous_updates_pausing: bool,
     qemu_extended_key_event: bool,
     extended_mouse_buttons: bool,
     xvp_supported: bool,
@@ -1056,7 +1058,7 @@ struct SessionRuntimeState {
     /// Prevents `RequestFullRefresh` from inflating in-flight requests and ensures
     /// `SetPixelFormat` is only sent once all in-flight updates have arrived.
     in_flight_fbur: usize,
-    /// Coalesced full-refresh request queued while a `FramebufferUpdateRequest` is in flight.
+    /// Full refresh to ask for once nothing is in flight.
     pending_full_refresh: bool,
     colour_map: ColourMap,
     caps: ServerCapabilities,
@@ -1080,6 +1082,52 @@ struct SessionRuntimeState {
 }
 
 impl SessionRuntimeState {
+    fn whole_screen(&self) -> Rect {
+        Rect::new(0, 0, self.fb_width, self.fb_height)
+    }
+
+    /// Switches continuous updates off. `EndOfContinuousUpdates` tells when the last one arrived.
+    fn pause_streaming(&mut self, out_buf: &mut BytesMut) -> Result<(), RfbError> {
+        if !std::mem::replace(&mut self.caps.continuous_updates_pausing, true) {
+            ClientMessage::EnableContinuousUpdates {
+                enable: false,
+                rect: self.whole_screen(),
+            }
+            .encode(out_buf)?;
+        }
+        Ok(())
+    }
+
+    /// Asks for the next updates. Only called while no update can be on its way.
+    ///
+    /// Streaming starts when there is no open request, because nothing tells the answer to a
+    /// request from a streamed update. The pixel format could then change too early.
+    fn ask_for_updates(
+        &mut self,
+        pipeline: &DecoderPipeline,
+        out_buf: &mut BytesMut,
+    ) -> Result<(), RfbError> {
+        let mut full = std::mem::take(&mut self.pending_full_refresh);
+        if let Some(new_pf) = self.pending_pf.take() {
+            ClientMessage::SetPixelFormat(new_pf).encode(out_buf)?;
+            self.active_pf = new_pf;
+            pipeline.send(DecodeJob::SetPixelFormat(new_pf))?;
+            full = true;
+        }
+        let rect = self.whole_screen();
+        self.caps.continuous_updates_active = self.caps.continuous_updates && !full;
+        if self.caps.continuous_updates_active {
+            ClientMessage::EnableContinuousUpdates { enable: true, rect }.encode(out_buf)
+        } else {
+            self.in_flight_fbur = 1;
+            ClientMessage::FramebufferUpdateRequest {
+                incremental: !full,
+                rect,
+            }
+            .encode(out_buf)
+        }
+    }
+
     fn new(info: &SessionInfo, config: &SessionConfig) -> Self {
         Self {
             fb_width: info.width,
@@ -1128,7 +1176,7 @@ impl SessionRuntimeState {
             quality_tier: self.qual_selector.current_profile().tier,
             quality_mode: self.qual_selector.mode(),
             last_encoding: self.last_encoding,
-            continuous_updates: self.caps.continuous_updates_active,
+            continuous_updates: self.caps.continuous_updates,
             extended_desktop_size: self.caps.extended_desktop_size,
             extended_clipboard: self.clipboard.server_supports_extended(),
             qemu_extended_keys: self.caps.qemu_extended_key_event,
@@ -1719,22 +1767,13 @@ async fn handle_non_pointer_input(
             stream.write_and_flush(out_buf).await
         }
         SessionInput::RequestFullRefresh => {
-            if state.caps.continuous_updates_active || state.in_flight_fbur == 0 {
-                ClientMessage::FramebufferUpdateRequest {
-                    incremental: false,
-                    rect: Rect::new(0, 0, state.fb_width, state.fb_height),
-                }
-                .encode(out_buf)?;
-                if !state.caps.continuous_updates_active {
-                    state.in_flight_fbur = state.in_flight_fbur.saturating_add(1);
-                }
-                stream.write_and_flush(out_buf).await
-            } else {
-                // A request is already in flight; coalesce into the next frame boundary so we
-                // never accumulate multiple concurrent FBURs or race a `SetPixelFormat` switch.
-                state.pending_full_refresh = true;
-                Ok(())
+            // Sent once the current updates have arrived.
+            state.pending_full_refresh = true;
+            if state.caps.continuous_updates_active && !state.caps.continuous_updates_pausing {
+                state.pause_streaming(out_buf)?;
+                stream.write_and_flush(out_buf).await?;
             }
+            Ok(())
         }
         SessionInput::PointerEvent { .. }
         | SessionInput::ExtendedPointerEvent { .. }
@@ -1759,14 +1798,9 @@ async fn apply_quality_profile(
         other => other.pixel_format(state.output_order),
     };
     if desired_pf != state.active_pf || state.pending_pf.is_some() {
-        let already_waiting = state.pending_pf.replace(desired_pf).is_some();
-        if state.caps.continuous_updates_active && !already_waiting {
-            // Pause continuous updates so `EndOfContinuousUpdates` serves as an exact barrier.
-            ClientMessage::EnableContinuousUpdates {
-                enable: false,
-                rect: Rect::new(0, 0, state.fb_width, state.fb_height),
-            }
-            .encode(out_buf)?;
+        state.pending_pf = Some(desired_pf);
+        if state.caps.continuous_updates_active {
+            state.pause_streaming(out_buf)?;
         }
     }
 
@@ -2024,41 +2058,14 @@ async fn handle_framebuffer_update(
     out_buf.clear();
     if !state.caps.continuous_updates_active {
         state.in_flight_fbur = state.in_flight_fbur.saturating_sub(1);
-        if state.pending_full_refresh {
-            state.pending_full_refresh = false;
-            request_full_refresh = true;
-        }
+        state.pending_full_refresh |= request_full_refresh;
         if state.in_flight_fbur == 0 {
-            if let Some(new_pf) = state.pending_pf.take() {
-                ClientMessage::SetPixelFormat(new_pf).encode(out_buf)?;
-                state.active_pf = new_pf;
-                pipeline.send(DecodeJob::SetPixelFormat(new_pf))?;
-                request_full_refresh = true;
-            }
-            // No update can be in flight here, so this is the safe place to start streaming.
-            if state.caps.continuous_updates {
-                ClientMessage::EnableContinuousUpdates {
-                    enable: true,
-                    rect: Rect::new(0, 0, state.fb_width, state.fb_height),
-                }
-                .encode(out_buf)?;
-                state.caps.continuous_updates_active = true;
-            }
-            if !state.caps.continuous_updates_active || request_full_refresh {
-                ClientMessage::FramebufferUpdateRequest {
-                    incremental: !request_full_refresh,
-                    rect: Rect::new(0, 0, state.fb_width, state.fb_height),
-                }
-                .encode(out_buf)?;
-                if !state.caps.continuous_updates_active {
-                    state.in_flight_fbur = 1;
-                }
-            }
+            state.ask_for_updates(pipeline, out_buf)?;
             stream.write_and_flush(out_buf).await?;
         }
-    } else if resized_this_update && state.pending_pf.is_none() {
-        // Re-announce continuous updates for the new virtual desktop bounds. While a pixel
-        // format switch is pending, `EndOfContinuousUpdates` does this with the new size.
+    } else if resized_this_update && !state.caps.continuous_updates_pausing {
+        // Re-announce continuous updates for the new virtual desktop bounds. After a pause they
+        // start with the new size anyway.
         ClientMessage::EnableContinuousUpdates {
             enable: true,
             rect: Rect::new(0, 0, state.fb_width, state.fb_height),
@@ -2197,22 +2204,10 @@ async fn handle_server_message(
                 return Ok(());
             }
             // The server stopped streaming: everything it sent before used the old pixel format.
+            state.caps.continuous_updates_active = false;
+            state.caps.continuous_updates_pausing = false;
             out_buf.clear();
-            let new_pf = state.pending_pf.take();
-            if let Some(new_pf) = new_pf {
-                ClientMessage::SetPixelFormat(new_pf).encode(out_buf)?;
-                state.active_pf = new_pf;
-                pipeline.send(DecodeJob::SetPixelFormat(new_pf))?;
-            }
-            let rect = Rect::new(0, 0, state.fb_width, state.fb_height);
-            ClientMessage::EnableContinuousUpdates { enable: true, rect }.encode(out_buf)?;
-            if new_pf.is_some() {
-                ClientMessage::FramebufferUpdateRequest {
-                    incremental: false,
-                    rect,
-                }
-                .encode(out_buf)?;
-            }
+            state.ask_for_updates(pipeline, out_buf)?;
             stream.write_and_flush(out_buf).await
         }
         ServerMessageType::ServerFence => {

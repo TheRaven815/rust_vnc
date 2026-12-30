@@ -595,7 +595,13 @@ async fn mock_rfb38_p3_extensions_pipeline_clipboard_and_flow_control() -> Resul
         let mut received = Vec::new();
         for _ in 0..11 {
             match read_client_msg(&mut s).await {
-                Ok(m) => received.push(m),
+                Ok(m) => {
+                    if matches!(m, ClientMessage::FramebufferUpdateRequest { .. }) {
+                        // An empty update. Streaming starts after the refresh has arrived.
+                        s.write_all(&[0; 4]).await?;
+                    }
+                    received.push(m);
+                }
                 Err(_) => break,
             }
         }
@@ -678,7 +684,7 @@ async fn mock_rfb38_p3_extensions_pipeline_clipboard_and_flow_control() -> Resul
         .await
         .map_err(|e| RfbError::ProtocolViolation(e.to_string()))??;
 
-    // Streaming is enabled once, after the first update and with the size it announced.
+    // Streaming is enabled once, after the refresh and with the size the update announced.
     let streaming: Vec<_> = received
         .iter()
         .filter(|m| matches!(m, ClientMessage::EnableContinuousUpdates { .. }))
@@ -1060,14 +1066,41 @@ async fn pixel_format_changes_while_streaming_use_a_single_barrier() -> Result<(
         panic!("the switch must directly follow the confirmation");
     };
     assert_eq!(pf.bits_per_pixel, 16, "the last requested mode wins");
+    let full = ClientMessage::FramebufferUpdateRequest {
+        incremental: false,
+        rect,
+    };
+    assert_eq!(read_client_msg(&mut s).await?, full);
+
+    // The answer to this request still uses the 16-bit format, so another change waits for it.
+    let input = SessionInput::SetQualityMode(QualityMode::High);
+    let _ = handle.input_tx.send(input);
+    let encodings = read_client_msg(&mut s).await?;
+    assert!(matches!(encodings, ClientMessage::SetEncodings(_)));
+    let update = encode(ServerMessage::FramebufferUpdate {
+        number_of_rectangles: 0,
+    })?;
+    s.write_all(&update).await?;
+    let ClientMessage::SetPixelFormat(pf) = read_client_msg(&mut s).await? else {
+        panic!("the switch must directly follow the update");
+    };
+    assert_eq!(pf.bits_per_pixel, 32);
+    assert_eq!(read_client_msg(&mut s).await?, full);
+    s.write_all(&update).await?;
     assert_eq!(read_client_msg(&mut s).await?, start);
-    assert_eq!(
-        read_client_msg(&mut s).await?,
-        ClientMessage::FramebufferUpdateRequest {
-            incremental: false,
-            rect,
-        }
-    );
+
+    // A full refresh is not mixed with streamed updates either.
+    let _ = handle.input_tx.send(SessionInput::RequestFullRefresh);
+    let stop = ClientMessage::EnableContinuousUpdates {
+        enable: false,
+        rect,
+    };
+    assert_eq!(read_client_msg(&mut s).await?, stop);
+    s.write_all(&encode(ServerMessage::EndOfContinuousUpdates)?)
+        .await?;
+    assert_eq!(read_client_msg(&mut s).await?, full);
+    s.write_all(&update).await?;
+    assert_eq!(read_client_msg(&mut s).await?, start);
     handle.cancel.cancel();
     Ok(())
 }

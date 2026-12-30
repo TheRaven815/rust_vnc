@@ -694,8 +694,13 @@ impl ViewerSession {
             ClientMessage::FramebufferUpdateRequest { incremental, rect } => {
                 if !incremental {
                     self.damage.add(&[rect]);
-                } else if self.continuous_area.is_some() {
-                    // The protocol says to ignore these: changes are sent anyway.
+                }
+                // Continuous updates send this anyway. An open request would be answered after
+                // the message that confirms their end, when the viewer expects new settings.
+                if self
+                    .continuous_area
+                    .is_some_and(|area| incremental || bounds(area, rect) == area)
+                {
                     return Ok(());
                 }
                 self.request = Some(match self.request {
@@ -1227,6 +1232,37 @@ mod tests {
             let mut update = vec![0; 16 + 512 * 512 * 4];
             peer.read_exact(&mut update).await?;
             assert_eq!(update[..4], [0, 0, 0, 1]);
+            drop(peer);
+            task.await??;
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn no_update_follows_the_end_of_continuous_updates() -> TestResult {
+        const AREA: [u8; 8] = [0, 0, 0, 0, 0, 128, 0, 64];
+        let mut source = SyntheticCapturer::new(128, 64);
+        let first = source.capture_frame(true)?.ok_or("first")?;
+        let (_frames, frame_rx) = watch::channel(Some((1, Arc::new(first))));
+        let (mut peer, _, task) = start_session(frame_rx, Box::new(NoopInputInjector))?;
+        tokio::time::timeout(ANY_TIME, async {
+            peer.write_all(b"RFB 003.008\n\x01\x01").await?;
+            peer.read_exact(&mut [0; 18 + 28]).await?;
+            // The first update does not fit the connection. A full refresh waits behind it.
+            peer.write_all(&[&[150, 1][..], &AREA].concat()).await?;
+            peer.write_all(&[&[3, 0][..], &AREA].concat()).await?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            peer.write_all(&[&[3, 0][..], &AREA, &[150, 0], &AREA].concat())
+                .await?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            peer.read_exact(&mut vec![0; 16 + 128 * 64 * 4]).await?;
+            assert_eq!(peer.read_u8().await?, 150);
+            let more = tokio::time::timeout(Duration::from_millis(200), peer.read_u8()).await;
+            assert!(more.is_err(), "sent in the old pixel format: {more:?}");
+            // The refresh is not lost.
+            peer.write_all(&[&[3, 1][..], &AREA].concat()).await?;
+            peer.read_exact(&mut vec![0; 16 + 128 * 64 * 4]).await?;
             drop(peer);
             task.await??;
             Ok(())
