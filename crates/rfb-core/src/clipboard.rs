@@ -206,36 +206,8 @@ pub fn decode_ext_clipboard(payload: &[u8]) -> Result<ExtendedClipboardAction, R
         if (flags & ext::FORMAT_TEXT) == 0 {
             return Ok(ExtendedClipboardAction::Other { flags });
         }
-        let decompressed = decompress_bounded(&payload[4..], MAX_CUT_TEXT_LEN)?;
-        if decompressed.len() < 4 {
-            return Err(RfbError::ProtocolViolation(
-                "ExtendedClipboard PROVIDE text stream missing 4-byte length".to_owned(),
-            ));
-        }
-        let text_len = usize::try_from(u32::from_be_bytes([
-            decompressed[0],
-            decompressed[1],
-            decompressed[2],
-            decompressed[3],
-        ]))
-        .map_err(|_| RfbError::LimitExceeded {
-            context: "ExtendedClipboard.provide_text",
-            actual: usize::MAX,
-            limit: MAX_CUT_TEXT_LEN,
-        })?;
-        let end = 4usize.checked_add(text_len).ok_or_else(|| {
-            RfbError::ProtocolViolation("ExtendedClipboard text length overflow".to_owned())
-        })?;
-        if end > decompressed.len() {
-            return Err(RfbError::ProtocolViolation(format!(
-                "ExtendedClipboard PROVIDE text truncated: need {text_len}, have {}",
-                decompressed.len().saturating_sub(4)
-            )));
-        }
-        let mut raw = &decompressed[4..end];
-        if raw.last() == Some(&0) {
-            raw = &raw[..raw.len() - 1];
-        }
+        let bytes = inflate_text(&payload[4..])?;
+        let raw = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
         let text = String::from_utf8_lossy(raw).into_owned();
         return Ok(ExtendedClipboardAction::ProvideText(text));
     }
@@ -243,21 +215,37 @@ pub fn decode_ext_clipboard(payload: &[u8]) -> Result<ExtendedClipboardAction, R
     Ok(ExtendedClipboardAction::Other { flags })
 }
 
-fn decompress_bounded(compressed: &[u8], limit: usize) -> Result<Vec<u8>, RfbError> {
-    let decoder = ZlibDecoder::new(compressed);
-    let mut limited = decoder.take(u64::try_from(limit.saturating_add(1)).unwrap_or(u64::MAX));
-    let mut out = Vec::new();
-    limited.read_to_end(&mut out).map_err(|err| {
+/// Reads the length and the text of a `PROVIDE` message.
+///
+/// Nothing after the text is read, because `TigerVNC` does not end its zlib stream.
+fn inflate_text(compressed: &[u8]) -> Result<Vec<u8>, RfbError> {
+    let failed = |err: std::io::Error| {
         RfbError::ProtocolViolation(format!("ExtendedClipboard zlib inflate failed: {err}"))
-    })?;
-    if out.len() > limit {
+    };
+    let mut decoder = ZlibDecoder::new(compressed);
+    let mut length = [0; 4];
+    decoder.read_exact(&mut length).map_err(failed)?;
+    let length = u32::from_be_bytes(length);
+    let actual = usize::try_from(length).unwrap_or(usize::MAX);
+    if actual > MAX_CUT_TEXT_LEN {
         return Err(RfbError::LimitExceeded {
-            context: "ExtendedClipboard.decompressed",
-            actual: out.len(),
-            limit,
+            context: "ExtendedClipboard.provide_text",
+            actual,
+            limit: MAX_CUT_TEXT_LEN,
         });
     }
-    Ok(out)
+    let mut text = Vec::new();
+    decoder
+        .take(u64::from(length))
+        .read_to_end(&mut text)
+        .map_err(failed)?;
+    if text.len() < actual {
+        return Err(RfbError::ProtocolViolation(format!(
+            "ExtendedClipboard PROVIDE text truncated: need {actual}, have {}",
+            text.len()
+        )));
+    }
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -268,5 +256,32 @@ mod tests {
     fn line_endings_are_never_doubled() {
         assert_eq!(to_crlf("a\r\nb\nc"), "a\r\nb\r\nc");
         assert_eq!(to_lf("a\r\nb\nc"), "a\nb\nc");
+    }
+
+    #[test]
+    fn provided_text_does_not_need_the_end_of_the_zlib_stream() {
+        let text = "Şimdi geri";
+        let ended = encode_ext_provide_text(text).unwrap_or_default();
+        let expected = ExtendedClipboardAction::ProvideText(text.to_owned());
+        assert_eq!(decode_ext_clipboard(&ended).ok(), Some(expected.clone()));
+
+        // TigerVNC only flushes the stream.
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        let content = [&[0, 0, 0, 12][..], text.as_bytes(), &[0]].concat();
+        assert_eq!(content.len(), 4 + 12);
+        assert!(encoder.write_all(&content).is_ok() && encoder.flush().is_ok());
+        let flushed = [&ended[..4], encoder.get_ref()].concat();
+        assert_eq!(decode_ext_clipboard(&flushed).ok(), Some(expected));
+
+        // Incomplete text, no text at all, and a length above the limit.
+        assert!(decode_ext_clipboard(&flushed[..flushed.len() - 8]).is_err());
+        assert!(decode_ext_clipboard(&ended[..4]).is_err());
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        assert!(encoder.write_all(&[0x7F, 0xFF, 0xFF, 0xFF, b'a']).is_ok());
+        let huge = [&ended[..4], &encoder.finish().unwrap_or_default()].concat();
+        assert!(matches!(
+            decode_ext_clipboard(&huge),
+            Err(RfbError::LimitExceeded { .. })
+        ));
     }
 }
