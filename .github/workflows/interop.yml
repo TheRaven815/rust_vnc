@@ -1,0 +1,64 @@
+name: Compatibility
+
+on:
+  schedule:
+    # Mondays, 04:41 UTC
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  interop:
+    name: Other VNC software
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system build dependencies
+        run: sudo ./packaging/linux/install-build-deps.sh
+
+      # The tests also need Google Chrome, which the runner already has.
+      - name: Install the other VNC software
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            fonts-dejavu-core \
+            libegl1 \
+            libgl1-mesa-dri \
+            libxcursor1 \
+            libxi6 \
+            libxkbcommon-x11-0 \
+            libxrandr2 \
+            mesa-vulkan-drivers \
+            novnc \
+            qemu-system-x86 \
+            seabios \
+            tigervnc-standalone-server \
+            tigervnc-tools \
+            tigervnc-viewer \
+            websockify \
+            x11-xkb-utils \
+            x11vnc \
+            xauth \
+            xclip \
+            xvfb
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Connect to and from other VNC software
+        run: cargo test -p rfb-server --test interop --locked -- --ignored
+
+      - name: First start in an empty home folder
+        if: ${{ !cancelled() }}
+        run: cargo test -p rfb-app --test first_start --locked -- --ignored

@@ -1,12 +1,14 @@
 //! End-to-end integration tests wiring real `rfb-client` <-> real `rfb-server` (`P6.1`–`P6.8`).
 #![allow(clippy::expect_used, clippy::too_many_lines)]
 
+mod common;
+
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rfb_client::{SessionConfig, SessionEvent, SessionInput, connect, connect_with_stream};
-use rfb_core::{Encoding, EncodingId, Rect, SecurityTypeId, TextChatPayload};
+use rfb_core::{Encoding, EncodingId, Rect, RfbError, SecurityTypeId, TextChatPayload};
 use rfb_crypto::{
     InMemoryTrustStore, SecVerifier, SecurityPolicy, TrustDecision, VerificationCallback,
     VerificationPrompt,
@@ -23,6 +25,8 @@ use rfb_server::{
 use rfb_transport::BoxedStream;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
+
+use common::{FakeClipboard, FakeScreen};
 
 #[derive(Debug)]
 struct AcceptAll;
@@ -234,21 +238,6 @@ async fn ra256_and_viewonly_rbac_blocks_input_injection() {
     let _ = handle.input_tx.send(SessionInput::Disconnect);
     let _ = tokio::time::timeout(Duration::from_secs(2), handle.task).await;
     srv.shutdown().await;
-}
-
-/// Stands in for the clipboard of the computer being shared.
-#[derive(Debug, Default, Clone)]
-struct FakeClipboard(Arc<Mutex<String>>);
-
-impl HostClipboard for FakeClipboard {
-    fn read(&mut self) -> Option<String> {
-        self.0.lock().ok().map(|text| text.clone())
-    }
-    fn write(&mut self, text: &str) {
-        if let Ok(mut stored) = self.0.lock() {
-            text.clone_into(&mut stored);
-        }
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -655,6 +644,118 @@ async fn continuous_updates_survive_rapid_pixel_format_changes() {
     for (got, want) in px.into_iter().zip([25u8, 49, 48, 255]) {
         assert!(got.abs_diff(want) <= 6, "{px:?}");
     }
+    srv.shutdown().await;
+}
+
+/// Compression, colours and the size of the screen change together, in every order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn picture_stays_right_while_everything_changes() {
+    let mut auth = AuthConfig::default();
+    auth.users
+        .push(UserAccount::new("admin", "s3cr3t!", Role::Admin));
+    let screen = FakeScreen::new(0, 160, 120);
+    let srv = RfbServer::start_with_backends(
+        ServerConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            auth,
+            rsa_bits: 1024,
+            ..ServerConfig::default()
+        },
+        screen.capturer(),
+        Box::new(RecordingInputInjector::new()),
+        Arc::new(StaticApprover::allow()),
+    )
+    .await
+    .expect("start rfb-server");
+
+    let mut cfg = SessionConfig::new(srv.local_addr.to_string());
+    cfg.username = Some("admin".to_owned());
+    cfg.password = Some(Zeroizing::new("s3cr3t!".to_owned()));
+    cfg.verifier = test_verifier();
+    let mut handle = connect(cfg).await.expect("connect");
+
+    // Each quality has its own compression, JPEG quality and number of colours.
+    let modes = [QualityMode::High, QualityMode::Low, QualityMode::Medium];
+    let sizes = [(160, 120), (333, 141), (64, 200), (17, 16), (400, 300)];
+    let mut seed = 0;
+    for round in 0..3 {
+        for (step, (width, height)) in sizes.into_iter().enumerate() {
+            seed += 1;
+            // No waiting in between, so the changes overlap with pictures still on their way.
+            let _ = screen.show(seed + 100, width, height);
+            let mode = modes[(step + round) % modes.len()];
+            let _ = handle.input_tx.send(SessionInput::SetQualityMode(mode));
+            let expected = screen.show(seed, width, height);
+
+            let what = format!("{width}x{height} {mode:?} round {round}");
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                let (now_width, now_height, shown) =
+                    handle.framebuffer.snapshot_rgba().expect("framebuffer");
+                if (now_width, now_height) == (width, height) {
+                    // JPEG and 16-bit colours change it a little; a wrong picture is far off.
+                    let total: u64 = shown
+                        .iter()
+                        .zip(&expected)
+                        .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                        .sum();
+                    if total / u64::try_from(expected.len()).expect("length") < 20 {
+                        break;
+                    }
+                }
+                let event = tokio::time::timeout_at(deadline, handle.event_rx.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("wrong picture: {what}"));
+                if let Some(SessionEvent::Closed { reason, detail }) = event {
+                    panic!("{what}: session closed, {reason:?} {detail:?}");
+                }
+            }
+        }
+    }
+    srv.shutdown().await;
+}
+
+/// A server known by its certificate must not suddenly be accepted with another kind of key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_kind_of_identity_is_not_trusted_silently() {
+    let mut auth = AuthConfig::default();
+    auth.users
+        .push(UserAccount::new("admin", "s3cr3t!", Role::Admin));
+    let srv = RfbServer::start_with_backends(
+        ServerConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            auth,
+            rsa_bits: 1024,
+            ..ServerConfig::default()
+        },
+        Box::new(SyntheticCapturer::new(32, 32)),
+        Box::new(RecordingInputInjector::new()),
+        Arc::new(StaticApprover::allow()),
+    )
+    .await
+    .expect("start rfb-server");
+
+    // Trusts whatever it sees first.
+    let verifier = SecVerifier::default_tofu();
+    let config = |security| {
+        let mut cfg = SessionConfig::new(srv.local_addr.to_string());
+        cfg.username = Some("admin".to_owned());
+        cfg.password = Some(Zeroizing::new("s3cr3t!".to_owned()));
+        cfg.verifier = verifier.clone();
+        cfg.security_policy.explicit_order = Some(vec![security]);
+        cfg
+    };
+    for _ in 0..2 {
+        let handle = connect(config(SecurityTypeId::VeNCrypt)).await;
+        let handle = handle.expect("same certificate");
+        let _ = handle.input_tx.send(SessionInput::Disconnect);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle.task).await;
+    }
+    let err = connect(config(SecurityTypeId::Ra256)).await.err();
+    assert!(
+        matches!(err, Some(RfbError::DeviceIdentityChanged { .. })),
+        "{err:?}"
+    );
     srv.shutdown().await;
 }
 

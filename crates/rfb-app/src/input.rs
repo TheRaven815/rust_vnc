@@ -1262,4 +1262,171 @@ mod tests {
             }]
         );
     }
+
+    /// A key as the window system reports it.
+    fn event(
+        kb: &mut KeyboardState,
+        down: bool,
+        code: KeyCode,
+        logical: &Key,
+        text: Option<&str>,
+        modifiers: ModifiersState,
+    ) -> Vec<(bool, u32, Option<u32>)> {
+        let location = match code {
+            KeyCode::ControlLeft | KeyCode::ShiftLeft => KeyLocation::Left,
+            KeyCode::AltRight => KeyLocation::Right,
+            _ => KeyLocation::Standard,
+        };
+        kb.translate_parts(
+            down,
+            PhysicalKey::Code(code),
+            logical,
+            location,
+            text.filter(|_| down),
+            modifiers,
+        )
+        .iter()
+        .map(|k| (k.down, k.keysym, k.keycode))
+        .collect()
+    }
+
+    #[test]
+    fn tab_and_ctrl_c_arrive_as_keys_and_not_as_control_characters() {
+        let mut kb = KeyboardState::new();
+        let (none, ctrl) = (ModifiersState::empty(), ModifiersState::CONTROL);
+        let tab = Key::Named(WinitNamedKey::Tab);
+        let control = Key::Named(WinitNamedKey::Control);
+        let c = Key::Character("c".into());
+        let mut sent = Vec::new();
+        for (down, code, logical, text, modifiers) in [
+            (true, KeyCode::Tab, &tab, Some("\t"), none),
+            (false, KeyCode::Tab, &tab, None, none),
+            (true, KeyCode::ControlLeft, &control, None, none),
+            (true, KeyCode::KeyC, &c, Some("\u{3}"), ctrl),
+            (false, KeyCode::KeyC, &c, None, ctrl),
+            (false, KeyCode::ControlLeft, &control, None, ctrl),
+        ] {
+            sent.extend(event(&mut kb, down, code, logical, text, modifiers));
+        }
+        let c = u32::from(b'c');
+        assert_eq!(
+            sent,
+            [
+                (true, sym::TAB, Some(0x0F)),
+                (false, sym::TAB, Some(0x0F)),
+                (true, sym::CONTROL_L, Some(0x1D)),
+                (true, c, Some(0x2E)),
+                (false, c, Some(0x2E)),
+                (false, sym::CONTROL_L, Some(0x1D)),
+            ]
+        );
+        assert!(!kb.has_pressed_keys());
+    }
+
+    #[test]
+    fn turkish_q_and_f_layouts_send_the_letter_on_the_key() {
+        use KeyCode as K;
+        let q_layout = [
+            (K::BracketLeft, "ğ", "Ğ"),
+            (K::BracketRight, "ü", "Ü"),
+            (K::Semicolon, "ş", "Ş"),
+            (K::Quote, "i", "İ"),
+            (K::KeyI, "ı", "I"),
+            (K::Comma, "ö", "Ö"),
+            (K::Period, "ç", "Ç"),
+            (K::KeyQ, "q", "Q"),
+        ];
+        let f_layout = [
+            (K::KeyQ, "f", "F"),
+            (K::KeyE, "ğ", "Ğ"),
+            (K::KeyR, "ı", "I"),
+            (K::KeyS, "i", "İ"),
+            (K::KeyG, "ü", "Ü"),
+            (K::Semicolon, "y", "Y"),
+            (K::Quote, "ş", "Ş"),
+            (K::KeyX, "ö", "Ö"),
+            (K::KeyV, "ç", "Ç"),
+        ];
+        let mut kb = KeyboardState::new();
+        for (code, lower, upper) in q_layout.into_iter().chain(f_layout) {
+            for (text, modifiers) in [
+                (lower, ModifiersState::empty()),
+                (upper, ModifiersState::SHIFT),
+            ] {
+                let letter = text.chars().next().unwrap_or_default();
+                let keysym = char_to_keysym(letter).unwrap_or_default();
+                // The key code would become another letter on a computer with another layout.
+                let keycode = letter
+                    .is_ascii()
+                    .then(|| physical_key_to_xt_scancode(PhysicalKey::Code(code)))
+                    .flatten();
+                let logical = Key::Character(text.into());
+                let mut press = |down| event(&mut kb, down, code, &logical, Some(text), modifiers);
+                assert_eq!(press(true), [(true, keysym, keycode)], "{text}");
+                assert_eq!(press(false), [(false, keysym, keycode)], "{text}");
+            }
+        }
+        // Not the same key symbols: X11 has Latin-5 names for these, i and ı must not be mixed up.
+        let keysym = |letter| char_to_keysym(letter).unwrap_or_default();
+        assert_ne!(keysym('ı'), keysym('i'));
+        assert_ne!(keysym('İ'), keysym('I'));
+    }
+
+    /// Linux reports `AltGr` as a key of its own, without Ctrl.
+    #[test]
+    fn altgr_on_linux_stays_pressed_around_the_symbol() {
+        let mut kb = KeyboardState::new();
+        let altgr = Key::Named(WinitNamedKey::AltGraph);
+        let at = Key::Character("@".into());
+        let none = ModifiersState::empty();
+        let mut sent = Vec::new();
+        for (down, code, logical, text) in [
+            (true, KeyCode::AltRight, &altgr, None),
+            (true, KeyCode::KeyQ, &at, Some("@")),
+            (false, KeyCode::KeyQ, &at, None),
+            (false, KeyCode::AltRight, &altgr, None),
+        ] {
+            sent.extend(event(&mut kb, down, code, logical, text, none));
+        }
+        let symbols: Vec<_> = sent.iter().map(|(down, sym, _)| (*down, *sym)).collect();
+        assert_eq!(
+            symbols,
+            [
+                (true, sym::ISO_LEVEL3_SHIFT),
+                (true, u32::from(b'@')),
+                (false, u32::from(b'@')),
+                (false, sym::ISO_LEVEL3_SHIFT),
+            ]
+        );
+        assert!(!kb.has_pressed_keys());
+    }
+
+    #[test]
+    fn losing_focus_releases_held_keys_once() {
+        let mut kb = KeyboardState::new();
+        let control = Key::Named(WinitNamedKey::Control);
+        let g = Key::Character("ğ".into());
+        let ctrl = ModifiersState::CONTROL;
+        let held = [
+            event(&mut kb, true, KeyCode::ControlLeft, &control, None, ctrl),
+            event(&mut kb, true, KeyCode::BracketLeft, &g, None, ctrl),
+        ]
+        .concat();
+        assert!(held.iter().all(|(down, ..)| *down));
+        let mut released: Vec<_> = kb
+            .release_all()
+            .iter()
+            .map(|k| (!k.down, k.keysym, k.keycode))
+            .collect();
+        released.sort_unstable();
+        let mut expected = held;
+        expected.sort_unstable();
+        assert_eq!(released, expected);
+        // The real releases arrive later, when the window is active again.
+        for (code, logical) in [(KeyCode::BracketLeft, &g), (KeyCode::ControlLeft, &control)] {
+            let none = ModifiersState::empty();
+            assert_eq!(event(&mut kb, false, code, logical, None, none), []);
+        }
+        assert_eq!(kb.release_all(), []);
+    }
 }

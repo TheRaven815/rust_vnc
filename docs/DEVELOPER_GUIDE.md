@@ -31,6 +31,13 @@ cargo deny --locked check
 
 `rust-toolchain.toml` sets the Rust version for local builds, CI and releases. CI has one job each for Linux and Windows; macOS is not checked. The Linux job also runs `cargo deny` and checks that it still builds with `rust-version` from `Cargo.toml`, the lowest supported version.
 
+Tests against other VNC software (Linux only, skipped by default):
+```bash
+cargo test -p rfb-server --test interop -- --ignored     # TigerVNC, x11vnc, QEMU, noVNC
+cargo test -p rfb-app --test first_start -- --ignored    # first start in an empty home folder, with and without the sandbox
+```
+They bring their own virtual screens and do not touch your desktop. `.github/workflows/interop.yml` lists the packages they need. It runs them every Monday and can be started by hand.
+
 Optional live server interop test (skipped by default):
 ```bash
 VNC_TEST_HOST=192.0.2.10:5900 VNC_TEST_PASS=secret \

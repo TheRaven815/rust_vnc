@@ -741,4 +741,90 @@ mod tests {
         assert!(!dir.path().join("sub/up.bin").exists());
         Ok(())
     }
+
+    /// Whether the only reply is a refusal.
+    fn refused(replies: &[ServerMessage]) -> bool {
+        matches!(
+            replies,
+            [ServerMessage::FileTransfer {
+                op: FileTransferOp::FileHeader
+                    | FileTransferOp::FileAcceptHeader
+                    | FileTransferOp::CommandReturn,
+                size: FT_ERROR_SIZE,
+                ..
+            }]
+        )
+    }
+
+    #[test]
+    fn no_operation_leaves_the_shared_folder() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outside = dir.path().join("outside");
+        let root = dir.path().join("root");
+        fs::create_dir_all(root.join("sub"))?;
+        fs::create_dir_all(outside.join("empty"))?;
+        fs::write(outside.join("secret.txt"), "secret")?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("link"))?;
+
+        let mut ft = ServerFileTransfer::new(1, Some(root.clone()));
+        let absolute = outside.to_string_lossy().into_owned();
+        for folder in [
+            "/../outside",
+            "../outside",
+            "/sub/../../outside",
+            "\\..\\outside",
+            "/sub\\..\\..\\outside",
+            "/link",
+            &absolute,
+        ] {
+            let list = ft.handle_message(
+                FileTransferOp::DirContentRequest,
+                ft_param::R_DIR_CONTENT,
+                0,
+                folder.as_bytes(),
+            );
+            assert_eq!(list, [end_of_dir_msg()], "list {folder}");
+
+            let secret = format!("{folder}/secret.txt");
+            let get =
+                ft.handle_message(FileTransferOp::FileTransferRequest, 0, 0, secret.as_bytes());
+            assert!(refused(&get), "download {secret}: {get:?}");
+            assert!(!ft.has_active_download());
+
+            for name in ["secret.txt", "new.txt"] {
+                let path = format!("{folder}/{name}");
+                let put =
+                    ft.handle_message(FileTransferOp::FileTransferOffer, 0, 3, path.as_bytes());
+                assert!(refused(&put), "upload {path}: {put:?}");
+            }
+            for (command, name) in [
+                (ft_param::C_FILE_DELETE, "secret.txt"),
+                (ft_param::C_DIR_DELETE, "empty"),
+                (ft_param::C_DIR_CREATE, "new"),
+            ] {
+                let path = format!("{folder}/{name}");
+                let reply = ft.handle_message(FileTransferOp::Command, command, 0, path.as_bytes());
+                assert!(refused(&reply), "command {command} {path}: {reply:?}");
+            }
+        }
+
+        assert_eq!(fs::read_to_string(outside.join("secret.txt"))?, "secret");
+        let mut left: Vec<_> = fs::read_dir(&outside)?
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["empty", "secret.txt"]);
+        Ok(())
+    }
+
+    #[test]
+    fn parent_folders_are_refused_without_a_shared_folder_too() {
+        let mut ft = ServerFileTransfer::new(1, None);
+        for path in ["/tmp/../etc/passwd", "C:\\Users\\..\\Windows\\win.ini"] {
+            let get = ft.handle_message(FileTransferOp::FileTransferRequest, 0, 0, path.as_bytes());
+            assert!(refused(&get), "{path}: {get:?}");
+        }
+    }
 }

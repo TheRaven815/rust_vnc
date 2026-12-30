@@ -4371,6 +4371,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "tempfile",
  "time",
  "tokio",
  "tokio-util",
@@ -4379,6 +4380,7 @@ dependencies = [
  "webpki-roots",
  "wgpu",
  "winit",
+ "x11rb",
  "zeroize",
 ]
 

@@ -81,3 +81,7 @@ assets = [
     { source = "../../packaging/linux/rustvnc-mime.xml", dest = "/usr/share/mime/packages/rustvnc.xml", mode = "0644" },
     { source = "../../packaging/linux/io.github.rustvnc.Viewer.metainfo.xml", dest = "/usr/share/metainfo/io.github.rustvnc.Viewer.metainfo.xml", mode = "0644" },
 ]
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile.workspace = true
+x11rb = { version = "0.13.2", features = ["xtest"] }

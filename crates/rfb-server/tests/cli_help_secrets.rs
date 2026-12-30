@@ -1,4 +1,5 @@
-//! End-to-end CLI tests verifying that `--help` never leaks secret environment variables.
+//! End-to-end CLI tests verifying that `--help` never leaks secret environment variables,
+//! and that unsafe options do not start a server.
 
 use std::process::Command;
 
@@ -32,5 +33,25 @@ fn server_help_hides_password_and_broker_token_env_values() -> Result<(), Box<dy
         !broker_stdout.contains(tok_sentinel) && !broker_stderr.contains(tok_sentinel),
         "broker --help must not print RUSTVNC_BROKER_TOKEN value"
     );
+    Ok(())
+}
+
+#[test]
+fn server_does_not_start_with_unsafe_options() -> Result<(), Box<dyn std::error::Error>> {
+    for (options, message) in [
+        (&[][..], "no password set"),
+        (&["--username", "bob"], "needs a password"),
+        (&["--allow-none", "--role", "viewonyl"], "--role"),
+        (&["--allow-vnc-auth"], "requires a password"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rustvnc-server"))
+            .env_remove("RUSTVNC_SERVER_PASSWORD")
+            .args(["run", "--synthetic", "--bind", "127.0.0.1:0"])
+            .args(options)
+            .output()?;
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{options:?}");
+        assert!(error.contains(message), "{options:?}: {error}");
+    }
     Ok(())
 }

@@ -12,6 +12,18 @@
 | **QEMU VNC** | RFB 3.8 | `VeNCrypt` with X.509 (`tls-creds-x509`, not `tls-creds-anon`), `VncAuth`, `None` | `Tight`, `ZRLE`, `Hextile`, `Raw` | Supports `QEMU Extended Key (-258)`, `LED State (-261)`, `QEMU Audio (-259)` |
 | **Apple Screen Sharing** | RFB 3.8 | `ARD / DH (30)`, `VncAuth` | `ZRLE`, `Zlib`, `Hextile`, `Raw` | Pure-Rust DH + AES-128-ECB credential encryption |
 
+### Tested automatically
+
+`.github/workflows/interop.yml` connects RustVNC to this software every week and compares pictures, keys, mouse and clipboard on both sides:
+
+| Software | Version | Tested with |
+|---|---|---|
+| TigerVNC server | 1.13.1 | RustVNC viewer: `Raw`, `CopyRect`, `RRE`, `Hextile`, `ZRLE`, `Tight`, `VncAuth`, `X509None`, `X509Vnc`, `RA2`, `RA2ne`, `RA2_256`, `RA2ne_256`, resize, clipboard |
+| x11vnc | 0.9.16 | RustVNC viewer: the same encodings, `CoRRE` and `Zlib`, `VncAuth` |
+| QEMU | 8.2.2 | RustVNC viewer: `None`, `VncAuth`, X.509 with and without password, `Raw`, `Hextile`, `Zlib`, `ZRLE`, `Tight`, key codes |
+| TigerVNC viewer | 1.13.1 | RustVNC server |
+| noVNC | 1.3.0 | RustVNC server, in Google Chrome |
+
 ## RFB Protocol Feature Coverage
 
 ### Security Types
