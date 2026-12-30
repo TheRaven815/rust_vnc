@@ -1,9 +1,13 @@
+# Build with ./packaging/linux/build-flatpak.sh, which downloads the crates first:
+# Flatpak builds have no network access.
 id: io.github.rustvnc.Viewer
 runtime: org.freedesktop.Platform
-runtime-version: "24.08"
+runtime-version: "25.08"
 sdk: org.freedesktop.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
+  # libclang, for the PipeWire bindings
+  - org.freedesktop.Sdk.Extension.llvm21
 command: rustvnc
 finish-args:
   - --share=ipc
@@ -16,15 +20,27 @@ modules:
   - name: rustvnc
     buildsystem: simple
     build-options:
-      append-path: /usr/lib/sdk/rust-stable/bin
+      append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm21/bin
       env:
         CARGO_HOME: /run/build/rustvnc/cargo
+        LIBCLANG_PATH: /usr/lib/sdk/llvm21/lib
     build-commands:
-      - cargo build --release --offline -p rfb-app
+      - cargo build --release --offline --locked -p rfb-app
       - install -Dm755 target/release/rustvnc /app/bin/rustvnc
-      - install -Dm644 packaging/linux/rustvnc.desktop /app/share/applications/io.github.rustvnc.Viewer.desktop
+      - install -Dm644 packaging/linux/io.github.rustvnc.Viewer.desktop /app/share/applications/io.github.rustvnc.Viewer.desktop
       - install -Dm644 packaging/linux/rustvnc-mime.xml /app/share/mime/packages/io.github.rustvnc.Viewer.xml
       - install -Dm644 packaging/linux/io.github.rustvnc.Viewer.metainfo.xml /app/share/metainfo/io.github.rustvnc.Viewer.metainfo.xml
+      - install -Dm644 packaging/assets/rustvnc.png /app/share/icons/hicolor/512x512/apps/io.github.rustvnc.Viewer.png
     sources:
       - type: dir
         path: ../..
+        skip:
+          - .git
+          - dist
+          - target
+      - type: dir
+        path: ../../dist/flatpak/crates
+        dest: crates-io
+      - type: file
+        path: ../../dist/flatpak/config.toml
+        dest: cargo

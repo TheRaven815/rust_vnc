@@ -4,20 +4,18 @@ on:
   push:
     tags:
       - "v*"
+  # Builds the version in Cargo.toml from the selected branch.
   workflow_dispatch:
     inputs:
-      version:
-        description: "Release version without leading v (e.g. 0.1.0)"
-        required: true
-        default: "0.1.0"
       publish_release:
         description: "Publish GitHub Release"
         type: boolean
         required: false
         default: false
 
+# Only the job that publishes the release can write to the repository.
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -33,30 +31,36 @@ jobs:
       is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
       should_publish: ${{ steps.resolve.outputs.should_publish }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Resolve version and tag
         id: resolve
-        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSHED_TAG: ${{ github.ref_name }}
+          PUBLISH_INPUT: ${{ inputs.publish_release }}
         run: |
           set -euo pipefail
-          if [[ "${{ github.event_name }}" == "push" ]]; then
-            TAG="${{ github.ref_name }}"
-            VER="${TAG#v}"
+          # Cargo.toml is the only place that holds the version.
+          VER="$(./packaging/version.sh)"
+          if [[ ! "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid version '${VER}' in Cargo.toml (expected MAJOR.MINOR.PATCH)" >&2
+            exit 1
+          fi
+          TAG="v${VER}"
+
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            if [[ "${PUSHED_TAG}" != "${TAG}" ]]; then
+              echo "Tag ${PUSHED_TAG} does not match version ${VER} in Cargo.toml" >&2
+              exit 1
+            fi
+            SHOULD_PUBLISH="true"
+          elif [[ "${PUBLISH_INPUT}" == "true" ]]; then
             SHOULD_PUBLISH="true"
           else
-            VER="${{ inputs.version }}"
-            VER="${VER#v}"
-            TAG="v${VER}"
-            if [[ "${{ inputs.publish_release }}" == "true" ]]; then
-              SHOULD_PUBLISH="true"
-            else
-              SHOULD_PUBLISH="false"
-            fi
-          fi
-
-          MSI_VER="${VER%%[-+]*}"
-          if [[ ! "${MSI_VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Invalid semantic version '${VER}' (expected MAJOR.MINOR.PATCH)" >&2
-            exit 1
+            SHOULD_PUBLISH="false"
           fi
 
           if [[ "${VER}" == *-* ]]; then
@@ -68,60 +72,47 @@ jobs:
           {
             echo "tag=${TAG}"
             echo "version=${VER}"
-            echo "msi_version=${MSI_VER}"
+            echo "msi_version=${VER%%-*}"
             echo "is_prerelease=${IS_PRE}"
             echo "should_publish=${SHOULD_PUBLISH}"
           } >> "${GITHUB_OUTPUT}"
 
+  checks:
+    name: Checks
+    needs: meta
+    uses: ./.github/workflows/ci.yml
+
   build-windows:
     name: Build Windows x64 (EXE, Portable ZIP, MSI)
-    needs: meta
+    needs: [meta, checks]
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Sync workspace version with release tag
-        shell: pwsh
-        run: |
-          $ver = "${{ needs.meta.outputs.version }}"
-          $raw = [System.IO.File]::ReadAllText("Cargo.toml")
-          $updated = [regex]::Replace(
-            $raw,
-            '(?ms)(\[workspace\.package\][^\[]*?version\s*=\s*")[^"]+(")',
-            "`${1}$ver`${2}",
-            1
-          )
-          [System.IO.File]::WriteAllText("Cargo.toml", $updated, (New-Object System.Text.UTF8Encoding $false))
-
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build release binaries (rustvnc & rustvnc-server)
-        run: cargo build --release -p rfb-app -p rfb-server
+        run: cargo build --release --locked -p rfb-app -p rfb-server
 
-      - name: Optional Authenticode signing (binaries)
+      - name: Authenticode signing (binaries)
         shell: pwsh
         env:
           WIN_CERT_PFX_B64: ${{ secrets.WIN_CERT_PFX_B64 }}
           WIN_CERT_PASSWORD: ${{ secrets.WIN_CERT_PASSWORD }}
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:WIN_CERT_PFX_B64)) {
-            Write-Host "WIN_CERT_PFX_B64 not set; skipping Authenticode signing."
-            exit 0
-          }
-          [IO.File]::WriteAllBytes("cert.pfx", [Convert]::FromBase64String($env:WIN_CERT_PFX_B64))
-          try {
-            signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f cert.pfx /p $env:WIN_CERT_PASSWORD target/release/rustvnc.exe target/release/rustvnc-server.exe
-          } finally {
-            Remove-Item -Force -ErrorAction SilentlyContinue cert.pfx
-          }
+        run: ./packaging/windows/sign.ps1 target/release/rustvnc.exe, target/release/rustvnc-server.exe
 
       - name: Package Windows EXE, Portable ZIP, and WiX MSI
         shell: pwsh
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          MSI_VERSION: ${{ needs.meta.outputs.msi_version }}
         run: |
           $ErrorActionPreference = "Stop"
-          $tag = "${{ needs.meta.outputs.tag }}"
-          $msiVer = "${{ needs.meta.outputs.msi_version }}"
+          $tag = $env:TAG
+          $msiVer = $env:MSI_VERSION
 
           New-Item -ItemType Directory -Force -Path dist, staging, msi-work | Out-Null
 
@@ -143,114 +134,117 @@ jobs:
           # Keep the MSI output dir separate so WiX's .wixpdb debug symbols never enter dist/.
           Move-Item "msi-work/rustvnc-$tag-x64.msi" "dist/rustvnc-$tag-x64.msi" -Force
 
-      - name: Optional Authenticode signing (MSI)
+      - name: Authenticode signing (MSI)
         shell: pwsh
         env:
+          TAG: ${{ needs.meta.outputs.tag }}
           WIN_CERT_PFX_B64: ${{ secrets.WIN_CERT_PFX_B64 }}
           WIN_CERT_PASSWORD: ${{ secrets.WIN_CERT_PASSWORD }}
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:WIN_CERT_PFX_B64)) {
-            Write-Host "WIN_CERT_PFX_B64 not set; skipping MSI Authenticode signing."
-            exit 0
-          }
-          $tag = "${{ needs.meta.outputs.tag }}"
-          [IO.File]::WriteAllBytes("cert.pfx", [Convert]::FromBase64String($env:WIN_CERT_PFX_B64))
-          try {
-            signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f cert.pfx /p $env:WIN_CERT_PASSWORD "dist/rustvnc-$tag-x64.msi"
-          } finally {
-            Remove-Item -Force -ErrorAction SilentlyContinue cert.pfx
-          }
+        run: ./packaging/windows/sign.ps1 "dist/rustvnc-$env:TAG-x64.msi"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-windows
           path: dist/*
 
   build-linux:
     name: Build Linux x64 (Tarball)
-    needs: meta
+    needs: [meta, checks]
     runs-on: ubuntu-latest
+    # The programs need at least the glibc version they were built with (2.36 here). Older
+    # systems such as Ubuntu 22.04 have a PipeWire that is too old for the build.
+    container: debian:12
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Linux system build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            libclang-dev libpipewire-0.3-dev \
-            libdbus-1-dev \
-            libxkbcommon-dev \
-            libwayland-dev \
-            libx11-dev \
-            libxcb1-dev
+          ./packaging/linux/install-build-deps.sh
+          apt-get install -y --no-install-recommends ca-certificates curl
 
-      - name: Sync workspace version with release tag
-        run: |
-          python3 - "${{ needs.meta.outputs.version }}" <<'PY'
-          import re, sys
-          ver = sys.argv[1]
-          with open("Cargo.toml", "r", encoding="utf-8") as f:
-              raw = f.read()
-          updated = re.sub(
-              r'(\[workspace\.package\][^\[]*?version\s*=\s*")[^"]+(")',
-              rf'\g<1>{ver}\g<2>',
-              raw,
-              count=1,
-              flags=re.S,
-          )
-          with open("Cargo.toml", "w", encoding="utf-8", newline="\n") as f:
-              f.write(updated)
-          PY
-
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Build release binaries (rustvnc & rustvnc-server)
-        run: cargo build --release -p rfb-app -p rfb-server
-
-      - name: Package Linux binaries and tar.gz bundle
+      # The container has no rustup.
+      - name: Install Rust toolchain
+        env:
+          RUSTUP_VERSION: "1.29.0"
+          RUSTUP_SHA256: 4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10
         run: |
           set -euo pipefail
-          TAG="${{ needs.meta.outputs.tag }}"
+          curl -fsSL -o /tmp/rustup-init \
+            "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init"
+          echo "${RUSTUP_SHA256}  /tmp/rustup-init" | sha256sum -c -
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --no-modify-path --default-toolchain none
+          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.cargo/bin/rustup" toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build release binaries (rustvnc & rustvnc-server)
+        run: cargo build --release --locked -p rfb-app -p rfb-server
+
+      - name: Package Linux binaries and tar.gz bundle
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
           mkdir -p dist "staging/rustvnc-${TAG}-x86_64-linux"
 
           BUNDLE="staging/rustvnc-${TAG}-x86_64-linux"
           cp target/release/rustvnc target/release/rustvnc-server "${BUNDLE}/"
           chmod +x "${BUNDLE}/rustvnc" "${BUNDLE}/rustvnc-server"
-          cp packaging/linux/rustvnc.desktop packaging/linux/rustvnc-mime.xml packaging/linux/io.github.rustvnc.Viewer.metainfo.xml "${BUNDLE}/"
+          cp packaging/linux/io.github.rustvnc.Viewer.desktop packaging/linux/io.github.rustvnc.Viewer.metainfo.xml packaging/linux/rustvnc-mime.xml "${BUNDLE}/"
+          cp packaging/assets/rustvnc.png "${BUNDLE}/io.github.rustvnc.Viewer.png"
           cp README.md README.tr.md LICENSE-MIT LICENSE-APACHE "${BUNDLE}/"
           tar -czf "dist/rustvnc-${TAG}-x86_64-linux.tar.gz" -C staging "rustvnc-${TAG}-x86_64-linux"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-linux
           path: dist/*
 
-  publish-release:
-    name: Checksums, Manifest & Publish GitHub Release
+  bundle:
+    name: SBOM, Checksums & Manifest
     needs: [meta, build-windows, build-linux]
     runs-on: ubuntu-latest
     steps:
-      - name: Download Windows artifacts
-        uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: dist-windows
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
           path: release-assets
 
-      - name: Download Linux artifacts
-        uses: actions/download-artifact@v8
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
-          name: dist-linux
-          path: release-assets
+          tool: cargo-cyclonedx
 
-      - name: Generate SHA256SUMS.txt and update-manifest.json
+      # rfb-app depends on rfb-server, so its list covers both programs.
+      - name: Generate SBOM
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          TAG="${{ needs.meta.outputs.tag }}"
-          VER="${{ needs.meta.outputs.version }}"
-          REPO="${{ github.repository }}"
-          IS_PRE="${{ needs.meta.outputs.is_prerelease }}"
+          cargo fetch --locked
+          cargo cyclonedx --manifest-path crates/rfb-app/Cargo.toml --format json --target all --override-filename sbom
+          mv crates/rfb-app/sbom.json "release-assets/rustvnc-${TAG}-sbom.cdx.json"
+
+      - name: Generate SHA256SUMS.txt and update-manifest.json
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          VER: ${{ needs.meta.outputs.version }}
+          REPO: ${{ github.repository }}
+          IS_PRE: ${{ needs.meta.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
 
           (cd release-assets && LC_ALL=C sha256sum * > SHA256SUMS.txt)
 
@@ -303,14 +297,45 @@ jobs:
           cat release-assets/SHA256SUMS.txt
 
       - name: Upload combined release bundle
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rustvnc-release-${{ needs.meta.outputs.tag }}
           path: release-assets/*
 
+  publish-release:
+    name: Attest & Publish GitHub Release
+    needs: [meta, bundle]
+    if: ${{ needs.meta.outputs.should_publish == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rustvnc-release-${{ needs.meta.outputs.tag }}
+          path: release-assets
+
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release-assets/*
+
+      - name: Attest SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            release-assets/*.exe
+            release-assets/*.zip
+            release-assets/*.msi
+            release-assets/*.tar.gz
+          sbom-path: release-assets/rustvnc-${{ needs.meta.outputs.tag }}-sbom.cdx.json
+
       - name: Publish GitHub Release
-        if: ${{ needs.meta.outputs.should_publish == 'true' }}
         env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          IS_PRE: ${{ needs.meta.outputs.is_prerelease }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           DOWNLOAD_NOTES: |
@@ -320,16 +345,21 @@ jobs:
             - **Linux x64:** Extract the `.tar.gz` and run `./rustvnc` inside the extracted folder.
 
             The ZIP, MSI and Linux archive also include `rustvnc-server` for standalone use from the command line.
+
+            Check that a downloaded file was built by this repository: `gh attestation verify <file> --repo ${{ github.repository }}`
         run: |
           set -euo pipefail
-          TAG="${{ needs.meta.outputs.tag }}"
-          IS_PRE="${{ needs.meta.outputs.is_prerelease }}"
-
           if gh release view "${TAG}" --repo "${GH_REPO}" >/dev/null 2>&1; then
+            # Never replace the files of a published version with a build of other code.
+            RELEASED="$(gh api "repos/${GH_REPO}/commits/${TAG}" --jq .sha)"
+            if [[ "${RELEASED}" != "${GITHUB_SHA}" ]]; then
+              echo "${TAG} was already released from ${RELEASED}; raise the version in Cargo.toml" >&2
+              exit 1
+            fi
             echo "Release ${TAG} already exists; uploading/replacing assets..."
             gh release upload "${TAG}" --repo "${GH_REPO}" release-assets/* --clobber
           else
-            ARGS=(release create "${TAG}" --repo "${GH_REPO}" --title "RustVNC ${TAG}" --notes "${DOWNLOAD_NOTES}" --generate-notes)
+            ARGS=(release create "${TAG}" --repo "${GH_REPO}" --title "RustVNC ${TAG}" --notes "${DOWNLOAD_NOTES}" --generate-notes --target "${GITHUB_SHA}")
             if [[ "${IS_PRE}" == "true" ]]; then
               ARGS+=(--prerelease)
             fi

@@ -67,7 +67,8 @@ section = "net"
 priority = "optional"
 assets = [
     ["target/release/rustvnc", "usr/bin/rustvnc", "755"],
-    ["../../packaging/linux/rustvnc.desktop", "usr/share/applications/rustvnc.desktop", "644"],
+    ["../../packaging/linux/io.github.rustvnc.Viewer.desktop", "usr/share/applications/io.github.rustvnc.Viewer.desktop", "644"],
+    ["../../packaging/assets/rustvnc.png", "usr/share/icons/hicolor/512x512/apps/io.github.rustvnc.Viewer.png", "644"],
     ["../../packaging/linux/rustvnc-mime.xml", "usr/share/mime/packages/rustvnc.xml", "644"],
     ["../../packaging/linux/io.github.rustvnc.Viewer.metainfo.xml", "usr/share/metainfo/io.github.rustvnc.Viewer.metainfo.xml", "644"],
 ]
@@ -75,7 +76,8 @@ assets = [
 [package.metadata.generate-rpm]
 assets = [
     { source = "target/release/rustvnc", dest = "/usr/bin/rustvnc", mode = "0755" },
-    { source = "../../packaging/linux/rustvnc.desktop", dest = "/usr/share/applications/rustvnc.desktop", mode = "0644" },
+    { source = "../../packaging/linux/io.github.rustvnc.Viewer.desktop", dest = "/usr/share/applications/io.github.rustvnc.Viewer.desktop", mode = "0644" },
+    { source = "../../packaging/assets/rustvnc.png", dest = "/usr/share/icons/hicolor/512x512/apps/io.github.rustvnc.Viewer.png", mode = "0644" },
     { source = "../../packaging/linux/rustvnc-mime.xml", dest = "/usr/share/mime/packages/rustvnc.xml", mode = "0644" },
     { source = "../../packaging/linux/io.github.rustvnc.Viewer.metainfo.xml", dest = "/usr/share/metainfo/io.github.rustvnc.Viewer.metainfo.xml", mode = "0644" },
 ]

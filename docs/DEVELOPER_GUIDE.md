@@ -24,10 +24,12 @@ Default builds are **100% pure Rust** (no CMake, NASM, or OpenSSL required):
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo deny check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo deny --locked check
 ```
+
+`rust-toolchain.toml` sets the Rust version for local builds, CI and releases. CI also lints the workspace on macOS and checks that it still builds with `rust-version` from `Cargo.toml`, the lowest supported version.
 
 Optional live server interop test (skipped by default):
 ```bash
@@ -47,7 +49,7 @@ VNC_TEST_HOST=192.0.2.10:5900 VNC_TEST_PASS=secret \
    cargo +nightly fuzz run fuzz_rfb_decode -- -max_total_time=60 -rss_limit_mb=2048
    cargo +nightly fuzz run fuzz_rfb_config -- -max_total_time=60
    ```
-   Automated weekly via `.github/workflows/fuzz.yml`.
+   `.github/workflows/fuzz.yml` runs each target for ten minutes every Monday. If a target fails, the run keeps the input that caused it.
 
 ## Benchmarking & Profiling (`P7.3`)
 

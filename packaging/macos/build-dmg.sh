@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
-VERSION="${1:-0.1.0}"
+VERSION="$(./packaging/version.sh)"
 APP_NAME="RustVNC Viewer"
 BUNDLE="dist/${APP_NAME}.app"
 DMG="dist/rustvnc-${VERSION}-universal.dmg"
 
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
-cargo build --release -p rfb-app --target aarch64-apple-darwin
-cargo build --release -p rfb-app --target x86_64-apple-darwin
+cargo build --release --locked -p rfb-app --target aarch64-apple-darwin
+cargo build --release --locked -p rfb-app --target x86_64-apple-darwin
 
 rm -rf "${BUNDLE}" "${DMG}"
 mkdir -p "${BUNDLE}/Contents/MacOS" "${BUNDLE}/Contents/Resources"
@@ -18,7 +19,7 @@ lipo -create \
   target/x86_64-apple-darwin/release/rustvnc \
   -output "${BUNDLE}/Contents/MacOS/rustvnc"
 
-sed "s|<string>0.1.0</string>|<string>${VERSION}</string>|g" \
+sed "s|@VERSION@|${VERSION}|g" \
   packaging/macos/Info.plist > "${BUNDLE}/Contents/Info.plist"
 
 if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then

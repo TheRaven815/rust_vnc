@@ -149,8 +149,9 @@ enum Command {
     Gui,
     /// Open a `rustvnc://...` URI or `.vnc` file (wakes up existing running instance via IPC).
     Open {
-        /// `rustvnc://host:5900` URI or path to a `.vnc` file.
-        target: String,
+        /// `rustvnc://host:5900` URI or path to a `.vnc` file. The Linux menu entry starts the app
+        /// with no target, which opens the Address Book.
+        target: Option<String>,
     },
     /// Connect to a remote VNC server and open the GPU viewer window.
     Connect {
@@ -413,8 +414,12 @@ fn main() -> ExitCode {
 
     match cli.command.unwrap_or(Command::Gui) {
         Command::Info => run_info(&log_buf, &hardening_report),
-        Command::Gui => run_gui(LaunchOptions::default(), log_buf, hardening_report, console),
-        Command::Open { target } => run_open(&target, log_buf, hardening_report, console),
+        Command::Gui | Command::Open { target: None } => {
+            run_gui(LaunchOptions::default(), log_buf, hardening_report, console)
+        }
+        Command::Open {
+            target: Some(target),
+        } => run_open(&target, log_buf, hardening_report, console),
         Command::Connect {
             target,
             vnc_file,
@@ -1076,6 +1081,12 @@ fn run_gui(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_without_a_target_is_accepted_for_the_linux_menu_entry() {
+        let parsed = Cli::try_parse_from(["rustvnc", "open"]).map(|cli| cli.command);
+        assert!(matches!(parsed, Ok(Some(Command::Open { target: None }))));
+    }
 
     #[test]
     fn password_stdin_preserves_whitespace_and_rejects_empty_invalid_utf8_and_oversized() {

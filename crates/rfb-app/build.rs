@@ -28,23 +28,24 @@ fn main() {
         .join("packaging")
         .join("windows");
 
+    let Ok(out_dir) = std::env::var("OUT_DIR").map(PathBuf::from) else {
+        return;
+    };
+
     // 1. Embed DPI-aware / asInvoker Windows application manifest.
-    let manifest_path = win_pkg_dir.join("rustvnc.exe.manifest");
-    if let Ok(canonical) = std::fs::canonicalize(&manifest_path) {
-        let clean = strip_verbatim_prefix(&canonical);
+    let manifest_path = out_dir.join("rustvnc.exe.manifest");
+    if render_template(&win_pkg_dir.join("rustvnc.exe.manifest"), &manifest_path) {
+        let clean = strip_verbatim_prefix(&manifest_path);
         println!("cargo:rustc-link-arg-bin=rustvnc=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bin=rustvnc=/MANIFESTINPUT:{clean}");
     }
 
-    // 2. Compile and link Windows `.rc` resource (multi-size `.ico` + dynamic `VS_VERSION_INFO`).
-    let ico_path = win_pkg_dir.join("rustvnc.ico");
-    if ico_path.exists()
-        && let Ok(out_dir) = std::env::var("OUT_DIR")
+    // 2. Compile and link Windows `.rc` resource (multi-size `.ico` + `VS_VERSION_INFO`).
+    let gen_rc_path = out_dir.join("rustvnc_generated.rc");
+    if win_pkg_dir.join("rustvnc.ico").exists()
+        && render_template(&win_pkg_dir.join("rustvnc.rc"), &gen_rc_path)
     {
-        let out_dir_path = PathBuf::from(&out_dir);
-        let gen_rc_path = out_dir_path.join("rustvnc_generated.rc");
-        let res_path = out_dir_path.join("rustvnc.res");
-        let _ = std::fs::write(&gen_rc_path, render_windows_rc_source());
+        let res_path = out_dir.join("rustvnc.res");
         let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
         if let Some(rc_exe) = find_windows_rc(&target_arch) {
             let mut cmd = Command::new(&rc_exe);
@@ -89,44 +90,29 @@ fn main() {
     }
 }
 
-fn render_windows_rc_source() -> String {
-    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_owned());
-    let major = std::env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "0".to_owned());
-    let minor = std::env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "1".to_owned());
-    let patch = std::env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_else(|_| "0".to_owned());
-    format!(
-        r#"1 ICON "rustvnc.ico"
-
-1 VERSIONINFO
-FILEVERSION     {major},{minor},{patch},0
-PRODUCTVERSION  {major},{minor},{patch},0
-FILEFLAGSMASK   0x3FL
-FILEFLAGS       0x0L
-FILEOS          0x40004L
-FILETYPE        0x1L
-FILESUBTYPE     0x0L
-BEGIN
-    BLOCK "StringFileInfo"
-    BEGIN
-        BLOCK "040904B0"
-        BEGIN
-            VALUE "CompanyName",      "RustVNC Contributors\0"
-            VALUE "FileDescription",  "RustVNC Viewer - Pure-Rust VNC Client\0"
-            VALUE "FileVersion",      "{major}.{minor}.{patch}.0\0"
-            VALUE "InternalName",     "rustvnc\0"
-            VALUE "LegalCopyright",   "MIT OR Apache-2.0\0"
-            VALUE "OriginalFilename", "rustvnc.exe\0"
-            VALUE "ProductName",      "RustVNC Viewer\0"
-            VALUE "ProductVersion",   "{pkg_ver}\0"
-        END
-    END
-    BLOCK "VarFileInfo"
-    BEGIN
-        VALUE "Translation", 0x0409, 1200
-    END
-END
-"#
-    )
+/// Copies `template` to `output` with the package version filled in.
+fn render_template(template: &Path, output: &Path) -> bool {
+    let version = env!("CARGO_PKG_VERSION");
+    let quad = [
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH"),
+        "0",
+    ];
+    let rendered = std::fs::read_to_string(template).and_then(|text| {
+        let text = text
+            .replace("@VERSION_QUAD@", &quad.join("."))
+            .replace("@VERSION_COMMAS@", &quad.join(","))
+            .replace("@VERSION@", version);
+        std::fs::write(output, text)
+    });
+    if let Err(err) = &rendered {
+        println!(
+            "cargo:warning=could not prepare {}: {err}",
+            template.display()
+        );
+    }
+    rendered.is_ok()
 }
 
 fn strip_verbatim_prefix(path: &Path) -> String {

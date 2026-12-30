@@ -1,12 +1,18 @@
 name: Continuous Fuzzing
 
 on:
+  schedule:
+    # Mondays, 03:23 UTC
+    - cron: "23 3 * * 1"
   workflow_dispatch:
     inputs:
       duration_secs:
         description: "Max fuzz duration per target (seconds)"
         required: false
         default: "60"
+
+permissions:
+  contents: read
 
 jobs:
   fuzz:
@@ -21,17 +27,40 @@ jobs:
           - fuzz_rfb_config
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install nightly Rust toolchain
-        uses: dtolnay/rust-toolchain@nightly
+        run: rustup toolchain install nightly --profile minimal
 
       - name: Install cargo-fuzz
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-fuzz
 
+      # cargo-fuzz has no --locked option; this fails if fuzz/Cargo.lock is out of date.
+      - name: Check the lock file
+        run: cargo +nightly fetch --locked --manifest-path fuzz/Cargo.toml
+
       - name: Run ${{ matrix.target }}
+        env:
+          TARGET: ${{ matrix.target }}
+          # Weekly runs have no inputs and fuzz each target for ten minutes.
+          DURATION: ${{ inputs.duration_secs || '600' }}
         run: |
-          DURATION="${{ inputs.duration_secs || '60' }}"
-          cargo +nightly fuzz run "${{ matrix.target }}" -- -max_total_time="${DURATION}" -rss_limit_mb=2048
+          set -euo pipefail
+          if [[ ! "${DURATION}" =~ ^[1-9][0-9]{0,4}$ ]]; then
+            echo "Duration must be a whole number of seconds" >&2
+            exit 1
+          fi
+          # The prebuilt cargo-fuzz would otherwise build for musl, which has no sanitizer support.
+          cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "${TARGET}" -- -max_total_time="${DURATION}" -rss_limit_mb=2048
+
+      - name: Keep the input that caused the failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}-failure
+          path: fuzz/artifacts
+          if-no-files-found: ignore

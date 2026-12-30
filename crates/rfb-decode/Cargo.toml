@@ -19,7 +19,6 @@ h264 = []
 flate2.workspace = true
 rfb-core.workspace = true
 rfb-framebuffer.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 zune-jpeg.workspace = true
 
