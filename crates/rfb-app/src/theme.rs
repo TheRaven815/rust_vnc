@@ -466,6 +466,8 @@ pub struct StyledButton {
     fill: [egui::Color32; 3],
     border: [egui::Color32; 3],
     color: egui::Color32,
+    /// Fill and text while disabled; without it the button keeps its colors.
+    disabled: Option<(egui::Color32, egui::Color32)>,
     focus: egui::Color32,
 }
 
@@ -485,6 +487,7 @@ impl StyledButton {
             fill,
             border,
             color,
+            disabled: None,
             focus: palette.accent,
         }
     }
@@ -538,24 +541,21 @@ impl egui::Widget for StyledButton {
             } else {
                 usize::from(response.hovered())
             };
-            let fade = |color: egui::Color32| {
-                if enabled {
-                    color
-                } else {
-                    color.gamma_multiply(0.45)
-                }
+            // egui already fades everything in a disabled `Ui`, so nothing is faded here.
+            let (fill, border, color) = match self.disabled {
+                Some((fill, color)) if !enabled => (fill, fill, color),
+                _ => (self.fill[state], self.border[state], self.color),
             };
             let stroke = if response.has_focus() {
                 egui::Stroke::new(1.5, self.focus)
             } else {
-                egui::Stroke::new(1.0, fade(self.border[state]))
+                egui::Stroke::new(1.0, border)
             };
-            let color = fade(self.color);
             let painter = ui.painter();
             painter.rect(
                 rect,
                 f32::from(RADIUS),
-                fade(self.fill[state]),
+                fill,
                 stroke,
                 egui::StrokeKind::Inside,
             );
@@ -580,7 +580,10 @@ pub fn primary_button(palette: &AppPalette, text: impl Into<String>) -> StyledBu
         palette.accent_solid_hover,
         palette.accent_solid_active,
     ];
-    StyledButton::new(palette, text.into(), fill, fill, palette.on_accent)
+    let mut button = StyledButton::new(palette, text.into(), fill, fill, palette.on_accent);
+    // White on a faded accent color cannot be read, above all in the light theme.
+    button.disabled = Some((palette.control_active_bg, palette.text_primary));
+    button
 }
 
 /// Any other action.
