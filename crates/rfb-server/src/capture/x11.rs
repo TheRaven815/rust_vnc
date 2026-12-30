@@ -5,17 +5,23 @@
 #![allow(unsafe_code)]
 
 use std::ptr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rfb_core::Rect;
 use rfb_framebuffer::OutputPixelOrder;
 use x11rb::connection::Connection;
+use x11rb::protocol::randr::ConnectionExt as RandrExt;
 use x11rb::protocol::shm::{self, ConnectionExt as ShmExt};
 use x11rb::protocol::xproto::{ConnectionExt, ImageFormat, Visualtype};
 use x11rb::rust_connection::RustConnection;
 
-use crate::capture::{CaptureBackendKind, CapturedFrame, MonitorInfo, ScreenCapturer};
+use crate::capture::{
+    CaptureBackendKind, CapturedFrame, MonitorInfo, ScreenCapturer, SharedScreens,
+};
 use crate::encoder::{JpegTiles, TileDiffer};
 use crate::error::ServerError;
+use crate::input::ScreenArea;
 
 struct ShmSegment {
     seg_id: u32,
@@ -114,8 +120,12 @@ impl Drop for ShmSegment {
 pub struct X11Capturer {
     conn: RustConnection,
     root: u32,
-    width: u16,
-    height: u16,
+    root_size: (u16, u16),
+    monitors: Vec<MonitorInfo>,
+    monitors_read: Instant,
+    selected_monitor: Option<usize>,
+    /// The shared part of the root window.
+    area: ScreenArea,
     red_shift: u32,
     green_shift: u32,
     blue_shift: u32,
@@ -128,14 +138,92 @@ pub struct X11Capturer {
 impl std::fmt::Debug for X11Capturer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("X11Capturer")
-            .field("width", &self.width)
-            .field("height", &self.height)
+            .field("area", &self.area)
             .field("shm_available", &self.shm_available)
             .finish_non_exhaustive()
     }
 }
 
+/// Lists the monitors, the primary one first. Without `RandR` the whole screen counts as one.
+fn read_monitors(
+    conn: &RustConnection,
+    root: u32,
+    (width, height): (u16, u16),
+) -> Vec<MonitorInfo> {
+    let reply = conn
+        .randr_get_monitors(root, true)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok());
+    let mut found = reply.map_or_else(Vec::new, |reply| reply.monitors);
+    found.retain(|m| m.width > 0 && m.height > 0);
+    found.sort_by_key(|m| (!m.primary, m.x, m.y));
+    let mut monitors: Vec<MonitorInfo> = found
+        .iter()
+        .map(|m| {
+            let name = conn
+                .get_atom_name(m.name)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .map(|reply| String::from_utf8_lossy(&reply.name).into_owned());
+            MonitorInfo {
+                id: 0,
+                name: name.unwrap_or_default(),
+                x: m.x.into(),
+                y: m.y.into(),
+                width: m.width,
+                height: m.height,
+                primary: m.primary,
+            }
+        })
+        .collect();
+    if monitors.is_empty() {
+        monitors.push(MonitorInfo {
+            id: 0,
+            name: "X11-Root".to_owned(),
+            x: 0,
+            y: 0,
+            width,
+            height,
+            primary: true,
+        });
+    }
+    for (id, monitor) in (1..).zip(&mut monitors) {
+        monitor.id = id;
+    }
+    monitors
+}
+
+/// Lists the monitors of the active display without capturing it. Empty if there is none.
+pub fn list_monitors() -> Vec<MonitorInfo> {
+    let Ok((conn, screen_num)) = x11rb::connect(None) else {
+        return Vec::new();
+    };
+    conn.setup()
+        .roots
+        .get(screen_num)
+        .map_or_else(Vec::new, |screen| {
+            let size = (screen.width_in_pixels, screen.height_in_pixels);
+            read_monitors(&conn, screen.root, size)
+        })
+}
+
+/// The part of a `width x height` screen that `monitor` shows.
+fn visible_part(monitor: &MonitorInfo, (width, height): (u16, u16)) -> Option<Rect> {
+    let x = u16::try_from(monitor.x).ok()?;
+    let y = u16::try_from(monitor.y).ok()?;
+    let part = Rect::new(
+        x,
+        y,
+        monitor.width.min(width.saturating_sub(x)),
+        monitor.height.min(height.saturating_sub(y)),
+    );
+    (!part.is_empty()).then_some(part)
+}
+
 impl X11Capturer {
+    /// How soon a monitor that was added or moved is noticed.
+    const LAYOUT_CHECK: Duration = Duration::from_secs(1);
+
     /// Connects to the active X11 display (`$DISPLAY`) and queries root window geometry.
     pub fn new() -> Result<Self, ServerError> {
         let (conn, screen_num) = x11rb::connect(None).map_err(|err| {
@@ -167,10 +255,18 @@ impl X11Capturer {
         );
 
         Ok(Self {
+            monitors: read_monitors(&conn, root, (width, height)),
+            monitors_read: Instant::now(),
+            selected_monitor: None,
             conn,
             root,
-            width,
-            height,
+            root_size: (width, height),
+            area: ScreenArea {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
             red_shift,
             green_shift,
             blue_shift,
@@ -181,7 +277,8 @@ impl X11Capturer {
         })
     }
 
-    fn refresh_geometry(&mut self) -> Result<(u16, u16), ServerError> {
+    /// Finds the shared area again after the screen or its monitors changed.
+    fn refresh_geometry(&mut self) -> Result<ScreenArea, ServerError> {
         let geom = self
             .conn
             .get_geometry(self.root)
@@ -194,21 +291,58 @@ impl X11Capturer {
                 "X11 root window has zero size".to_owned(),
             ));
         }
-        if (w, h) != (self.width, self.height) {
-            self.width = w;
-            self.height = h;
+        if (w, h) != self.root_size || self.monitors_read.elapsed() >= Self::LAYOUT_CHECK {
+            self.root_size = (w, h);
+            self.monitors = read_monitors(&self.conn, self.root, self.root_size);
+            self.monitors_read = Instant::now();
+        }
+        let part = match self.selected_monitor {
+            None => Rect::new(0, 0, w, h),
+            // After it was unplugged only the primary one is shown, not everything.
+            Some(index) => self
+                .monitors
+                .get(index)
+                .or_else(|| self.monitors.first())
+                .and_then(|monitor| visible_part(monitor, self.root_size))
+                .ok_or_else(|| ServerError::Capture("the shared monitor is off".to_owned()))?,
+        };
+        let area = ScreenArea {
+            x: part.x.into(),
+            y: part.y.into(),
+            width: part.width,
+            height: part.height,
+        };
+        if area != self.area {
             self.differ.reset();
+        }
+        if (area.width, area.height) != (self.area.width, self.area.height) {
             if let Some(old) = self.shm.take() {
                 old.detach(&self.conn);
             }
             if self.shm_available {
-                self.shm = ShmSegment::create(&self.conn, w, h);
+                self.shm = ShmSegment::create(&self.conn, area.width, area.height);
             }
         }
-        Ok((w, h))
+        self.area = area;
+        Ok(area)
     }
 
-    fn capture_raw_rgba(&mut self, w: u16, h: u16) -> Result<(), ServerError> {
+    /// Where each monitor is when the whole screen is shared.
+    fn screens(&self) -> Arc<[Rect]> {
+        if self.selected_monitor.is_some() || self.monitors.len() < 2 {
+            return Arc::default();
+        }
+        self.monitors
+            .iter()
+            .filter_map(|monitor| visible_part(monitor, self.root_size))
+            .collect()
+    }
+
+    fn capture_raw_rgba(&mut self, area: ScreenArea) -> Result<(), ServerError> {
+        let (w, h) = (area.width, area.height);
+        // Positions on an X11 screen always fit.
+        let x = i16::try_from(area.x).unwrap_or(i16::MAX);
+        let y = i16::try_from(area.y).unwrap_or(i16::MAX);
         let pixel_count = usize::from(w) * usize::from(h);
         self.buf.clear();
         self.buf.reserve(pixel_count * 4);
@@ -220,8 +354,8 @@ impl X11Capturer {
                 .conn
                 .shm_get_image(
                     self.root,
-                    0,
-                    0,
+                    x,
+                    y,
                     w,
                     h,
                     !0u32,
@@ -244,7 +378,7 @@ impl X11Capturer {
 
         let reply = self
             .conn
-            .get_image(ImageFormat::Z_PIXMAP, self.root, 0, 0, w, h, !0u32)
+            .get_image(ImageFormat::Z_PIXMAP, self.root, x, y, w, h, !0u32)
             .map_err(|e| ServerError::Capture(format!("X11 GetImage send failed: {e}")))?
             .reply()
             .map_err(|e| ServerError::Capture(format!("X11 GetImage reply failed: {e}")))?;
@@ -274,7 +408,7 @@ impl ScreenCapturer for X11Capturer {
     }
 
     fn dimensions(&self) -> (u16, u16) {
-        (self.width, self.height)
+        (self.area.width, self.area.height)
     }
 
     fn pixel_order(&self) -> OutputPixelOrder {
@@ -282,29 +416,27 @@ impl ScreenCapturer for X11Capturer {
     }
 
     fn monitors(&self) -> Vec<MonitorInfo> {
-        vec![MonitorInfo {
-            id: 1,
-            name: "X11-Root".to_owned(),
-            x: 0,
-            y: 0,
-            width: self.width,
-            height: self.height,
-            primary: true,
-        }]
+        self.monitors.clone()
     }
 
-    fn select_monitor(&mut self, index: Option<usize>) -> Result<(), ServerError> {
-        if index.is_some_and(|i| i != 0) {
-            return Err(ServerError::Capture(
-                "only the root X11 desktop can be selected".to_owned(),
-            ));
-        }
+    fn select_screens(&mut self, screens: SharedScreens) -> Result<(), ServerError> {
+        self.selected_monitor = match screens {
+            SharedScreens::Default | SharedScreens::All => None,
+            SharedScreens::Monitor(index) if index < self.monitors.len() => Some(index),
+            SharedScreens::Monitor(index) => {
+                return Err(ServerError::Capture(format!(
+                    "monitor index {index} out of range ({} displays)",
+                    self.monitors.len()
+                )));
+            }
+        };
         Ok(())
     }
 
     fn capture_frame(&mut self, force_full: bool) -> Result<Option<CapturedFrame>, ServerError> {
-        let (w, h) = self.refresh_geometry()?;
-        self.capture_raw_rgba(w, h)?;
+        let area = self.refresh_geometry()?;
+        let (w, h) = (area.width, area.height);
+        self.capture_raw_rgba(area)?;
         let mut dirty_rects = self.differ.diff(w, h, &self.buf);
         if force_full {
             dirty_rects = vec![Rect::new(0, 0, w, h)];
@@ -315,7 +447,8 @@ impl ScreenCapturer for X11Capturer {
         Ok(Some(CapturedFrame {
             width: w,
             height: h,
-            origin: (0, 0),
+            origin: (area.x, area.y),
+            screens: self.screens(),
             order: OutputPixelOrder::Rgba8,
             pixels: self.buf.clone().into(),
             move_rects: Vec::new(),

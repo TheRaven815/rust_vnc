@@ -215,7 +215,7 @@ impl AppStore {
         Ok(store)
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, Connection>, ConfigError> {
+    pub(crate) fn lock(&self) -> Result<MutexGuard<'_, Connection>, ConfigError> {
         self.conn
             .lock()
             .map_err(|_| ConfigError::Secret("sqlite mutex poisoned".to_owned()))
@@ -272,6 +272,15 @@ impl AppStore {
                 width INTEGER NOT NULL,
                 height INTEGER NOT NULL,
                 maximized INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS connection_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                incoming INTEGER NOT NULL,
+                peer TEXT NOT NULL,
+                user TEXT,
+                security TEXT NOT NULL,
+                started_unix INTEGER NOT NULL,
+                ended_unix INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,

@@ -6,6 +6,7 @@
 pub mod credentials;
 pub mod diagnostics;
 pub mod error;
+pub mod history;
 pub mod registry;
 pub mod secrets;
 pub mod storage;
@@ -23,6 +24,7 @@ pub use diagnostics::{
     redact_sensitive_text, write_redacted_diagnostics_zip,
 };
 pub use error::ConfigError;
+pub use history::HistoryEntry;
 pub use registry::{
     ConfigEntry, ConfigKind, ConfigPriority, ConfigRegistry, ConfigValue, ParamSpec,
 };

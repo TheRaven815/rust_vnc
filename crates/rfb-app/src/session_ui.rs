@@ -98,10 +98,19 @@ pub fn render_session_view(
                 .inner_margin(egui::Margin::symmetric(8, 6)),
         );
     if let Some(reconnect) = &session.reconnect {
-        let seconds = reconnect.remaining_secs();
-        let text = match locale {
-            Locale::Tr => format!("Bağlantı koptu. {seconds} sn sonra yeniden denenecek."),
-            Locale::En => format!("Connection lost. Trying again in {seconds} s."),
+        let text = match (reconnect.remaining_secs(), locale) {
+            (Some(seconds), Locale::Tr) => {
+                format!("Bağlantı koptu. {seconds} sn sonra yeniden denenecek.")
+            }
+            (Some(seconds), Locale::En) => {
+                format!("Connection lost. Trying again in {seconds} s.")
+            }
+            (None, _) => t(
+                locale,
+                "Sunucu bağlantıyı kapattı. Uzun süredir işlem yapılmıyordu.",
+                "The server closed the connection after a long time without activity.",
+            )
+            .to_owned(),
         };
         banner.show(root_ui, |ui| {
             notice(ui, palette, Notice::Warning, &text, |ui| {

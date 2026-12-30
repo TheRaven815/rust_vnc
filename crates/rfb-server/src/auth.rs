@@ -28,6 +28,7 @@ use zeroize::Zeroizing;
 
 use crate::error::ServerError;
 use crate::limits::{AuthCheckOutcome, AuthRateLimiter, ClientKey, HandshakeTimeouts};
+use crate::password::Password;
 use crate::rbac::{AuthenticatedPrincipal, Role, UserAccount};
 
 /// Server-side authentication and transport encryption policy.
@@ -49,8 +50,9 @@ pub struct AuthConfig {
     /// Allow unauthenticated access: `None (1)` and `VeNCrypt` `X509None`. Default: `false`
     /// (dev/local tests only).
     pub allow_none: bool,
-    /// Optional VNC-only shared password (used by `X509Vnc`, `RA2Pass`, and `VncAuth`).
-    pub vnc_password: Option<Zeroizing<String>>,
+    /// Optional password for viewers without a user name. `X509Vnc` and `VncAuth` need its text;
+    /// with only a hash, `X509Plain` takes the place of `X509Vnc` and accepts any user name.
+    pub vnc_password: Option<Password>,
     /// Role assigned to viewers authenticating with `vnc_password` or `None`.
     pub default_role: Role,
     /// Registered username/password accounts (`VncAuthUser` model for `X509Plain` and `RA2UserPass`).
@@ -100,7 +102,7 @@ impl AuthConfig {
     /// Rejects a policy that would let viewers in without credentials by accident, or that
     /// offers no usable security type at all. Unauthenticated access needs [`Self::allow_none`].
     pub fn validate(&self) -> Result<(), ServerError> {
-        if self.vnc_password.as_ref().is_some_and(|pw| pw.is_empty()) {
+        if self.vnc_password.as_ref().is_some_and(Password::is_empty) {
             return Err(ServerError::Config("the VNC password is empty".to_owned()));
         }
         if let Some(user) = self.users.iter().find(|user| user.password.is_empty()) {
@@ -108,6 +110,14 @@ impl AuthConfig {
                 "user '{}' has an empty password",
                 user.username
             )));
+        }
+        if self.allow_unencrypted_vnc_auth
+            && self.vnc_password.is_some()
+            && self.des_password().is_none()
+        {
+            return Err(ServerError::Config(
+                "VncAuth needs the password itself, not its hash".to_owned(),
+            ));
         }
         if self.users.is_empty() && self.vnc_password.is_none() && !self.allow_none {
             return Err(ServerError::Config(
@@ -123,6 +133,16 @@ impl AuthConfig {
         Ok(())
     }
 
+    /// The shared password for the methods that calculate with its text.
+    fn des_password(&self) -> Option<&str> {
+        self.vnc_password.as_ref().and_then(Password::text)
+    }
+
+    /// Whether viewers without a user name log in with a password known only as a hash.
+    fn shares_hashed_password(&self) -> bool {
+        self.users.is_empty() && matches!(self.vnc_password, Some(Password::Hash(_)))
+    }
+
     /// Returns the ordered list of top-level RFB [`SecurityTypeId`]s offered to connecting clients.
     #[must_use]
     pub fn offered_security_types(&self) -> Vec<SecurityTypeId> {
@@ -136,7 +156,7 @@ impl AuthConfig {
         if self.enable_ra2 && (!self.users.is_empty() || self.vnc_password.is_some()) {
             out.push(SecurityTypeId::Ra2);
         }
-        if self.allow_unencrypted_vnc_auth && self.vnc_password.is_some() {
+        if self.allow_unencrypted_vnc_auth && self.des_password().is_some() {
             out.push(SecurityTypeId::VncAuth);
         }
         if self.allow_none {
@@ -151,17 +171,17 @@ impl AuthConfig {
     pub fn has_des_truncated_password(&self) -> bool {
         let des_enabled =
             (self.enable_vencrypt_tls && self.allow_x509_vnc) || self.allow_unencrypted_vnc_auth;
-        des_enabled && self.vnc_password.as_ref().is_some_and(|pw| pw.len() > 8)
+        des_enabled && self.des_password().is_some_and(|pw| pw.len() > 8)
     }
 
     /// Returns the ordered list of `VeNCrypt 0.2` subtypes offered when `VeNCrypt` is selected.
     #[must_use]
     pub fn offered_vencrypt_subtypes(&self) -> Vec<VeNCryptSubtype> {
         let mut out = Vec::new();
-        if !self.users.is_empty() {
+        if !self.users.is_empty() || self.shares_hashed_password() {
             out.push(VeNCryptSubtype::X509Plain);
         }
-        if self.allow_x509_vnc && self.vnc_password.is_some() {
+        if self.allow_x509_vnc && self.des_password().is_some() {
             out.push(VeNCryptSubtype::X509Vnc);
         }
         if self.allow_none {
@@ -181,7 +201,7 @@ impl AuthConfig {
         let mut matched: Option<AuthenticatedPrincipal> = None;
         for user in &self.users {
             let user_ok = ct_eq_bytes(user.username.as_bytes(), username.as_bytes());
-            let pass_ok = user.verify_password(password);
+            let pass_ok = user.password.verify(password);
             if user_ok && pass_ok && matched.is_none() {
                 matched = Some(AuthenticatedPrincipal {
                     username: user.username.clone(),
@@ -193,7 +213,8 @@ impl AuthConfig {
         matched
     }
 
-    /// Verifies a password-only login (`RA2Pass`) against `self.vnc_password`.
+    /// Verifies a password-only login (`RA2Pass`, or `X509Plain` with a hashed password) against
+    /// `self.vnc_password`.
     ///
     /// Disabled whenever username accounts (`self.users`) are configured so password-only
     /// RA2/RA256 logins can never bypass account authentication.
@@ -202,16 +223,31 @@ impl AuthConfig {
         if !self.users.is_empty() {
             return None;
         }
-        let expected = self.vnc_password.as_ref()?.as_bytes();
-        let given = candidate.as_bytes();
-        if expected.len() == given.len() && bool::from(expected.ct_eq(given)) {
-            return Some(AuthenticatedPrincipal {
+        self.vnc_password
+            .as_ref()?
+            .verify(candidate)
+            .then(|| AuthenticatedPrincipal {
                 username: "vnc-password".to_owned(),
                 role: self.default_role,
                 permissions: self.default_role.default_permissions(),
-            });
+            })
+    }
+
+    /// Verifies what a viewer entered. Without user accounts the name does not matter.
+    fn verify_login(&self, username: &str, password: &str) -> Option<AuthenticatedPrincipal> {
+        if self.users.is_empty() {
+            self.verify_vnc_password_plain(password)
+        } else {
+            self.verify_user_pass(username, password)
         }
-        None
+    }
+
+    fn has_hashes(&self) -> bool {
+        self.users
+            .iter()
+            .map(|user| &user.password)
+            .chain(&self.vnc_password)
+            .any(|password| matches!(password, Password::Hash(_)))
     }
 
     /// Verifies a DES `VncAuth` challenge/response pair.
@@ -221,7 +257,7 @@ impl AuthConfig {
         challenge: &[u8; 16],
         response: &[u8; 16],
     ) -> Option<AuthenticatedPrincipal> {
-        let pw = self.vnc_password.as_ref()?;
+        let pw = self.des_password()?;
         let expected = SecTypeVncAuth::compute_response(pw.as_bytes(), challenge);
         if bool::from(expected.ct_eq(response)) {
             Some(AuthenticatedPrincipal {
@@ -597,6 +633,31 @@ fn finish_credential_check(
     }
 }
 
+/// Checks a login and counts it for the limit of failed ones.
+async fn check_login(
+    auth: &AuthConfig,
+    auth_limiter: &AuthRateLimiter,
+    client_key: ClientKey,
+    (username, password): (&str, &Zeroizing<String>),
+) -> AuthCheckOutcome<AuthenticatedPrincipal> {
+    /// Hashing takes much memory and a while. One at a time keeps both within limits, and no
+    /// viewer can try more passwords than allowed by connecting several times at once.
+    static HASHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    if !auth.has_hashes() {
+        return auth_limiter.check_and_record(client_key, || auth.verify_login(username, password));
+    }
+    let _turn = HASHING.lock().await;
+    if auth_limiter.is_blocked(client_key) {
+        return AuthCheckOutcome::Blocked;
+    }
+    let (auth, username, password) = (auth.clone(), username.to_owned(), password.clone());
+    let principal = tokio::task::spawn_blocking(move || auth.verify_login(&username, &password))
+        .await
+        .unwrap_or_default();
+    auth_limiter.check_and_record(client_key, || principal)
+}
+
 async fn negotiate_server_vnc_auth(
     mut stream: BufferedStream,
     auth: &AuthConfig,
@@ -766,8 +827,7 @@ async fn negotiate_server_vencrypt(
             };
             let user = String::from_utf8_lossy(&ubytes);
             let pass = Zeroizing::new(String::from_utf8_lossy(&pbytes).into_owned());
-            let outcome =
-                auth_limiter.check_and_record(client_key, || auth.verify_user_pass(&user, &pass));
+            let outcome = check_login(auth, auth_limiter, client_key, (&user, &pass)).await;
             finish_credential_check(
                 stream,
                 "VeNCrypt / X509Plain (TLS 1.3)".to_owned(),
@@ -948,13 +1008,7 @@ async fn negotiate_server_ra2(
     let pass = Zeroizing::new(String::from_utf8_lossy(&pbytes).into_owned());
     let wrapped = BufferedStream::new(BoxedStream::new(eax, "ra2-server-aes-eax"));
 
-    let outcome = auth_limiter.check_and_record(client_key, || {
-        if subtype == RA2_SUBTYPE_USER_PASS {
-            auth.verify_user_pass(&user, &pass)
-        } else {
-            auth.verify_vnc_password_plain(&pass)
-        }
-    });
+    let outcome = check_login(auth, auth_limiter, client_key, (&user, &pass)).await;
     let detail = match variant {
         Ra2Variant::Ra256 => "RA256 (AES-256-EAX)".to_owned(),
         Ra2Variant::Ra2 => "RA2 (AES-128-EAX)".to_owned(),
@@ -991,14 +1045,29 @@ mod tests {
     #[test]
     fn credentials_must_be_usable() {
         let mut auth = AuthConfig {
-            vnc_password: Some(Zeroizing::new(String::new())),
+            vnc_password: Some("".into()),
             ..AuthConfig::default()
         };
         assert!(auth.validate().is_err(), "empty shared password");
 
-        auth.vnc_password = Some(Zeroizing::new("pw".to_owned()));
+        auth.vnc_password = Some("pw".into());
         assert!(auth.validate().is_ok());
         assert_eq!(auth.offered_vencrypt_subtypes(), [VeNCryptSubtype::X509Vnc]);
+
+        // A hash rules out the methods that calculate with the password.
+        auth.vnc_password = Password::hash("pw").ok();
+        assert!(auth.validate().is_ok());
+        assert_eq!(
+            auth.offered_vencrypt_subtypes(),
+            [VeNCryptSubtype::X509Plain]
+        );
+        assert!(!auth.has_des_truncated_password());
+        assert!(auth.verify_login("anyone", "pw").is_some());
+        assert!(auth.verify_login("anyone", "PW").is_none());
+        auth.allow_unencrypted_vnc_auth = true;
+        assert!(auth.validate().is_err(), "VncAuth with a hash");
+        auth.allow_unencrypted_vnc_auth = false;
+        auth.vnc_password = Some("pw".into());
 
         auth.users.push(UserAccount::new("bob", "", Role::Standard));
         assert!(auth.validate().is_err(), "empty user password");
@@ -1034,7 +1103,7 @@ mod tests {
 
         // Enabling VncAuth alone with vnc_password must NOT offer X509Vnc or password-only RA2.
         auth.allow_unencrypted_vnc_auth = true;
-        auth.vnc_password = Some(Zeroizing::new("long-secret-password".to_owned()));
+        auth.vnc_password = Some("long-secret-password".into());
         assert_eq!(
             auth.offered_vencrypt_subtypes(),
             [VeNCryptSubtype::X509Plain]

@@ -9,13 +9,16 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
-use rfb_transport::{BoxedStream, ServerAnnouncement, TcpConfig, configure_socket};
+use rfb_core::branding;
+use rfb_transport::{
+    BoxedStream, ServerAnnouncement, TcpConfig, configure_socket, connect_tcp, parse_target,
+};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{AuthConfig, ServerIdentity};
-use crate::capture::{ScreenCapturer, create_default_capturer};
+use crate::capture::{ScreenCapturer, SharedScreens, create_default_capturer};
 use crate::connection::{
     ConnectionContext, CursorUpdate, FrameUpdate, ServerEvent, SidebandEvent, run_server_connection,
 };
@@ -46,8 +49,11 @@ pub struct ServerConfig {
     pub disconnect_others_on_non_shared: bool,
     /// Target screen capture polling interval (default ~33 ms / ~30 FPS, 16 ms for 60 FPS).
     pub capture_interval: Duration,
-    /// Optional 0-based display index to share (default `None` = primary/platform default).
-    pub monitor_index: Option<usize>,
+    /// Which monitors viewers see.
+    pub screens: SharedScreens,
+    /// Disconnects a viewer that does nothing for this long (default `None`). Viewers that may
+    /// only watch are not affected.
+    pub idle_timeout: Option<Duration>,
     /// Server authentication & transport encryption policy (`VeNCrypt` TLS 1.3 + RA256 default).
     pub auth: AuthConfig,
     /// Privacy Mode settings (physical monitor blanking + local input lock).
@@ -92,7 +98,8 @@ impl Default for ServerConfig {
             max_viewers: 4,
             disconnect_others_on_non_shared: true,
             capture_interval: Duration::from_millis(25),
-            monitor_index: None,
+            screens: SharedScreens::Default,
+            idle_timeout: None,
             auth: AuthConfig::default(),
             privacy: PrivacyConfig::default(),
             rsa_bits: 2048,
@@ -125,6 +132,8 @@ pub struct ServerHandle {
     pub cancel: CancellationToken,
     /// Background listener task handle.
     pub task: tokio::task::JoinHandle<()>,
+    server: Arc<ServerRuntime>,
+    tokio: tokio::runtime::Handle,
 }
 
 impl std::fmt::Debug for ServerHandle {
@@ -141,6 +150,37 @@ impl std::fmt::Debug for ServerHandle {
 }
 
 impl ServerHandle {
+    /// Connects to a viewer that waits for servers (reverse connection), e.g. because this
+    /// computer cannot be reached from outside. `target` is `host` or `host:port`.
+    ///
+    /// The viewer still has to log in, but is not subject to the host's approval, because the
+    /// host started the connection. Failures arrive as [`ServerEvent::ReverseFailed`].
+    pub fn connect_to_viewer(&self, target: &str) {
+        let (server, target) = (Arc::clone(&self.server), target.trim().to_owned());
+        self.tokio.spawn(async move {
+            let connecting = async {
+                let (host, port) = parse_target(&target, branding::DEFAULT_REVERSE_PORT)?;
+                connect_tcp(&host, port, &TcpConfig::default()).await
+            };
+            let result = tokio::select! {
+                () = server.cancel.cancelled() => return,
+                result = connecting => result.map_err(|err| err.to_string()),
+            };
+            let result = result.and_then(|(stream, peer)| {
+                server
+                    .spawn_connection(stream, peer, Origin::Host)
+                    .then_some(())
+                    .ok_or_else(|| "too many connections are being opened".to_owned())
+            });
+            if let Err(reason) = result {
+                report(
+                    &server.events_tx,
+                    ServerEvent::ReverseFailed { target, reason },
+                );
+            }
+        });
+    }
+
     /// Gracefully stops the server, releases Privacy Mode, and waits for the listener task.
     pub async fn shutdown(mut self) {
         self.cancel.cancel();
@@ -153,6 +193,14 @@ impl Drop for ServerHandle {
     fn drop(&mut self) {
         self.cancel.cancel();
     }
+}
+
+/// Who opened a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Viewer,
+    /// The host, to a waiting viewer.
+    Host,
 }
 
 struct ServerRuntime {
@@ -174,7 +222,13 @@ struct ServerRuntime {
 }
 
 impl ServerRuntime {
-    fn spawn_connection(self: &Arc<Self>, stream: BoxedStream, peer_addr: SocketAddr) {
+    /// Returns `false` if too many connections are waiting for a login.
+    fn spawn_connection(
+        self: &Arc<Self>,
+        stream: BoxedStream,
+        peer_addr: SocketAddr,
+        origin: Origin,
+    ) -> bool {
         let peer_label = peer_addr.to_string();
         let client_key = ClientKey::from_peer(peer_addr);
 
@@ -182,7 +236,7 @@ impl ServerRuntime {
         // synchronously before spawning any task, log line, or event.
         let Some(pending_guard) = self.pending_limiter.try_acquire(client_key) else {
             drop(stream);
-            return;
+            return false;
         };
 
         // Fast-path check before starting a handshake when the server is already at viewer capacity.
@@ -197,7 +251,7 @@ impl ServerRuntime {
                     reason: format!("maximum viewer limit ({}) reached", self.config.max_viewers),
                 },
             );
-            return;
+            return true;
         }
 
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
@@ -209,13 +263,17 @@ impl ServerRuntime {
                 desktop_name: rt.config.desktop_name.clone(),
                 auth: Arc::new(rt.config.auth.clone()),
                 identity: Arc::clone(&rt.identity),
-                approver: Arc::clone(&rt.approver),
+                approver: match origin {
+                    Origin::Viewer => Arc::clone(&rt.approver),
+                    Origin::Host => Arc::new(StaticApprover::allow()),
+                },
                 input: Arc::clone(&rt.input),
                 host_clipboard: rt.host_clipboard.clone(),
                 frame_rx: rt.frame_rx.clone(),
                 cursor_rx: rt.cursor_rx.clone(),
                 sideband_tx: rt.sideband_tx.clone(),
                 disconnect_others_on_non_shared: rt.config.disconnect_others_on_non_shared,
+                idle_timeout: rt.config.idle_timeout,
                 server_cancel: rt.cancel.clone(),
                 handshake_timeouts: HandshakeTimeouts {
                     banner: rt.config.banner_timeout,
@@ -283,6 +341,7 @@ impl ServerRuntime {
             };
             report(&rt.events_tx, event);
         });
+        true
     }
 }
 
@@ -306,6 +365,9 @@ fn report(events_tx: &mpsc::Sender<ServerEvent>, event: ServerEvent) {
         }
         ServerEvent::ViewerRejected { peer, reason } => {
             tracing::warn!(target: "RfbServer", %peer, %reason, "Viewer rejected");
+        }
+        ServerEvent::ReverseFailed { target, reason } => {
+            tracing::warn!(target: "RfbServer", viewer = %target, %reason, "Could not connect to a waiting viewer");
         }
         ServerEvent::PrivacyIncomplete { reason } => {
             tracing::warn!(target: "RfbServer", %reason, "Privacy Mode is incomplete");
@@ -505,8 +567,8 @@ impl RfbServer {
         .map_err(|err| ServerError::Tls(err.to_string()))??;
         let identity = Arc::new(identity);
 
-        if config.monitor_index.is_some() {
-            capturer.select_monitor(config.monitor_index)?;
+        if config.screens != SharedScreens::Default {
+            capturer.select_screens(config.screens)?;
         }
 
         // Capture initial frame so `ServerInit` always has valid geometry.
@@ -576,7 +638,7 @@ impl RfbServer {
         });
 
         let announcement = announce(&runtime.config, local_addr);
-        let task = spawn_accept_loop(listener, runtime, announcement, cancel.clone());
+        let task = spawn_accept_loop(listener, Arc::clone(&runtime), announcement, cancel.clone());
 
         tracing::info!(
             target: "RfbServer",
@@ -593,6 +655,8 @@ impl RfbServer {
             events_rx,
             cancel,
             task,
+            server: runtime,
+            tokio: tokio::runtime::Handle::current(),
         })
     }
 }
@@ -635,6 +699,7 @@ fn spawn_accept_loop(
                             runtime.spawn_connection(
                                 BoxedStream::new(tcp, "tcp-inbound"),
                                 peer,
+                                Origin::Viewer,
                             );
                         }
                         Err(err) => {

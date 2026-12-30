@@ -38,7 +38,7 @@ use crate::i18n::t;
 use crate::input::{KeyboardState, ScrollAccumulator};
 use crate::launch::{ExternalOptions, LaunchOptions};
 use crate::recorder::RecorderConfig;
-use crate::session_state::{MonitorSelection, SessionTab};
+use crate::session_state::{MonitorSelection, SessionTab, unix_now};
 
 /// New connection handles transferred into an existing [`SessionTab`] upon reconnect/redirect.
 pub(super) struct SessionReplacement {
@@ -96,6 +96,8 @@ pub(super) fn apply_replaced_session_fields(
     tab.status_note = None;
     tab.session_password = replacement.session_pw;
     tab.connected_at = Instant::now();
+    tab.started_unix = Some(unix_now());
+    tab.last_input = Instant::now();
     tab.thumbnail_saved = false;
     tab.remote_cursor_pos = None;
     tab.server_cursor_pos = None;
@@ -821,6 +823,7 @@ impl ViewerApp {
         if let Some(existing_id) = replace_session_id
             && let Some(tab) = self.sessions.iter_mut().find(|s| s.id == existing_id)
         {
+            let ended = tab.take_history();
             let _ = apply_replaced_session_fields(
                 tab,
                 &opts,
@@ -839,6 +842,7 @@ impl ViewerApp {
                     fb_tex.generation = 0;
                 }
             }
+            self.add_history(ended);
             self.sync_clipboard_for_focused_session();
             self.request_redraw_all();
             return;
@@ -909,6 +913,8 @@ impl ViewerApp {
             pending_redirect: None,
             thumbnail_saved: false,
             connected_at: Instant::now(),
+            started_unix: Some(unix_now()),
+            last_input: Instant::now(),
             detached_window: None,
         };
 
@@ -938,6 +944,7 @@ impl ViewerApp {
             s.release_input();
             let _ = s.input_tx.send(SessionInput::Disconnect);
             s.cancel.cancel();
+            self.add_history(s.take_history());
 
             // Close any detached or MultiSurface OS windows owned by this session
             let to_remove: Vec<WindowId> = self

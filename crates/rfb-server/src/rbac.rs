@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot};
-use zeroize::Zeroizing;
+
+use crate::password::Password;
 
 /// `RealVNC`-style server user role (`Admin`, `Standard`, `ViewOnly`, `InputOnly`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -126,8 +126,8 @@ impl Default for ClientPermissions {
 pub struct UserAccount {
     /// Login username (matched case-insensitively on Windows-style logins, exact UTF-8 otherwise).
     pub username: String,
-    /// Zeroized plaintext or secret password compared in constant time.
-    pub password: Zeroizing<String>,
+    /// Password of the account.
+    pub password: Password,
     /// Assigned high-level role.
     pub role: Role,
     /// Optional fine-grained permission override; defaults to `role.default_permissions()`.
@@ -138,7 +138,7 @@ impl fmt::Debug for UserAccount {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UserAccount")
             .field("username", &self.username)
-            .field("password", &"[REDACTED]")
+            .field("password", &self.password)
             .field("role", &self.role)
             .field("permissions", &self.permissions)
             .finish()
@@ -148,24 +148,13 @@ impl fmt::Debug for UserAccount {
 impl UserAccount {
     /// Creates a new user account with the default permissions for `role`.
     #[must_use]
-    pub fn new(username: impl Into<String>, password: impl Into<String>, role: Role) -> Self {
+    pub fn new(username: impl Into<String>, password: impl Into<Password>, role: Role) -> Self {
         Self {
             username: username.into(),
-            password: Zeroizing::new(password.into()),
+            password: password.into(),
             role,
             permissions: role.default_permissions(),
         }
-    }
-
-    /// Constant-time password verification.
-    #[must_use]
-    pub fn verify_password(&self, candidate: &str) -> bool {
-        let expected = self.password.as_bytes();
-        let given = candidate.as_bytes();
-        if expected.len() != given.len() {
-            return false;
-        }
-        bool::from(expected.ct_eq(given))
     }
 }
 

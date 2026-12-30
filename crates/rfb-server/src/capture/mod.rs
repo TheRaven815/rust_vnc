@@ -5,7 +5,10 @@
 //! - **macOS:** the `screencapture` tool
 //! - **Synthetic:** Deterministic offscreen test capturer for CI & headless benchmarks
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod combined;
+#[cfg(any(windows, test))]
 mod pool;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod unix;
@@ -18,6 +21,7 @@ use std::sync::Arc;
 
 use rfb_core::Rect;
 use rfb_framebuffer::OutputPixelOrder;
+use serde::{Deserialize, Serialize};
 
 use crate::encoder::{JpegTiles, MoveRect, TileDiffer};
 use crate::error::ServerError;
@@ -38,6 +42,35 @@ pub enum CaptureBackendKind {
     MacOsScreencapture,
     /// Deterministic in-memory test framebuffer.
     Synthetic,
+}
+
+/// Which part of the desktop viewers see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SharedScreens {
+    /// The primary monitor on Windows, everything on X11 and the monitor picked in the system
+    /// dialog on Wayland.
+    #[default]
+    Default,
+    /// One monitor, by its position in [`list_monitors`].
+    Monitor(usize),
+    /// All monitors side by side.
+    All,
+}
+
+impl std::str::FromStr for SharedScreens {
+    type Err = String;
+
+    /// Reads `default`, `all` or the number of a monitor.
+    fn from_str(raw: &str) -> Result<Self, String> {
+        match raw {
+            "default" => Ok(Self::Default),
+            "all" => Ok(Self::All),
+            _ => raw
+                .parse()
+                .map(Self::Monitor)
+                .map_err(|_| "expected default, all or the number of a monitor".to_owned()),
+        }
+    }
 }
 
 /// Physical or virtual monitor descriptor mapped to RFB `ExtendedDesktopSize` (`Screen`).
@@ -83,6 +116,8 @@ pub struct CapturedFrame {
     pub height: u16,
     /// Position of the top-left pixel on the host's virtual desktop.
     pub origin: (i32, i32),
+    /// Where each monitor is in this frame. Empty if it shows only one.
+    pub screens: Arc<[Rect]>,
     /// Byte order of `pixels` (`Bgra8` on Windows DXGI/GDI, `Rgba8` on synthetic).
     pub order: OutputPixelOrder,
     /// Tightly-packed 32-bit pixels (`width * height * 4` bytes, row-major).
@@ -132,9 +167,8 @@ pub trait ScreenCapturer: Send {
     /// Returns the enumerated list of attached displays (`MonitorSelect` / `ExtendedDesktopSize`).
     fn monitors(&self) -> Vec<MonitorInfo>;
 
-    /// Selects a single monitor by index (`Some(idx)`) or the platform default (`None`):
-    /// the primary monitor on Windows, the whole screen elsewhere.
-    fn select_monitor(&mut self, index: Option<usize>) -> Result<(), ServerError>;
+    /// Chooses what the next frames show.
+    fn select_screens(&mut self, screens: SharedScreens) -> Result<(), ServerError>;
 
     /// Captures the latest screen state. Returns `Ok(None)` when no pixels changed since the
     /// previous capture; returns `Ok(Some(frame))` when new damage or moves are available.
@@ -152,6 +186,27 @@ pub trait ScreenCapturer: Send {
 pub fn prepare_process() {
     #[cfg(windows)]
     windows::enable_dpi_awareness();
+}
+
+/// Lists the monitors that can be shared on their own, the primary one first. Empty where the
+/// system asks the user instead (Wayland) or without a screen.
+#[must_use]
+pub fn list_monitors() -> Vec<MonitorInfo> {
+    #[cfg(windows)]
+    {
+        windows::enumerate_windows_monitors()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if crate::wayland::is_session() {
+            return Vec::new();
+        }
+        x11::list_monitors()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        Vec::new()
+    }
 }
 
 /// Creates the best available platform [`ScreenCapturer`] for the current OS.
@@ -263,7 +318,7 @@ impl ScreenCapturer for SyntheticCapturer {
         }]
     }
 
-    fn select_monitor(&mut self, _index: Option<usize>) -> Result<(), ServerError> {
+    fn select_screens(&mut self, _screens: SharedScreens) -> Result<(), ServerError> {
         Ok(())
     }
 
@@ -293,6 +348,7 @@ impl ScreenCapturer for SyntheticCapturer {
             width: self.width,
             height: self.height,
             origin: (0, 0),
+            screens: Arc::default(),
             order: OutputPixelOrder::Rgba8,
             pixels: self.pixels.clone().into(),
             move_rects: Vec::new(),

@@ -385,6 +385,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                 connection_gen,
                 event,
             } => {
+                let mut ended = None;
                 if let Some(s) = self
                     .sessions
                     .iter_mut()
@@ -559,14 +560,9 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                                 reason,
                                 CloseReason::NetworkError | CloseReason::RemoteDisconnect
                             ) {
-                                let delay = ReconnectState::backoff_secs(1);
-                                s.reconnect = Some(ReconnectState {
-                                    attempt: 1,
-                                    next_attempt_at: Instant::now() + Duration::from_secs(delay),
-                                    delay_secs: delay,
-                                    options: LaunchOptions::from_session(s),
-                                });
+                                s.reconnect = Some(ReconnectState::after_close(s, reason));
                             }
+                            ended = s.take_history();
                         }
                         SessionEvent::ServerRedirect {
                             host,
@@ -584,6 +580,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                         | SessionEvent::ServerCutText(_) => {}
                     }
                 }
+                self.add_history(ended);
             }
         }
         self.request_redraw_all();
@@ -597,6 +594,8 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
         }
         self.poll_periodic_tasks();
         if self.inbound_server.poll() {
+            let ended = self.inbound_server.take_finished();
+            self.add_history(ended);
             self.request_redraw_all();
         }
         if let Some(ref mut tray) = self.tray {
@@ -619,9 +618,9 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                     }
                     TrayAction::ToggleInboundServer => {
                         if self.inbound_server.is_running() || self.inbound_server.is_starting() {
-                            self.inbound_server.stop(&self.rt_handle);
+                            self.stop_inbound_server();
                         } else {
-                            self.inbound_server.start(&self.rt_handle);
+                            self.start_inbound_server();
                         }
                         self.request_redraw_all();
                     }
@@ -646,7 +645,9 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
             )
             || self.inbound_server.pending_approval_count() > 0
             || self.sessions.iter().any(|s| {
-                s.reconnect.is_some()
+                s.reconnect
+                    .as_ref()
+                    .is_some_and(|r| r.next_attempt_at.is_some())
                     || s.recorder.is_some()
                     || s.bell_flash_active()
                     || s.annotation.is_active()
@@ -975,7 +976,7 @@ impl ViewerApp {
 
             // Check auto-reconnect backoff deadline
             if let Some(ref mut recon) = s.reconnect
-                && now >= recon.next_attempt_at
+                && recon.next_attempt_at.is_some_and(|next| now >= next)
                 && !self
                     .connecting
                     .iter()
@@ -987,7 +988,7 @@ impl ViewerApp {
                 };
                 recon.attempt = recon.attempt.saturating_add(1);
                 recon.delay_secs = ReconnectState::backoff_secs(recon.attempt);
-                recon.next_attempt_at = now + Duration::from_secs(recon.delay_secs);
+                recon.next_attempt_at = Some(now + Duration::from_secs(recon.delay_secs));
                 trigger_reconnects.push((s.id, opts));
             }
         }

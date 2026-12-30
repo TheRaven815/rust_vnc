@@ -12,7 +12,6 @@ use rfb_server::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use zeroize::Zeroizing;
 
 use crate::common::{FakeClipboard, FakeScreen};
 use crate::x11::{Display, Program, eventually, free_port};
@@ -77,7 +76,7 @@ impl Host {
 
 fn password_only() -> AuthConfig {
     AuthConfig {
-        vnc_password: Some(Zeroizing::new(PASSWORD.to_owned())),
+        vnc_password: Some(PASSWORD.into()),
         allow_unencrypted_vnc_auth: true,
         ..AuthConfig::default()
     }

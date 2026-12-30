@@ -5,8 +5,8 @@ use std::sync::Arc;
 use rfb_client::SharedFramebuffer;
 use rfb_config::{
     AppPaths, AppStore, BookmarkEntry, ConfigPriority, ConfigRegistry, DiagnosticsBundleInput,
-    TofuIdentityRecord, UnencryptedApprovalRecord, VncConnectionFile, decode_rgba_png,
-    encode_rgba_thumbnail_png, format_vnc_file, write_redacted_diagnostics_zip,
+    HistoryEntry, TofuIdentityRecord, UnencryptedApprovalRecord, VncConnectionFile,
+    decode_rgba_png, encode_rgba_thumbnail_png, format_vnc_file, write_redacted_diagnostics_zip,
 };
 use rfb_core::branding;
 use rfb_ipc::logging::current_hostname;
@@ -399,6 +399,37 @@ impl ViewerApp {
 
     pub(super) fn reload_known_servers(&self) {
         self.store_job(KnownServers::load, |app, known| app.known_servers = known);
+    }
+
+    pub(super) fn reload_history(&self) {
+        self.store_job(
+            |store| store.list_history().unwrap_or_default(),
+            |app, history| {
+                app.history = history;
+                app.request_redraw_all();
+            },
+        );
+    }
+
+    /// Saves connections that have ended, if the user wants a history.
+    pub(super) fn add_history(&self, ended: impl IntoIterator<Item = HistoryEntry>) {
+        if !self.keep_history {
+            return;
+        }
+        let ended: Vec<HistoryEntry> = ended.into_iter().collect();
+        if ended.is_empty() {
+            return;
+        }
+        self.store_worker.run(move |store| {
+            for entry in &ended {
+                if let Err(err) = store.add_history(entry) {
+                    tracing::warn!(target: "Viewer", %err, "Failed to save the connection history");
+                }
+            }
+        });
+        if self.settings_window_id.is_some() {
+            self.reload_history();
+        }
     }
 
     pub(super) fn show_thumbnails(&mut self, images: Vec<(String, egui::ColorImage)>) {

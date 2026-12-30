@@ -18,6 +18,8 @@ mod gallery;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::text_rect;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -31,7 +33,7 @@ use passwords::{CredentialStatus, PasswordStore, PendingVaultAction, VaultOpKind
 use rfb_client::{ConnectStage, SessionEvent, SessionHandle, SessionInput};
 use rfb_config::{
     AppPaths, AppStore, BookmarkEntry, ConfigPriority, ConfigRegistry, CredentialManager,
-    OsKeyringStore, RecentEntry, WindowPlacement,
+    HistoryEntry, OsKeyringStore, RecentEntry, WindowPlacement,
 };
 use rfb_core::CloseReason;
 use rfb_crypto::{EncryptionLevel, TrustDecision, VerificationPrompt};
@@ -267,6 +269,12 @@ pub fn run_app_window(
         .flatten()
         .is_none_or(|s| s != "0" && !s.eq_ignore_ascii_case("false"));
 
+    let keep_history = store
+        .get_setting("keep_history")
+        .ok()
+        .flatten()
+        .is_none_or(|s| s != "false");
+
     let mut quick_form = options;
     if !auto_connect && !auto_listen {
         // 1. Apply `config.toml` enterprise/user defaults.
@@ -380,6 +388,8 @@ pub fn run_app_window(
         update_in_settings: false,
         startup_update_check: saved_startup_update,
         save_thumbnails: saved_save_thumbnails,
+        keep_history,
+        history: Vec::new(),
         startup_update_check_done: false,
         pending_exit_for_update: false,
         settings_dialog: SettingsDialogState::default(),
@@ -482,6 +492,8 @@ struct ViewerApp {
     update_in_settings: bool,
     startup_update_check: bool,
     save_thumbnails: bool,
+    keep_history: bool,
+    history: Vec<HistoryEntry>,
     startup_update_check_done: bool,
     pending_exit_for_update: bool,
     settings_dialog: SettingsDialogState,
@@ -554,7 +566,7 @@ impl ViewerApp {
     fn shutdown_all(&mut self) {
         self.placement_dirty_at = None;
         self.save_main_window_placement();
-        self.inbound_server.stop(&self.rt_handle);
+        self.stop_inbound_server();
         self.tray = None;
         for conn in self.connecting.drain(..) {
             conn.cancel.cancel();
@@ -567,6 +579,7 @@ impl ViewerApp {
             let _ = pending.reply.send(TrustDecision::Reject);
         }
         let mut tasks = Vec::new();
+        let mut ended = Vec::new();
         for mut s in self.sessions.drain(..) {
             if let Some(rec) = s.recorder.take() {
                 let _ = rec.stop();
@@ -574,10 +587,12 @@ impl ViewerApp {
             s.release_input();
             let _ = s.input_tx.send(SessionInput::Disconnect);
             s.cancel.cancel();
+            ended.extend(s.take_history());
             if let Some(task) = s.task.take() {
                 tasks.push(task);
             }
         }
+        self.add_history(ended);
         // Briefly await clean TCP FIN / TLS close_notify flush on active sessions (bounded at 250ms)
         if !tasks.is_empty() {
             self.rt_handle.block_on(async {

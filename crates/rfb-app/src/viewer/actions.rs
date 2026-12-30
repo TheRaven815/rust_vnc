@@ -1,6 +1,9 @@
 //! What the user asked for on a page, in a session or in the settings.
 
+use std::time::Instant;
+
 use rfb_client::SessionInput;
+use rfb_config::AppStore;
 use rfb_core::{CloseReason, branding};
 use winit::window::{Fullscreen, WindowId};
 use zeroize::{Zeroize, Zeroizing};
@@ -10,8 +13,9 @@ use super::storage::{export_vnc_profile, load_thumbnails};
 use super::windows::settings_window_title;
 use super::{ViewerApp, send_apply};
 use crate::address_book::AddressBookActions;
-use crate::dialogs::UpdateDialogState;
+use crate::dialogs::{UpdateDialogState, clear_password_edit_state};
 use crate::i18n::t;
+use crate::inbound_ui::PASSWORD_EDIT_ID;
 use crate::launch::LaunchOptions;
 use crate::session_state::PendingRedirect;
 use crate::session_ui::SessionUiActions;
@@ -48,6 +52,7 @@ impl ViewerApp {
 
         let mut clipboard_policy_changed = false;
         let mut reconnect_opts: Option<(LaunchOptions, bool)> = None;
+        let mut ended = None;
         if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session_id) {
             if actions.reconnect_now
                 && let Some(ref recon) = s.reconnect
@@ -126,6 +131,7 @@ impl ViewerApp {
                 });
             }
             if let Some(combo) = actions.send_special_keys {
+                s.last_input = Instant::now();
                 for (down, keysym) in combo.key_sequence() {
                     let _ = s.input_tx.send(SessionInput::KeyEvent { down, keysym });
                 }
@@ -157,6 +163,7 @@ impl ViewerApp {
                 s.reconnect = None;
                 s.pending_redirect = None;
                 s.closed_reason = Some(CloseReason::UserDisconnect);
+                ended = s.take_history();
                 s.status_note = Some(format!(
                     "{}: {}",
                     t(self.locale, "Yönlendiriliyor", "Redirecting to"),
@@ -179,12 +186,38 @@ impl ViewerApp {
             }
         }
 
+        self.add_history(ended);
         if clipboard_policy_changed {
             self.sync_clipboard_for_focused_session();
         }
         if let Some((opts, is_redirect)) = reconnect_opts {
             self.start_connect(opts, Some(session_id), is_redirect);
         }
+    }
+
+    fn save_inbound_settings(&self) {
+        self.store_job(self.inbound_server.save_settings(), |app, saved| {
+            if let Err(err) = saved {
+                app.inbound_server.last_error = Some(err);
+            }
+        });
+    }
+
+    pub(super) fn start_inbound_server(&mut self) {
+        self.inbound_server.start(&self.rt_handle, self.locale);
+        // Starting may have replaced the entered password by its hash.
+        self.save_inbound_settings();
+        if self.inbound_server.password.is_empty() {
+            for surf in self.windows.values() {
+                clear_password_edit_state(&surf.egui_ctx, egui::Id::unique(PASSWORD_EDIT_ID));
+            }
+        }
+    }
+
+    pub(super) fn stop_inbound_server(&mut self) {
+        self.inbound_server.stop(&self.rt_handle);
+        let ended = self.inbound_server.take_finished();
+        self.add_history(ended);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -211,18 +244,17 @@ impl ViewerApp {
                 self.start_update_check(false);
             }
         }
-        if actions.inbound.save_settings || actions.inbound.start_server {
-            self.store_job(self.inbound_server.save_settings(), |app, saved| {
-                if let Err(err) = saved {
-                    app.inbound_server.last_error = Some(err);
-                }
-            });
+        if actions.inbound.save_settings {
+            self.save_inbound_settings();
         }
         if actions.inbound.start_server {
-            self.inbound_server.start(&self.rt_handle);
+            self.start_inbound_server();
         }
         if actions.inbound.stop_server {
-            self.inbound_server.stop(&self.rt_handle);
+            self.stop_inbound_server();
+        }
+        if actions.inbound.connect_to_viewer {
+            self.inbound_server.connect_to_viewer();
         }
         if actions.inbound.apply_privacy {
             self.inbound_server.apply_live_privacy();
@@ -338,6 +370,18 @@ impl ViewerApp {
         if let Some(enabled) = actions.set_save_thumbnails {
             self.save_thumbnails = enabled;
             self.persist_setting("save_thumbnails", if enabled { "true" } else { "false" });
+        }
+        if let Some(enabled) = actions.set_keep_history {
+            self.keep_history = enabled;
+            self.persist_setting("keep_history", if enabled { "true" } else { "false" });
+        }
+        if actions.clear_history {
+            self.store_job(AppStore::clear_history, |app, cleared| {
+                if let Err(err) = cleared {
+                    app.last_error = Some(err.to_string());
+                }
+            });
+            self.reload_history();
         }
         if actions.connection_defaults_changed {
             self.persist_connection_defaults();

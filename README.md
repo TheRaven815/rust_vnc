@@ -61,16 +61,18 @@ Both Linux executables link to `libpipewire-0.3.so.0`, including when running on
   - **Live Audio Output:** QEMU Audio (`-259`) with lock-safe ring buffer, linear resampler, and live `cpal` OS speaker playback on Windows & macOS.
   - **Screen Recording:** RIFF/AVI recorder supporting **MJPEG** (with adaptive bitrate quality steering) and **Raw BGR24**.
   - **Collaboration & Tools:** File Manager, live Chat panel, on-screen Annotations, XVP power controls, OS System Tray, and single-instance `rustvnc://` URI / `.vnc` file handling.
-- **Flexible Networking:** Direct TCP, HTTP `CONNECT`, SOCKS5, **Windows WinHTTP** automatic system proxy (WPAD/PAC & IE settings), and Reverse VNC (`rustvnc listen`).
+- **Flexible Networking:** Direct TCP, HTTP `CONNECT`, SOCKS5, **Windows WinHTTP** automatic system proxy (WPAD/PAC & IE settings), and Reverse VNC in both roles: the viewer waits (`rustvnc listen`) and the server connects to it.
 
 ### Server (built-in or standalone)
-- **Windows:** DXGI Desktop Duplication with GDI fallback for capture and `SendInput` for keyboard and mouse control. The server shares the primary monitor.
+- **Windows:** DXGI Desktop Duplication with GDI fallback for capture and `SendInput` for keyboard and mouse control. The server shares the primary monitor, another one or all of them together.
 - **Linux / Wayland:** Share one monitor through the desktop’s `ScreenCast` portal and PipeWire. With `RemoteDesktop` permission, viewers can use the keyboard, move the pointer, click, drag and scroll.
-- **Linux / X11:** Capture and input talk to the X server directly (`XShm`/`GetImage` and `XTest`). No other programs are needed.
+- **Linux / X11:** Capture and input talk to the X server directly (`XShm`/`GetImage` and `XTest`). No other programs are needed. It shares the whole screen or a single monitor.
 - **macOS:** The capture adapter uses `screencapture`. The current release workflow does not publish a macOS package.
 - **Authentication:** `VeNCrypt` over TLS 1.3 supports `X509Plain`, `X509Vnc`, or `X509None` depending on the configured credentials. When `--username` is set, only account login (`X509Plain` and `RA256` with username) is enabled by default; `--allow-x509-vnc` opts in to `X509Vnc` and `--allow-vnc-auth` opts in to legacy unencrypted `VncAuth` (neither enables password-only `RA2`/`RA256`). Password-only setups keep `X509Vnc` and `RA256` enabled and warn at startup if the password is longer than 8 bytes, since DES-based `X509Vnc`/`VncAuth` only use the first 8 bytes.
 - **Connection & Brute-Force Protection:** The server enforces handshake timeouts (10 s for the initial version exchange, 120 s overall before authentication finishes, excluding local approval dialogs), caps simultaneous unauthenticated connections globally and per client IP/IPv6 `/64`, and temporarily blocks an address after 5 consecutive failed logins with exponential backoff.
 - **Access Control & Privacy Mode:** Role-Based Access Control (`Admin`, `Standard`, `ViewOnly`, `InputOnly`), interactive `AllowConnection` approval dialog, and a Windows-only Privacy Curtain (`WDA_EXCLUDEFROMCAPTURE`) supporting **custom JPEG curtain images**.
+- **Idle Timeout & History:** Viewers that do nothing for a chosen time can be disconnected. The app keeps a local history of finished connections in both directions, which you can clear or turn off.
+- **Stored Password:** The server password is kept only if you ask for it, and only as an Argon2id hash. `VncAuth` and `X509Vnc` need the password itself, so they are not available with a hash.
 - **Clipboard:** Text copied on the host while a viewer is connected is shared with viewers, and text they send is placed on the host clipboard, if their role allows clipboard use.
 - **Standalone mode:** `rustvnc-server run` starts a user-mode server. It refuses to start without a password unless you pass `--allow-none`. The Windows service reads its password from the file given with `--password-file`; `rustvnc-server info` prints the setup commands. The Windows service is **experimental**: it runs outside the user's desktop session and cannot share that desktop yet, so use `rustvnc-server run` or the built-in server instead. The MSI does not install or start it.
 

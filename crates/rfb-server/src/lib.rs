@@ -20,6 +20,7 @@ pub mod host_clipboard;
 pub mod identity;
 pub mod input;
 pub mod limits;
+pub mod password;
 pub mod privacy;
 pub mod rbac;
 pub mod server;
@@ -29,8 +30,8 @@ mod wayland;
 
 pub use auth::{AuthConfig, ServerAuthOutcome, ServerIdentity};
 pub use capture::{
-    CaptureBackendKind, CapturedCursor, CapturedFrame, MonitorInfo, ScreenCapturer,
-    SyntheticCapturer, create_default_capturer, prepare_process,
+    CaptureBackendKind, CapturedCursor, CapturedFrame, MonitorInfo, ScreenCapturer, SharedScreens,
+    SyntheticCapturer, create_default_capturer, list_monitors, prepare_process,
 };
 pub use connection::{ServerEvent, SidebandEvent};
 pub use encoder::{ClientEncoderState, MoveRect, TileDiffer};
@@ -46,6 +47,7 @@ pub use limits::{
     AuthCheckOutcome, AuthRateLimiter, AuthRateLimiterConfig, ClientKey, HandshakeTimeouts,
     PendingHandshakeGuard, PendingHandshakeLimiter, ViewerGuard,
 };
+pub use password::Password;
 pub use privacy::{PrivacyConfig, PrivacyController, PrivacyLease, PrivacyStatus};
 pub use rbac::{
     ApprovalDecision, ApprovalRequest, AuthenticatedPrincipal, ChannelApprover, ClientPermissions,

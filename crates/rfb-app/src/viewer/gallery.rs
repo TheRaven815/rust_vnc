@@ -26,7 +26,7 @@ use crate::dialogs::{
 };
 use crate::file_manager::{LocalFileEntry, TransferDirection, TransferItem, TransferStatus};
 use crate::i18n::Locale;
-use crate::inbound_ui::InboundServerState;
+use crate::inbound_ui::{ConnectedViewerEntry, InboundServerState};
 use crate::launch::LaunchOptions;
 use crate::session_state::ChatMessage;
 use crate::session_state::SessionTab;
@@ -37,10 +37,11 @@ use crate::settings_ui::{
 };
 use crate::theme::{AppPalette, ThemePreference, apply_theme};
 use rfb_client::ConnectStage;
-use rfb_config::{RecentEntry, TofuIdentityRecord, UnencryptedApprovalRecord};
+use rfb_config::{HistoryEntry, RecentEntry, TofuIdentityRecord, UnencryptedApprovalRecord};
 use rfb_core::RemoteFileEntry;
 use rfb_crypto::{HostFingerprint, HostIdentityKind};
 use rfb_platform::AssociationStatus;
+use rfb_server::{MonitorInfo, Password, Role, SharedScreens};
 
 struct Gallery {
     device: wgpu::Device,
@@ -448,6 +449,28 @@ fn fill_file_manager(tab: &mut SessionTab) {
     }
 }
 
+fn history() -> Vec<HistoryEntry> {
+    [
+        (false, "raspberrypi.local:5900", Some("pi"), 4_500),
+        (true, "192.168.1.31:51422", None, 720),
+        (false, "192.168.1.24:5900", None, 30),
+        (true, "192.168.1.31:51377", Some("deniz"), 7_200),
+    ]
+    .into_iter()
+    .zip([1_798_600_000, 1_798_530_000, 1_798_400_000, 1_798_300_000])
+    .map(
+        |((incoming, peer, user, length), started_unix)| HistoryEntry {
+            incoming,
+            peer: peer.into(),
+            user: user.map(Into::into),
+            security: "VeNCrypt TLS 1.3 (X509Plain)".into(),
+            started_unix,
+            ended_unix: started_unix + length,
+        },
+    )
+    .collect()
+}
+
 fn shoot_settings(
     gallery: &Gallery,
     name: &str,
@@ -492,6 +515,8 @@ fn shoot_settings(
                 palette,
                 startup_update_check: true,
                 save_thumbnails: true,
+                keep_history: true,
+                history: &history(),
                 update_checking: false,
                 association: Some(AssociationStatus::User),
                 update_available_version: None,
@@ -512,6 +537,50 @@ fn shoot_settings(
 
 const WIDE: (f32, f32) = (1064.0, 680.0);
 const NARROW: (f32, f32) = (440.0, 600.0);
+
+/// The device page with every optional row, before and after the server is started.
+fn draw_running_server(gallery: &Gallery) {
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let mut book = Book::default();
+    book.state.filter = SidebarFilter::ThisDevice;
+    let host = &mut book.inbound;
+    host.desktop_name = "Atölye PC (RustVNC)".into();
+    host.remember_password = true;
+    host.saved_password = Some(Password::Hash(String::new()));
+    host.idle_timeout_secs = 1800;
+    host.screens = SharedScreens::All;
+    host.monitors = [(1, 2560, 1440), (2, 1920, 1080)]
+        .map(|(id, width, height)| MonitorInfo {
+            id,
+            name: String::new(),
+            x: 0,
+            y: 0,
+            width,
+            height,
+            primary: id == 1,
+        })
+        .into();
+    let tall = (WIDE.0, 1080.0);
+    gallery.shoot("device-options", tall, true, &[], |ui, pal| {
+        book.draw(ui, pal);
+    });
+    book.inbound.run_test_server(&runtime);
+    book.inbound.reverse_target = "192.168.1.40".into();
+    book.inbound.connected_viewers.push(ConnectedViewerEntry {
+        connection_id: 1,
+        peer: "192.168.1.31:51422".into(),
+        username: Some("deniz".into()),
+        role: Role::Admin,
+        security_detail: "VeNCrypt TLS 1.3 (X509Plain)".into(),
+        started_unix: 0,
+    });
+    for (name, size) in [("device-running", WIDE), ("device-running-narrow", NARROW)] {
+        gallery.shoot(name, size, true, &[], |ui, pal| {
+            book.draw(ui, pal);
+        });
+    }
+    book.inbound.stop(runtime.handle());
+}
 
 #[test]
 #[ignore = "draws pictures for a person to look at; needs a graphics adapter"]
@@ -556,6 +625,7 @@ fn draw_home() {
             book.draw(ui, pal);
         });
     }
+    draw_running_server(&gallery);
 
     for (name, query) in [
         ("home-search", "ras"),
@@ -723,6 +793,11 @@ fn draw_settings() {
         (
             "settings-servers",
             SettingsTab::KnownServers,
+            VaultStatus::NotCreated,
+        ),
+        (
+            "settings-history",
+            SettingsTab::History,
             VaultStatus::NotCreated,
         ),
         (

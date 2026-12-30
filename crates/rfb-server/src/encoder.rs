@@ -743,6 +743,7 @@ mod tests {
             width,
             height,
             origin: (0, 0),
+            screens: std::sync::Arc::default(),
             order: OutputPixelOrder::Rgba8,
             pixels: pixels.to_vec().into(),
             move_rects: Vec::new(),

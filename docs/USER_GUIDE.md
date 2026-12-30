@@ -36,6 +36,8 @@ rustvnc listen --bind 0.0.0.0:5500
 ```
 Or open **Local network** in the sidebar and choose **Start waiting** under **Reverse connection**.
 
+The server then connects to the waiting viewer, which helps when the server cannot be reached from outside: start it under **This device**, enter the address of the viewer under **Reverse connection** and choose **Connect** (default port `5500`). For the standalone server use `rustvnc-server run --connect HOST[:PORT]`. The viewer still has to log in with the password of the server, so enter it before you start waiting. The server does not ask for approval, because the connection starts there.
+
 ### Local Network Discovery (mDNS / Bonjour)
 ```bash
 rustvnc discover --timeout-secs 3
@@ -49,6 +51,21 @@ The built-in server does not announce itself until you turn on **Show on the loc
 Turn on **Settings -> System -> Open links and .vnc files with RustVNC** to open `rustvnc://` links and `.vnc` files with this program. It applies to your user account and needs no administrator rights; turning it off removes the entries again. The Windows installer already sets this up for all users. If you move a portable copy, turn the switch on again.
 
 On Windows, RustVNC is a desktop program, so the terminal does not wait for its commands and shows the next prompt before their output. In scripts, use `start /wait rustvnc ...` or pipe the output, e.g. `rustvnc info | more`.
+
+## Sharing This Computer
+
+**This device** starts the built-in server. Its settings can be changed while the server is stopped; `rustvnc-server run` has the same options.
+
+- **Password / Remember the password** (`rustvnc-server hash-password`): the password is forgotten when the app closes unless you turn this on. Then only its Argon2id hash is stored, and an empty password field means the saved one. Viewers that support neither `RA256` nor a login with a user name cannot connect with a hash; for those, turn the switch off and enter the password at every start. If a password should be remembered but is missing, the server does not start. The standalone server accepts a hash wherever it accepts a password:
+  ```bash
+  rustvnc-server hash-password   # asks for the password on standard input
+  ```
+- **Shared screen** (`--monitor NUMBER|all`): shown when the computer has more than one monitor. On Windows the main screen is shared unless you choose another one or all of them. Viewers can switch between the monitors of a computer that shares all of them. On Wayland you choose the monitor in the dialog of the system instead.
+- **Close idle connections** (`--idle-timeout MINUTES`): disconnects viewers that send no input and transfer no files for that long. Viewers that may only watch stay connected. The viewer does not reconnect by itself after such a timeout.
+
+### Connection history
+
+**Settings -> History** lists finished connections in both directions with user, time, length and encryption. It stays on this computer, keeps the last 500 connections and can be cleared or turned off there. Rejected attempts are only in the log file.
 
 ## Session Controls & Shortcuts
 

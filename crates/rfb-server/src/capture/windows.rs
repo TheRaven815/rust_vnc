@@ -3,7 +3,8 @@
 //!   frames plus hardware `GetFrameDirtyRects` and `GetFrameMoveRects` (direct RFB `CopyRect`!)
 //! - Automatic fallback: **Win32 GDI** (`BitBlt` to a DIB section) for UAC/Winlogon/RDP/headless
 //!   sessions where DXGI Desktop Duplication is unavailable. DXGI is tried again later.
-//! - Both show the same monitor: the selected one, or the primary one.
+//! - Both show the same monitor: the selected one, or the primary one. For all monitors there is
+//!   one capturer each.
 //! - Multi-monitor inventory via `EnumDisplayMonitors`.
 
 #![allow(unsafe_code)]
@@ -43,8 +44,11 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 use windows::core::{BOOL, Interface};
 
+use super::combined::Combined;
 use super::pool::FramePool;
-use super::{CaptureBackendKind, CapturedCursor, CapturedFrame, MonitorInfo, ScreenCapturer};
+use super::{
+    CaptureBackendKind, CapturedCursor, CapturedFrame, MonitorInfo, ScreenCapturer, SharedScreens,
+};
 use crate::encoder::{JpegTiles, MoveRect, TileDiffer};
 use crate::error::ServerError;
 
@@ -315,6 +319,7 @@ impl DxgiState {
             width: self.width,
             height: self.height,
             origin: self.origin,
+            screens: Arc::default(),
             order: OutputPixelOrder::Bgra8,
             pixels: Arc::clone(self.latest.as_ref()?),
             move_rects,
@@ -324,13 +329,14 @@ impl DxgiState {
     }
 
     /// Returns `None` when nothing changed since the last frame.
-    fn acquire(&mut self, force_full: bool) -> Result<Option<CapturedFrame>, String> {
+    /// Waits up to `wait_ms` for a change.
+    fn acquire(&mut self, force_full: bool, wait_ms: u32) -> Result<Option<CapturedFrame>, String> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
         // SAFETY: `AcquireNextFrame` is balanced with `ReleaseFrame` before returning on success.
         let acquired = unsafe {
             self.duplication
-                .AcquireNextFrame(16, &raw mut info, &raw mut resource)
+                .AcquireNextFrame(wait_ms, &raw mut info, &raw mut resource)
         };
         let first = !self.has_image();
         let damage = match acquired {
@@ -618,6 +624,10 @@ pub struct WindowsScreenCapturer {
     retry: DxgiRetry,
     monitors: Vec<MonitorInfo>,
     selected_monitor: Option<usize>,
+    /// How long DXGI waits for a change.
+    wait_ms: u32,
+    /// Captures all monitors in place of this one.
+    combined: Option<Box<Combined<Self>>>,
     /// Only exists while DXGI does not deliver images.
     gdi: Option<GdiCapture>,
     width: u16,
@@ -647,17 +657,23 @@ impl WindowsScreenCapturer {
     /// Creates a Windows capturer, attempting DXGI Desktop Duplication first and falling back
     /// seamlessly to Win32 GDI if DXGI cannot attach (e.g. RDP, lock screen, or virtual session).
     pub fn new() -> Result<Self, ServerError> {
+        Ok(Self::of_monitor(None, 16))
+    }
+
+    fn of_monitor(selected_monitor: Option<usize>, wait_ms: u32) -> Self {
         let mut capturer = Self {
             dxgi: None,
             retry: DxgiRetry::new(Instant::now()),
             monitors: Vec::new(),
-            selected_monitor: None,
+            selected_monitor,
+            wait_ms,
+            combined: None,
             gdi: None,
             width: 0,
             height: 0,
         };
         capturer.connect_dxgi();
-        Ok(capturer)
+        capturer
     }
 
     /// Looks the monitors up again and returns the shared one.
@@ -741,6 +757,7 @@ impl WindowsScreenCapturer {
             width: w,
             height: h,
             origin: (ox, oy),
+            screens: Arc::default(),
             order: OutputPixelOrder::Bgra8,
             pixels: Arc::clone(latest),
             move_rects: Vec::new(),
@@ -871,7 +888,8 @@ impl GdiCapture {
 
 impl ScreenCapturer for WindowsScreenCapturer {
     fn backend_kind(&self) -> CaptureBackendKind {
-        if self.dxgi.is_some() {
+        let shown = self.combined.as_ref().and_then(|all| all.first());
+        if shown.unwrap_or(self).dxgi.is_some() {
             CaptureBackendKind::WindowsDxgi
         } else {
             CaptureBackendKind::WindowsGdi
@@ -879,6 +897,9 @@ impl ScreenCapturer for WindowsScreenCapturer {
     }
 
     fn dimensions(&self) -> (u16, u16) {
+        if let Some(all) = &self.combined {
+            return (all.area().width, all.area().height);
+        }
         (self.width, self.height)
     }
 
@@ -890,8 +911,23 @@ impl ScreenCapturer for WindowsScreenCapturer {
         self.monitors.clone()
     }
 
-    fn select_monitor(&mut self, index: Option<usize>) -> Result<(), ServerError> {
+    fn select_screens(&mut self, screens: SharedScreens) -> Result<(), ServerError> {
         self.monitors = enumerate_windows_monitors();
+        let index = match screens {
+            SharedScreens::Default => None,
+            SharedScreens::Monitor(index) => Some(index),
+            SharedScreens::All => {
+                // Windows gives each monitor to only one capturer of a program.
+                self.dxgi = None;
+                self.gdi = None;
+                self.combined = Some(Box::new(Combined::new(
+                    Box::new(enumerate_windows_monitors),
+                    // Waiting for one monitor would delay the others.
+                    Box::new(|index| Ok(Self::of_monitor(Some(index), 0))),
+                )?));
+                return Ok(());
+            }
+        };
         if let Some(i) = index
             && i >= self.monitors.len()
         {
@@ -901,17 +937,22 @@ impl ScreenCapturer for WindowsScreenCapturer {
             )));
         }
         self.selected_monitor = index;
+        self.combined = None;
+        self.dxgi = None;
         self.gdi = None;
         self.connect_dxgi();
         Ok(())
     }
 
     fn capture_frame(&mut self, force_full: bool) -> Result<Option<CapturedFrame>, ServerError> {
+        if let Some(all) = &mut self.combined {
+            return all.capture(force_full);
+        }
         if self.dxgi.is_none() && self.retry.is_due(Instant::now()) {
             self.connect_dxgi();
         }
         if let Some(dxgi) = &mut self.dxgi {
-            match dxgi.acquire(force_full) {
+            match dxgi.acquire(force_full, self.wait_ms) {
                 Ok(Some(frame)) => {
                     (self.width, self.height) = (frame.width, frame.height);
                     self.retry.delay = DxgiRetry::FIRST;
@@ -937,6 +978,9 @@ impl ScreenCapturer for WindowsScreenCapturer {
     }
 
     fn take_cursor_shape(&mut self) -> Option<CapturedCursor> {
+        if let Some(all) = &mut self.combined {
+            return all.take_cursor_shape();
+        }
         self.dxgi.as_mut().and_then(|d| d.pending_cursor.take())
     }
 }

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use rfb_core::Rect;
 use rfb_framebuffer::OutputPixelOrder;
 use rfb_server::capture::{CaptureBackendKind, CapturedFrame, MonitorInfo, ScreenCapturer};
-use rfb_server::{HostClipboard, ServerError, TileDiffer};
+use rfb_server::{HostClipboard, ServerError, SharedScreens, TileDiffer};
 
 /// A test picture as RGBA: two-colour text, a gradient, few colours, one colour and noise, so
 /// that an encoder has a reason to use each of its methods. Every `seed` differs everywhere.
@@ -46,6 +46,7 @@ struct Content {
     width: u16,
     height: u16,
     pixels: Vec<u8>,
+    screens: Arc<[Rect]>,
 }
 
 /// The screen of a computer whose content the test changes while viewers are connected.
@@ -59,7 +60,13 @@ impl FakeScreen {
             width,
             height,
             pixels: picture(seed, width, height),
+            screens: Arc::default(),
         })))
+    }
+
+    /// Several monitors show this screen from now on.
+    pub fn arrange(&self, screens: &[Rect]) {
+        self.content().screens = screens.into();
     }
 
     fn content(&self) -> MutexGuard<'_, Content> {
@@ -69,11 +76,11 @@ impl FakeScreen {
     /// Shows another picture, which may have another size, and returns it.
     pub fn show(&self, seed: u32, width: u16, height: u16) -> Vec<u8> {
         let pixels = picture(seed, width, height);
-        *self.content() = Content {
-            width,
-            height,
-            pixels: pixels.clone(),
-        };
+        let mut content = self.content();
+        content.width = width;
+        content.height = height;
+        content.pixels.clone_from(&pixels);
+        drop(content);
         pixels
     }
 
@@ -120,7 +127,7 @@ impl ScreenCapturer for FakeCapturer {
         }]
     }
 
-    fn select_monitor(&mut self, _index: Option<usize>) -> Result<(), ServerError> {
+    fn select_screens(&mut self, _screens: SharedScreens) -> Result<(), ServerError> {
         Ok(())
     }
 
@@ -138,6 +145,7 @@ impl ScreenCapturer for FakeCapturer {
             width,
             height,
             origin: (0, 0),
+            screens: Arc::clone(&content.screens),
             order: OutputPixelOrder::Rgba8,
             pixels: Arc::new(content.pixels.clone()),
             move_rects: Vec::new(),

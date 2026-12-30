@@ -206,11 +206,13 @@ pub(super) fn headless_session(id: u64) -> SessionTab {
         pending_redirect: None,
         thumbnail_saved: false,
         connected_at: Instant::now(),
+        started_unix: None,
+        last_input: Instant::now(),
         detached_window: None,
     }
 }
 
-pub(super) fn text_rect(output: &egui::FullOutput, label: &str) -> egui::Rect {
+pub(crate) fn text_rect(output: &egui::FullOutput, label: &str) -> egui::Rect {
     fn find(shape: &egui::Shape, label: &str) -> Option<egui::Rect> {
         match shape {
             egui::Shape::Text(text) if text.galley.job.text == label => {
@@ -560,6 +562,8 @@ fn local_headless_address_book_and_settings_check() {
                             palette: &palette,
                             startup_update_check: true,
                             save_thumbnails: true,
+                            keep_history: true,
+                            history: &[],
                             update_checking: false,
                             association: Some(AssociationStatus::User),
                             update_available_version: None,
@@ -890,7 +894,7 @@ fn password_bearing_types_redact_debug_and_clear_egui_text_edit_state() {
 
     let recon = ReconnectState {
         attempt: 1,
-        next_attempt_at: Instant::now(),
+        next_attempt_at: None,
         delay_secs: 2,
         options: opts,
     };
@@ -927,6 +931,34 @@ fn password_bearing_types_redact_debug_and_clear_egui_text_edit_state() {
     assert!(egui::TextEdit::load_state(&ctx, id).is_some());
     clear_password_edit_state(&ctx, id);
     assert!(egui::TextEdit::load_state(&ctx, id).is_none());
+}
+
+#[test]
+fn sessions_closed_for_being_idle_wait_for_the_user() -> Result<(), &'static str> {
+    let mut tab = headless_session(1);
+    let waits = |tab: &SessionTab, reason| {
+        ReconnectState::after_close(tab, reason)
+            .remaining_secs()
+            .is_none()
+    };
+    assert!(!waits(&tab, CloseReason::RemoteDisconnect));
+    tab.last_input = Instant::now()
+        .checked_sub(Duration::from_mins(5))
+        .ok_or("the computer has just started")?;
+    assert!(waits(&tab, CloseReason::RemoteDisconnect));
+    assert!(!waits(&tab, CloseReason::NetworkError));
+    tab.view_only = true;
+    assert!(!waits(&tab, CloseReason::RemoteDisconnect));
+
+    // Every connection gets into the history once.
+    assert!(tab.take_history().is_none());
+    tab.started_unix = Some(7);
+    tab.username = " deniz ".into();
+    let entry = tab.take_history().ok_or("no entry")?;
+    assert!(!entry.incoming && entry.started_unix == 7);
+    assert_eq!(entry.user.as_deref(), Some("deniz"));
+    assert!(tab.take_history().is_none());
+    Ok(())
 }
 
 #[test]

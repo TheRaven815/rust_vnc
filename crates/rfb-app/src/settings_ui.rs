@@ -3,13 +3,14 @@
 use std::fmt;
 
 use rfb_config::{
-    AppPaths, MIN_MASTER_PASSWORD_CHARS, SecretBackend, TofuIdentityRecord,
+    AppPaths, HistoryEntry, MIN_MASTER_PASSWORD_CHARS, SecretBackend, TofuIdentityRecord,
     UnencryptedApprovalRecord,
 };
 use rfb_core::branding;
 use rfb_crypto::EncryptionLevel;
 use rfb_decode::QualityMode;
 use rfb_platform::AssociationStatus;
+use time::{OffsetDateTime, UtcOffset};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::dialogs::{clear_password_edit_state, secret_backend_label};
@@ -43,6 +44,8 @@ pub enum SettingsTab {
     Passwords,
     /// Trusted server identities and saved unencrypted-connection approvals.
     KnownServers,
+    /// Finished connections in both directions.
+    History,
     /// Startup update check, URI registration, diagnostics export, cache cleanup.
     System,
     /// Version, license and project page.
@@ -50,11 +53,12 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::General,
         Self::Connection,
         Self::Passwords,
         Self::KnownServers,
+        Self::History,
         Self::System,
         Self::About,
     ];
@@ -65,6 +69,7 @@ impl SettingsTab {
             Self::Connection => Icon::Link,
             Self::Passwords => Icon::Key,
             Self::KnownServers => Icon::Shield,
+            Self::History => Icon::Clock,
             Self::System => Icon::System,
             Self::About => Icon::Info,
         }
@@ -76,6 +81,7 @@ impl SettingsTab {
             Self::Connection => t(locale, "Bağlantı", "Connection"),
             Self::Passwords => t(locale, "Parolalar", "Passwords"),
             Self::KnownServers => t(locale, "Sunucular", "Servers"),
+            Self::History => t(locale, "Geçmiş", "History"),
             Self::System => t(locale, "Sistem", "System"),
             Self::About => t(locale, "Hakkında", "About"),
         }
@@ -323,6 +329,10 @@ pub struct SettingsActions {
     pub set_startup_update_check: Option<bool>,
     /// Toggled saving remote desktop preview thumbnails to SQLite.
     pub set_save_thumbnails: Option<bool>,
+    /// Toggled keeping a history of connections.
+    pub set_keep_history: Option<bool>,
+    /// Forget the finished connections.
+    pub clear_history: bool,
     /// Default connection options were modified and should be persisted.
     pub connection_defaults_changed: bool,
     /// Check GitHub Releases for updates now.
@@ -342,6 +352,7 @@ pub struct SettingsActions {
 }
 
 /// Read-only context supplied to [`render_settings_page`].
+#[allow(clippy::struct_excessive_bools)]
 pub struct SettingsView<'a> {
     /// Active UI locale.
     pub locale: Locale,
@@ -353,6 +364,10 @@ pub struct SettingsView<'a> {
     pub startup_update_check: bool,
     /// Whether remote desktop preview thumbnails are saved locally in SQLite.
     pub save_thumbnails: bool,
+    /// Whether finished connections are remembered.
+    pub keep_history: bool,
+    /// Finished connections, the latest one first.
+    pub history: &'a [HistoryEntry],
     /// Whether a GitHub Releases update check is currently in flight.
     pub update_checking: bool,
     /// Whether `rustvnc://` links and `.vnc` files open with this program, once known.
@@ -489,6 +504,7 @@ pub fn render_settings_page(
                                 SettingsTab::KnownServers => {
                                     render_known_servers_tab(ui, state, view, &mut actions);
                                 }
+                                SettingsTab::History => render_history_tab(ui, view, &mut actions),
                                 SettingsTab::System => render_system_tab(ui, view, &mut actions),
                                 SettingsTab::About => {
                                     render_about_tab(
@@ -682,6 +698,28 @@ fn validate_new_master_password(pw: &str, confirm: &str, locale: Locale) -> Resu
         .to_owned());
     }
     Ok(())
+}
+
+/// Row for the time without activity after which something happens, in seconds (`0` = never).
+pub fn timeout_row(
+    ui: &mut egui::Ui,
+    pal: &AppPalette,
+    id: &str,
+    label: &str,
+    secs: &mut u64,
+    choices: &[u64],
+    locale: Locale,
+) -> egui::Response {
+    let mut choices = choices.to_vec();
+    if !choices.contains(secs) {
+        choices.push(*secs);
+        choices.sort_unstable();
+    }
+    setting_row(ui, pal, label, None, |ui, width| {
+        drop_down(ui, pal, id, width, secs, &choices, |secs| {
+            timeout_option_label(locale, secs)
+        })
+    })
 }
 
 fn timeout_option_label(locale: Locale, secs: u64) -> String {
@@ -948,25 +986,10 @@ fn render_vault_timeout(
     actions: &mut SettingsActions,
 ) {
     let mut timeout = ps.vault_timeout_secs;
-    let mut options = vec![0u64, 60, 300, 900, 1800, 3600];
-    if !options.contains(&timeout) {
-        options.push(timeout);
-        options.sort_unstable();
-    }
     let label = t(loc, "Boştayken kilitle", "Lock when idle");
-    if setting_row(ui, pal, label, None, |ui, width| {
-        drop_down(
-            ui,
-            pal,
-            "settings_vault_timeout",
-            width,
-            &mut timeout,
-            &options,
-            |secs| timeout_option_label(loc, secs),
-        )
-    })
-    .changed()
-    {
+    let choices = [0, 60, 300, 900, 1800, 3600];
+    let id = "settings_vault_timeout";
+    if timeout_row(ui, pal, id, label, &mut timeout, &choices, loc).changed() {
         actions.vault_action = Some(VaultSettingsAction::SetTimeoutSecs(timeout));
     }
 }
@@ -1481,6 +1504,106 @@ fn render_removal_controls(
     }
 }
 
+fn render_history_tab(ui: &mut egui::Ui, view: &SettingsView<'_>, actions: &mut SettingsActions) {
+    let loc = view.locale;
+    let pal = view.palette;
+    card(ui, pal, |ui| {
+        let mut keep = view.keep_history;
+        let label = t(
+            loc,
+            "Bağlantı geçmişini tut",
+            "Keep a history of connections",
+        );
+        let description = t(
+            loc,
+            "Biten bağlantılar yalnızca bu bilgisayarda saklanır.",
+            "Finished connections are only stored on this computer.",
+        );
+        if switch_row(ui, pal, &mut keep, label, Some(description)).changed() {
+            actions.set_keep_history = Some(keep);
+        }
+        if !view.history.is_empty() {
+            let label = t(loc, "Geçmişi sil", "Delete the history");
+            actions.clear_history = setting_row(ui, pal, label, None, |ui, _| {
+                ui.add(secondary_button(pal, t(loc, "Temizle", "Clear")))
+            })
+            .clicked();
+        }
+    });
+    for (incoming, heading) in [
+        (false, t(loc, "Bağlandıklarım", "Connections I made")),
+        (
+            true,
+            t(
+                loc,
+                "Bu bilgisayara bağlananlar",
+                "Connections to this computer",
+            ),
+        ),
+    ] {
+        let mut entries = view
+            .history
+            .iter()
+            .filter(|entry| entry.incoming == incoming)
+            .peekable();
+        if entries.peek().is_none() {
+            continue;
+        }
+        form_group(ui, heading);
+        card(ui, pal, |ui| {
+            for entry in entries {
+                block_row(ui, pal, |ui| render_history_entry(ui, entry, loc, pal));
+            }
+        });
+    }
+}
+
+fn render_history_entry(ui: &mut egui::Ui, entry: &HistoryEntry, loc: Locale, pal: &AppPalette) {
+    ui.spacing_mut().item_spacing.y = 1.0;
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(caption(pal, local_date_time(entry.started_unix, loc)));
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let name = match &entry.user {
+                    Some(user) => format!("{user} · {}", entry.peer),
+                    None => entry.peer.clone(),
+                };
+                ui.add(egui::Label::new(name).truncate());
+            });
+        });
+    });
+    let length = duration_label(entry.ended_unix - entry.started_unix, loc);
+    let detail = format!("{length} · {}", entry.security);
+    ui.add(egui::Label::new(caption(pal, detail)).truncate());
+}
+
+/// Date and time of day of a unix timestamp in the time zone of this computer.
+fn local_date_time(unix: i64, locale: Locale) -> String {
+    let utc = OffsetDateTime::from_unix_timestamp(unix).unwrap_or(OffsetDateTime::UNIX_EPOCH);
+    let time = utc.to_offset(UtcOffset::local_offset_at(utc).unwrap_or(UtcOffset::UTC));
+    let (year, month, day) = (time.year(), u8::from(time.month()), time.day());
+    let (hour, minute) = (time.hour(), time.minute());
+    match locale {
+        Locale::Tr => format!("{day:02}.{month:02}.{year} {hour:02}:{minute:02}"),
+        Locale::En => format!("{year}-{month:02}-{day:02} {hour:02}:{minute:02}"),
+    }
+}
+
+/// How long something took, to the minute.
+fn duration_label(secs: i64, locale: Locale) -> String {
+    let (hour, minute) = match locale {
+        Locale::Tr => ("sa", "dk"),
+        Locale::En => ("h", "min"),
+    };
+    let minutes = secs / 60;
+    match (minutes / 60, minutes % 60) {
+        (0, ..1) => t(locale, "1 dakikadan kısa", "Less than a minute").to_owned(),
+        (0, minutes) => format!("{minutes} {minute}"),
+        (hours, 0) => format!("{hours} {hour}"),
+        (hours, minutes) => format!("{hours} {hour} {minutes} {minute}"),
+    }
+}
+
 fn render_system_tab(ui: &mut egui::Ui, view: &SettingsView<'_>, actions: &mut SettingsActions) {
     let loc = view.locale;
     let pal = view.palette;
@@ -1732,6 +1855,8 @@ mod tests {
                             palette: &palette,
                             startup_update_check: true,
                             save_thumbnails: true,
+                            keep_history: true,
+                            history: &[],
                             update_checking: false,
                             association: Some(AssociationStatus::User),
                             update_available_version: None,
@@ -1811,6 +1936,8 @@ mod tests {
                         palette: &palette,
                         startup_update_check: true,
                         save_thumbnails: true,
+                        keep_history: true,
+                        history: &[],
                         update_checking: false,
                         association: Some(AssociationStatus::User),
                         update_available_version: None,
@@ -1886,6 +2013,8 @@ mod tests {
                         palette: &palette,
                         startup_update_check: true,
                         save_thumbnails: true,
+                        keep_history: true,
+                        history: &[],
                         update_checking: false,
                         association: Some(AssociationStatus::User),
                         update_available_version: None,
@@ -1906,5 +2035,23 @@ mod tests {
         assert!(text.contains("Master password vault"));
         assert!(text.contains("Locked"));
         assert!(text.contains("Confirm deletion"));
+    }
+
+    #[test]
+    fn history_times_are_short_and_readable() {
+        for (secs, turkish, english) in [
+            (-5, "1 dakikadan kısa", "Less than a minute"),
+            (59, "1 dakikadan kısa", "Less than a minute"),
+            (60, "1 dk", "1 min"),
+            (3_600, "1 sa", "1 h"),
+            (9_300, "2 sa 35 dk", "2 h 35 min"),
+        ] {
+            assert_eq!(duration_label(secs, Locale::Tr), turkish);
+            assert_eq!(duration_label(secs, Locale::En), english);
+        }
+        // Noon on 2026-06-15 is the same day in every time zone up to 12 hours away.
+        let noon = 1_781_524_800;
+        assert!(local_date_time(noon, Locale::Tr).starts_with("15.06.2026 "));
+        assert!(local_date_time(noon, Locale::En).starts_with("2026-06-15 "));
     }
 }

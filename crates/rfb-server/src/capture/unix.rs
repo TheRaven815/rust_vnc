@@ -10,7 +10,9 @@ use std::process::Command;
 use rfb_core::Rect;
 use rfb_framebuffer::OutputPixelOrder;
 
-use crate::capture::{CaptureBackendKind, CapturedFrame, MonitorInfo, ScreenCapturer};
+use crate::capture::{
+    CaptureBackendKind, CapturedFrame, MonitorInfo, ScreenCapturer, SharedScreens,
+};
 #[cfg(target_os = "macos")]
 use crate::encoder::TileDiffer;
 use crate::error::ServerError;
@@ -148,14 +150,14 @@ impl ScreenCapturer for UnixScreenCapturer {
         }
     }
 
-    fn select_monitor(&mut self, index: Option<usize>) -> Result<(), ServerError> {
+    fn select_screens(&mut self, screens: SharedScreens) -> Result<(), ServerError> {
         #[cfg(target_os = "linux")]
         {
-            self.inner.select_monitor(index)
+            self.inner.select_screens(screens)
         }
         #[cfg(target_os = "macos")]
         {
-            if index.is_some_and(|i| i != 0) {
+            if !matches!(screens, SharedScreens::Default | SharedScreens::Monitor(0)) {
                 return Err(ServerError::Capture(
                     "only the main display can be shared on macOS".to_owned(),
                 ));
@@ -184,6 +186,7 @@ impl ScreenCapturer for UnixScreenCapturer {
                 width,
                 height,
                 origin: (0, 0),
+                screens: std::sync::Arc::default(),
                 order: OutputPixelOrder::Rgba8,
                 pixels: pixels.into(),
                 move_rects: Vec::new(),

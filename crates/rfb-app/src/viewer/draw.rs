@@ -12,7 +12,9 @@ use super::input::apply_session_cursor;
 use super::passwords::{CredentialStatus, PendingVaultAction, VaultOpKind};
 use super::window_frame::FrameAction;
 use super::{ANIMATION_FRAME_INTERVAL, MainTab, ViewerApp, WindowRole, window_frame};
-use crate::address_book::{AddressBookActions, AddressBookView, render_address_book};
+use crate::address_book::{
+    AddressBookActions, AddressBookView, SidebarFilter, render_address_book,
+};
 use crate::dialogs::{
     AuthDialogAction, ConnectingEntry, UpdateDialogAction, VaultUnlockDialogAction,
     render_auth_dialog, render_connecting_modal, render_security_prompt_modal,
@@ -155,6 +157,9 @@ impl ViewerApp {
 
                     match self.active_tab {
                         MainTab::AddressBook => {
+                            if self.address_book.filter == SidebarFilter::ThisDevice {
+                                self.inbound_server.refresh_monitors();
+                            }
                             let view = AddressBookView {
                                 bookmarks: &self.bookmarks,
                                 recents: &self.recents,
@@ -268,6 +273,8 @@ impl ViewerApp {
                         palette: &palette,
                         startup_update_check: self.startup_update_check,
                         save_thumbnails: self.save_thumbnails,
+                        keep_history: self.keep_history,
+                        history: &self.history,
                         update_checking: self.update_checking,
                         association: self.association,
                         update_available_version: self

@@ -20,7 +20,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::encoder::JpegTiles;
 use crate::{
-    CaptureBackendKind, CapturedFrame, MonitorInfo, ScreenCapturer, ServerError, TileDiffer,
+    CaptureBackendKind, CapturedFrame, MonitorInfo, ScreenCapturer, ServerError, SharedScreens,
+    TileDiffer,
 };
 
 type Slot = Arc<Mutex<Option<CapturedFrame>>>;
@@ -80,10 +81,10 @@ impl ScreenCapturer for Capture {
         vec![self.monitor.clone()]
     }
 
-    fn select_monitor(&mut self, index: Option<usize>) -> Result<(), ServerError> {
-        if index.is_some_and(|i| i != 0) {
+    fn select_screens(&mut self, screens: SharedScreens) -> Result<(), ServerError> {
+        if screens != SharedScreens::Default {
             return Err(ServerError::Capture(
-                "Only the portal-selected display is available".into(),
+                "on Wayland the system dialog decides which monitor is shared".into(),
             ));
         }
         Ok(())
@@ -554,6 +555,7 @@ fn pack_transformed(
         width,
         height,
         origin: (0, 0),
+        screens: Arc::default(),
         order,
         pixels: pixels.into(),
         move_rects: Vec::new(),

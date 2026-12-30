@@ -243,6 +243,7 @@ impl ViewerApp {
                         return;
                     }
                     if !s.view_only && (is_on_viewport(pos) || dragging) {
+                        s.last_input = Instant::now();
                         // The next move replaces this one.
                         s.input_tx.send_lossy(SessionInput::ExtendedPointerEvent {
                             button_mask: s.button_mask,
@@ -279,6 +280,7 @@ impl ViewerApp {
                 if s.view_only {
                     return;
                 }
+                s.last_input = Instant::now();
                 let had_buttons = s.button_mask != 0 || s.extended_button_mask != 0;
                 if let Some(bit) = mouse_button_bit(*button) {
                     if *state == ElementState::Pressed {
@@ -317,6 +319,7 @@ impl ViewerApp {
                     return;
                 }
                 if let Some((fx, fy)) = layout_viewport_to_framebuffer(pos, &layout, fb_w, fb_h) {
+                    s.last_input = Instant::now();
                     for bit in s.scroll.push(*delta) {
                         let _ = s.input_tx.send(SessionInput::PointerEvent {
                             button_mask: s.button_mask | bit,

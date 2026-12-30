@@ -7,6 +7,7 @@ use rfb_client::{
     ClipboardConfig, CursorShape, QueueSender, SessionInfo, SessionInput, SessionStats,
     SharedFramebuffer,
 };
+use rfb_config::HistoryEntry;
 use rfb_core::keysym::sym;
 use rfb_core::{CloseReason, Screen, XvpCode};
 use rfb_crypto::EncryptionLevel;
@@ -146,13 +147,19 @@ pub struct ChatMessage {
     pub timestamp: String,
 }
 
+/// A connection that the server closed after at least this long without input was probably
+/// closed for being idle. The shortest limit in common use is five minutes; the server measures
+/// a little less than the viewer does.
+const IDLE_CLOSE: Duration = Duration::from_secs(4 * 60 + 50);
+
 /// Auto-reconnect exponential backoff state displayed when a session drops unexpectedly.
 #[derive(Debug, Clone)]
 pub struct ReconnectState {
     /// Attempt counter (`1`, `2`, `3`, ...).
     pub attempt: u32,
-    /// Instant when the next reconnect attempt will automatically trigger.
-    pub next_attempt_at: Instant,
+    /// Instant when the next reconnect attempt will automatically trigger. `None` waits for the
+    /// user.
+    pub next_attempt_at: Option<Instant>,
     /// Current delay in seconds (`2 -> 4 -> 8 -> 16 -> 30`).
     pub delay_secs: u64,
     /// Options of the new connection.
@@ -174,12 +181,27 @@ impl ReconnectState {
         if secs > 30 { 30 } else { secs }
     }
 
-    /// Remaining seconds until the next automatic retry.
+    /// The first attempt after `session` was closed.
     #[must_use]
-    pub fn remaining_secs(&self) -> u64 {
-        self.next_attempt_at
-            .saturating_duration_since(Instant::now())
-            .as_secs()
+    pub fn after_close(session: &SessionTab, reason: CloseReason) -> Self {
+        let delay_secs = Self::backoff_secs(1);
+        // Reconnecting by itself would keep a forgotten session open forever.
+        let idle = reason == CloseReason::RemoteDisconnect
+            && !session.view_only
+            && session.last_input.elapsed() >= IDLE_CLOSE;
+        Self {
+            attempt: 1,
+            next_attempt_at: (!idle).then(|| Instant::now() + Duration::from_secs(delay_secs)),
+            delay_secs,
+            options: LaunchOptions::from_session(session),
+        }
+    }
+
+    /// Seconds until the next automatic attempt, if there will be one.
+    #[must_use]
+    pub fn remaining_secs(&self) -> Option<u64> {
+        let next = self.next_attempt_at?;
+        Some(next.saturating_duration_since(Instant::now()).as_secs())
     }
 }
 
@@ -505,6 +527,10 @@ pub struct SessionTab {
     pub thumbnail_saved: bool,
     /// When the session became connected (used to wait ~1.5s before snapping thumbnail).
     pub connected_at: Instant,
+    /// Start of the connection as UTC unix timestamp, until it is in the history.
+    pub started_unix: Option<i64>,
+    /// When a key or the mouse was last used in this session.
+    pub last_input: Instant,
     /// Detached window ID (`None` = docked as a tab in main window).
     pub detached_window: Option<winit::window::WindowId>,
 }
@@ -553,8 +579,21 @@ impl SessionTab {
         }
     }
 
+    /// The connection for the history once it has ended. `None` if it is already there.
+    pub fn take_history(&mut self) -> Option<HistoryEntry> {
+        Some(HistoryEntry {
+            incoming: false,
+            started_unix: self.started_unix.take()?,
+            ended_unix: unix_now(),
+            peer: self.target.clone(),
+            user: Some(self.username.trim().to_owned()).filter(|user| !user.is_empty()),
+            security: self.info.security_detail.clone(),
+        })
+    }
+
     /// Queues a translated key event for the remote side.
-    pub fn send_key(&self, key: TranslatedKey) {
+    pub fn send_key(&mut self, key: TranslatedKey) {
+        self.last_input = Instant::now();
         let _ = self.input_tx.send(SessionInput::ExtendedKeyEvent {
             down: key.down,
             keysym: key.keysym,
@@ -591,6 +630,12 @@ impl SessionTab {
             &self.info.desktop_name
         }
     }
+}
+
+/// The current time as UTC unix timestamp.
+#[must_use]
+pub fn unix_now() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
 }
 
 /// Formats local current `HH:MM:SS` timestamp for chat messages (falling back to UTC only if

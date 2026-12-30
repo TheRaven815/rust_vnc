@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{BufMut, BytesMut};
 use rfb_core::clipboard::{
@@ -99,6 +99,13 @@ pub enum ServerEvent {
         /// Rejection reason.
         reason: String,
     },
+    /// The connection to a waiting viewer could not be opened.
+    ReverseFailed {
+        /// Address that was entered.
+        target: String,
+        /// What went wrong.
+        reason: String,
+    },
     /// Privacy Mode is switched on, but the computer refused part of it: people near it may
     /// still see the screen or use the keyboard and mouse.
     PrivacyIncomplete {
@@ -139,6 +146,8 @@ pub struct ConnectionContext {
     pub sideband_tx: broadcast::Sender<SidebandEvent>,
     /// Allow `ClientInit.shared == false` to disconnect other viewers (`AlwaysShared` if `false`).
     pub disconnect_others_on_non_shared: bool,
+    /// Disconnects a viewer that does nothing for this long. Viewers that may only watch stay.
+    pub idle_timeout: Option<Duration>,
     /// Server shutdown token.
     pub server_cancel: CancellationToken,
     /// Timeouts for the pre-authentication handshake (banner and overall).
@@ -362,6 +371,8 @@ pub async fn run_server_connection(
         clipboard: ViewerClipboard::default(),
         late_clipboard: None,
         desktop_size,
+        screens: Arc::default(),
+        idle_since: Instant::now(),
         damage: Damage::new(desktop_size.0, desktop_size.1),
         last_sequence: None,
         request: None,
@@ -379,9 +390,9 @@ pub async fn run_server_connection(
         } => Ok(()),
     };
     match result {
-        Ok(()) => {
+        Ok(()) | Err(ServerError::Idle) => {
             let _ = tokio::time::timeout(CLOSE_TIMEOUT, write).await;
-            Ok(())
+            result
         }
         Err(err) if is_disconnect(&err) => Ok(()),
         Err(err) => Err(err),
@@ -441,6 +452,10 @@ struct ViewerSession {
     late_clipboard: Option<String>,
     file_transfer: ServerFileTransfer,
     desktop_size: (u16, u16),
+    /// Places of the monitors the viewer knows about.
+    screens: Arc<[Rect]>,
+    /// When the viewer last did something.
+    idle_since: Instant,
     damage: Damage,
     /// Sequence number of the last frame added to `damage`.
     last_sequence: Option<u64>,
@@ -453,7 +468,12 @@ struct ViewerSession {
 impl ViewerSession {
     /// Runs until the viewer disconnects or has to go. Never waits for data to be written.
     async fn run(mut self) -> Result<(), ServerError> {
-        let sees_screen = self.principal.permissions.view_screen;
+        let permissions = self.principal.permissions;
+        let sees_screen = permissions.view_screen;
+        let idle_timeout = self
+            .ctx
+            .idle_timeout
+            .filter(|_| permissions.keyevents || permissions.pointerevents);
         loop {
             if sees_screen {
                 self.start_update()?;
@@ -468,12 +488,16 @@ impl ViewerSession {
                 && self.file_transfer.has_active_download()
                 && queued < MAX_QUEUED_DOWNLOAD;
             if downloading && let Some(chunk) = self.file_transfer.next_download_message() {
+                self.idle_since = Instant::now();
                 self.outbox.send(&chunk)?;
             }
 
             tokio::select! {
                 biased;
                 () = self.ctx.server_cancel.cancelled() => return Ok(()),
+                () = idle_for(self.idle_since, idle_timeout) => {
+                    return Err(ServerError::Idle);
+                }
                 event = self.sideband.recv() => {
                     if let Ok(event) = event && !self.handle_sideband(event)? {
                         return Ok(());
@@ -535,11 +559,20 @@ impl ViewerSession {
         };
 
         let size = (frame.width, frame.height);
-        if size != self.desktop_size {
-            let resize = resize_message(&encoder, size);
+        if size == self.desktop_size {
+            if encoder.supports_extended_desktop_size && frame.screens != self.screens {
+                self.encoder = Some(encoder);
+                self.outbox
+                    .send_update(extended_desktop_size((0, 0), size, &frame.screens));
+                self.screens = Arc::clone(&frame.screens);
+                return Ok(());
+            }
+        } else {
+            let resize = resize_message(&encoder, size, &frame.screens);
             self.encoder = Some(encoder);
             self.outbox.send_update(resize?);
             self.desktop_size = size;
+            self.screens = Arc::clone(&frame.screens);
             // The viewer asks again for the new size. Continuous updates go on for all of it.
             self.request = None;
             if self.continuous_area.is_some() {
@@ -662,6 +695,9 @@ impl ViewerSession {
     #[allow(clippy::too_many_lines)]
     async fn handle_message(&mut self, msg: ClientMessage) -> Result<(), ServerError> {
         let permissions = self.principal.permissions;
+        if is_activity(&msg) {
+            self.idle_since = Instant::now();
+        }
         match msg {
             ClientMessage::SetPixelFormat(pf) => {
                 self.idle_encoder().await?.pixel_format = pf;
@@ -808,9 +844,8 @@ impl ViewerSession {
                 // The host's display is not resized. Reply that this client's change (1) is
                 // administratively prohibited (1), so the viewer knows why nothing happened.
                 if self.idle_encoder().await?.supports_extended_desktop_size {
-                    let (width, height) = self.desktop_size;
-                    self.outbox
-                        .send_bytes(extended_desktop_size(1, 1, width, height));
+                    let reply = extended_desktop_size((1, 1), self.desktop_size, &self.screens);
+                    self.outbox.send_bytes(reply);
                 }
             }
             ClientMessage::QemuAudioEnable { .. } | ClientMessage::QemuAudioSetFormat { .. } => {}
@@ -837,13 +872,37 @@ async fn job_output(job: &mut Option<EncodeJob>) -> Result<EncodeOutput, tokio::
     }
 }
 
+/// Finishes when nothing happened for `timeout` since `start`, or never without a timeout.
+async fn idle_for(start: Instant, timeout: Option<Duration>) {
+    match timeout {
+        Some(timeout) => tokio::time::sleep_until((start + timeout).into()).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Whether a person caused this message. Viewers send the others on their own.
+const fn is_activity(msg: &ClientMessage) -> bool {
+    matches!(
+        msg,
+        ClientMessage::KeyEvent { .. }
+            | ClientMessage::QemuExtendedKeyEvent { .. }
+            | ClientMessage::PointerEvent { .. }
+            | ClientMessage::ExtendedPointerEvent { .. }
+            | ClientMessage::ClientCutText(_)
+            | ClientMessage::ExtendedCutText(_)
+            | ClientMessage::TextChat(_)
+            | ClientMessage::FileTransfer { .. }
+    )
+}
+
 /// Tells the viewer about a new screen size, in the way it understands.
 fn resize_message(
     encoder: &ClientEncoderState,
     (width, height): (u16, u16),
+    screens: &[Rect],
 ) -> Result<Vec<u8>, ServerError> {
     if encoder.supports_extended_desktop_size {
-        return Ok(extended_desktop_size(0, 0, width, height));
+        return Ok(extended_desktop_size((0, 0), (width, height), screens));
     }
     if !encoder.supports_desktop_size {
         return Err(ServerError::Capture(
@@ -859,24 +918,35 @@ fn resize_message(
     Ok(out)
 }
 
-/// A `FramebufferUpdate` with only an `ExtendedDesktopSize (-308)` rectangle.
-fn extended_desktop_size(reason: u16, status: u16, width: u16, height: u16) -> Vec<u8> {
+/// A `FramebufferUpdate` with only an `ExtendedDesktopSize (-308)` rectangle. Without `screens`
+/// there is one, as large as the desktop.
+fn extended_desktop_size(
+    (reason, status): (u16, u16),
+    (width, height): (u16, u16),
+    screens: &[Rect],
+) -> Vec<u8> {
+    let whole = [Rect::new(0, 0, width, height)];
+    let screens = if screens.is_empty() { &whole } else { screens };
+    // More monitors than viewers accept are left out; their part of the desktop stays visible.
+    let count = u8::try_from(screens.len().min(MAX_EXTENDED_DESKTOP_SCREENS)).unwrap_or(u8::MAX);
     let mut out = vec![0, 0, 0, 1];
     RectHeader {
         rect: Rect::new(reason, status, width, height),
         encoding: EncodingId::Pseudo(PseudoEncoding::ExtendedDesktopSize),
     }
     .encode(&mut out);
-    out.extend_from_slice(&[1, 0, 0, 0]);
-    Screen {
-        id: 0,
-        x: 0,
-        y: 0,
-        width,
-        height,
-        flags: 0,
+    out.extend_from_slice(&[count, 0, 0, 0]);
+    for (id, screen) in (0..u32::from(count)).zip(screens) {
+        Screen {
+            id,
+            x: screen.x,
+            y: screen.y,
+            width: screen.width,
+            height: screen.height,
+            flags: 0,
+        }
+        .encode(&mut out);
     }
-    .encode(&mut out);
     out
 }
 
@@ -1191,6 +1261,7 @@ mod tests {
             disconnect_others_on_non_shared: false,
             server_cancel: CancellationToken::new(),
             handshake_timeouts: HandshakeTimeouts::default(),
+            idle_timeout: None,
             auth_limiter: Arc::new(AuthRateLimiter::new(
                 crate::limits::AuthRateLimiterConfig::default(),
             )),

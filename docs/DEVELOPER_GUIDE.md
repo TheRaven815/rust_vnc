@@ -24,6 +24,7 @@
 - Texts of the interface are written where they are shown, as `t(locale, "Türkçe", "English")`. Other crates contain no translated texts.
 - `LaunchOptions` in `crates/rfb-app/src/launch.rs` describes a connection. Address book entries, `vnc://` addresses, `.vnc` files, reconnects and redirects are converted there and nowhere else.
 - Limits for data from a server are in `rfb-decode`; the framing layer and the decoders share them through `wire.rs` and `rre.rs`.
+- A server password is a `rfb_server::Password`, either the text or an Argon2id hash. Security types that need the text ask with `Password::text` and are not offered without it.
 - [DESIGN.md](DESIGN.md) describes the interface.
 
 ## Build & Quality Gates

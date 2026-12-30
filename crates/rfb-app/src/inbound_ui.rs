@@ -6,25 +6,34 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use rfb_config::AppStore;
+use rfb_config::{AppStore, HistoryEntry};
 use rfb_server::{
-    ApprovalDecision, AuthConfig, ChannelApprover, ConnectionApprover, PendingApproval,
-    PrivacyConfig, RfbServer, Role, ServerConfig, ServerError, ServerEvent, ServerHandle,
-    StaticApprover,
+    ApprovalDecision, AuthConfig, ChannelApprover, ConnectionApprover, MonitorInfo, Password,
+    PendingApproval, PrivacyConfig, RfbServer, Role, ServerConfig, ServerError, ServerEvent,
+    ServerHandle, SharedScreens, StaticApprover, list_monitors,
 };
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle as RuntimeHandle;
 use tokio::sync::{mpsc, oneshot};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::dialogs::{modal_buttons, modal_title, password_field, render_signature, show_modal};
 use crate::i18n::{Locale, t};
+use crate::session_state::unix_now;
+use crate::settings_ui::timeout_row;
 use crate::theme::{
-    AppPalette, Notice, block_row, caption, card, drop_down, form_group, hint, notice,
-    paint_status_dot, primary_button, secondary_button, setting_row, switch_row, text_field, title,
+    AppPalette, CONTROL_HEIGHT, Notice, block_row, caption, card, drop_down, form_group, hint,
+    notice, paint_status_dot, primary_button, secondary_button, setting_row, switch_row,
+    text_field, title,
 };
+
+/// Id of the password field, whose undo history has to be cleared.
+pub const PASSWORD_EDIT_ID: &str = "inbound_server_password";
+
+/// How often the list of monitors is read again.
+const MONITOR_CHECK: Duration = Duration::from_secs(10);
 
 /// Active viewer metadata displayed in the "This Device" status panel.
 #[derive(Debug, Clone)]
@@ -39,6 +48,8 @@ pub struct ConnectedViewerEntry {
     pub role: Role,
     /// Negotiated security mechanism.
     pub security_detail: String,
+    /// Start of the connection as UTC unix timestamp.
+    pub started_unix: i64,
 }
 
 struct Startup {
@@ -67,6 +78,10 @@ pub struct InboundServerState {
     pub password: Zeroizing<String>,
     /// Toggle password visibility in the settings form.
     pub show_password: bool,
+    /// Keep a hash of the password for the next start.
+    pub remember_password: bool,
+    /// Hash of the last password while [`Self::remember_password`] is on.
+    pub saved_password: Option<Password>,
     /// Enable `VeNCrypt (19)` TLS 1.3 transport.
     pub enable_vencrypt_tls: bool,
     /// Enable `RA256 (129)` RSA-2048 + AES-256-EAX transport.
@@ -83,6 +98,17 @@ pub struct InboundServerState {
     pub lock_local_input: bool,
     /// Optional path to a custom `.jpg` / `.jpeg` privacy curtain image.
     pub curtain_jpeg_path: String,
+    /// What viewers see.
+    pub screens: SharedScreens,
+    /// Seconds without activity before a viewer is disconnected (`0` = never).
+    pub idle_timeout_secs: u64,
+    /// Address of a waiting viewer to connect to.
+    pub reverse_target: String,
+    /// Monitors of this computer.
+    pub monitors: Vec<MonitorInfo>,
+    monitors_read: Option<Instant>,
+    /// Connections that ended since [`Self::take_finished`] was called.
+    finished: Vec<HistoryEntry>,
     /// Running server handle, if active.
     handle: Option<ServerHandle>,
     startup: Option<Startup>,
@@ -119,6 +145,8 @@ impl Default for InboundServerState {
             max_viewers: 4,
             password: Zeroizing::new(String::new()),
             show_password: false,
+            remember_password: false,
+            saved_password: None,
             enable_vencrypt_tls: true,
             enable_ra256: true,
             allow_vnc_auth: false,
@@ -127,6 +155,12 @@ impl Default for InboundServerState {
             blank_screen: false,
             lock_local_input: false,
             curtain_jpeg_path: String::new(),
+            screens: SharedScreens::Default,
+            idle_timeout_secs: 0,
+            reverse_target: String::new(),
+            monitors: Vec::new(),
+            monitors_read: None,
+            finished: Vec::new(),
             handle: None,
             startup: None,
             approval_rx: None,
@@ -157,6 +191,17 @@ struct PersistedInboundConfig {
     blank_screen: bool,
     lock_local_input: bool,
     curtain_jpeg_path: String,
+    #[serde(default)]
+    remember_password: bool,
+    /// Argon2id hash, never the password itself.
+    #[serde(default)]
+    password_hash: Option<String>,
+    #[serde(default)]
+    screens: SharedScreens,
+    #[serde(default)]
+    idle_timeout_secs: u64,
+    #[serde(default)]
+    reverse_target: String,
 }
 
 impl InboundServerState {
@@ -181,12 +226,22 @@ impl InboundServerState {
             state.blank_screen = cfg.blank_screen;
             state.lock_local_input = cfg.lock_local_input;
             state.curtain_jpeg_path = cfg.curtain_jpeg_path;
+            state.remember_password = cfg.remember_password;
+            // Without a usable hash the password has to be entered again; see `login_password`.
+            state.saved_password = cfg
+                .password_hash
+                .filter(|_| cfg.remember_password)
+                .and_then(|hash| Password::from_stored(Zeroizing::new(hash)).ok())
+                .filter(|password| matches!(password, Password::Hash(_)));
+            state.screens = cfg.screens;
+            state.idle_timeout_secs = cfg.idle_timeout_secs.min(24 * 60 * 60);
+            state.reverse_target = cfg.reverse_target;
         }
         state
     }
 
-    /// Returns a job that saves the current non-secret inbound server settings (passwords are
-    /// never persisted in plaintext).
+    /// Returns a job that saves the settings. Of the password only its hash is saved, and only
+    /// if the user wants that.
     pub fn save_settings(&self) -> impl FnOnce(&AppStore) -> Result<(), String> + Send + use<> {
         let cfg = PersistedInboundConfig {
             bind_addr: self.bind_addr.clone(),
@@ -201,6 +256,14 @@ impl InboundServerState {
             blank_screen: self.blank_screen,
             lock_local_input: self.lock_local_input,
             curtain_jpeg_path: self.curtain_jpeg_path.clone(),
+            remember_password: self.remember_password,
+            password_hash: match &self.saved_password {
+                Some(Password::Hash(hash)) if self.remember_password => Some(hash.clone()),
+                _ => None,
+            },
+            screens: self.screens,
+            idle_timeout_secs: self.idle_timeout_secs,
+            reverse_target: self.reverse_target.trim().to_owned(),
         };
         move |store| {
             let json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
@@ -265,16 +328,87 @@ impl InboundServerState {
         self.handle.as_ref().map(|h| h.tls_cert_sha256.as_str())
     }
 
+    /// Reads the monitors of this computer now and then while they can be chosen.
+    pub fn refresh_monitors(&mut self) {
+        let fresh = |read: Instant| read.elapsed() < MONITOR_CHECK;
+        if !self.is_running() && !self.is_starting() && !self.monitors_read.is_some_and(fresh) {
+            self.monitors = list_monitors();
+            self.monitors_read = Some(Instant::now());
+        }
+    }
+
+    /// What can be shared. The primary monitor comes first in the list of monitors.
+    fn screen_choices(&self) -> Vec<SharedScreens> {
+        let mut choices = vec![SharedScreens::Default];
+        // The default is the primary monitor on Windows and everything elsewhere.
+        choices
+            .extend((usize::from(cfg!(windows))..self.monitors.len()).map(SharedScreens::Monitor));
+        if cfg!(windows) {
+            choices.push(SharedScreens::All);
+        }
+        if !choices.contains(&self.screens) {
+            choices.push(self.screens);
+        }
+        choices
+    }
+
+    fn screen_label(&self, screens: SharedScreens, locale: Locale) -> String {
+        match screens {
+            SharedScreens::Default if cfg!(windows) => t(locale, "Ana ekran", "Main screen").into(),
+            SharedScreens::Default | SharedScreens::All => {
+                t(locale, "Bütün ekranlar", "All screens").into()
+            }
+            SharedScreens::Monitor(index) => {
+                let name = format!("{} {}", t(locale, "Ekran", "Screen"), index + 1);
+                match self.monitors.get(index) {
+                    Some(monitor) => format!("{name} ({}×{})", monitor.width, monitor.height),
+                    None => name,
+                }
+            }
+        }
+    }
+
+    /// The password viewers need, or `None` to let everyone in, which only happens if no
+    /// password was ever meant to be used.
+    fn login_password(&mut self, locale: Locale) -> Result<Option<Password>, String> {
+        if self.password.is_empty() {
+            return match &self.saved_password {
+                Some(_) if self.allow_vnc_auth => Err(t(
+                    locale,
+                    "Eski istemciler parolanın kendisini gerektirir. Parolayı yeniden yazın.",
+                    "Old viewers need the password itself. Enter the password again.",
+                )
+                .to_owned()),
+                None if self.remember_password => Err(t(
+                    locale,
+                    "Kayıtlı parola yok. Bir parola yazın veya parolayı hatırlamayı kapatın.",
+                    "No password is saved. Enter one or stop remembering the password.",
+                )
+                .to_owned()),
+                saved => Ok(saved.clone()),
+            };
+        }
+        // Spaces around the password belong to it.
+        let text = Password::from(self.password.clone());
+        if !self.remember_password {
+            return Ok(Some(text));
+        }
+        let hash = Password::hash(&self.password).map_err(|err| err.to_string())?;
+        self.saved_password = Some(hash.clone());
+        if self.allow_vnc_auth {
+            return Ok(Some(text));
+        }
+        self.password.zeroize();
+        self.show_password = false;
+        Ok(Some(hash))
+    }
+
     /// Starts the embedded `rfb-server` instance on `rt_handle`.
-    pub fn start(&mut self, rt_handle: &RuntimeHandle) {
+    pub fn start(&mut self, rt_handle: &RuntimeHandle, locale: Locale) {
         if self.is_running() || self.is_starting() {
             return;
         }
         self.last_error = None;
-
-        // Preserve leading/trailing whitespace in passwords verbatim; only an empty password
-        // selects unauthenticated local testing mode.
-        let allow_none = self.password.is_empty();
 
         let curtain_jpeg = {
             let p = self.curtain_jpeg_path.trim();
@@ -290,6 +424,15 @@ impl InboundServerState {
             }
         };
 
+        let password = match self.login_password(locale) {
+            Ok(password) => password,
+            Err(err) => {
+                self.last_error = Some(err);
+                return;
+            }
+        };
+        let allow_none = password.is_none();
+
         let cfg = ServerConfig {
             bind_addr: self.bind_addr.trim().to_owned(),
             desktop_name: self.desktop_name.trim().to_owned(),
@@ -297,6 +440,9 @@ impl InboundServerState {
             max_viewers: self.max_viewers.clamp(1, 32),
             disconnect_others_on_non_shared: true,
             capture_interval: Duration::from_millis(25),
+            screens: self.screens,
+            idle_timeout: (self.idle_timeout_secs > 0)
+                .then(|| Duration::from_secs(self.idle_timeout_secs)),
             auth: AuthConfig {
                 enable_vencrypt_tls: self.enable_vencrypt_tls,
                 enable_ra256: self.enable_ra256 && !allow_none,
@@ -304,7 +450,7 @@ impl InboundServerState {
                 allow_x509_vnc: !allow_none,
                 allow_unencrypted_vnc_auth: self.allow_vnc_auth && !allow_none,
                 allow_none,
-                vnc_password: (!allow_none).then(|| self.password.clone()),
+                vnc_password: password,
                 default_role: self.default_role,
                 users: Vec::new(),
                 tls_subject_alt_names: vec![
@@ -379,6 +525,37 @@ impl InboundServerState {
         true
     }
 
+    /// Connects to the viewer that waits at [`Self::reverse_target`].
+    pub fn connect_to_viewer(&mut self) {
+        let target = self.reverse_target.trim();
+        if let Some(handle) = self.handle.as_ref().filter(|_| !target.is_empty()) {
+            handle.connect_to_viewer(target);
+            self.last_error = None;
+            self.push_log(format!("Connecting to the viewer at {target}"));
+        }
+    }
+
+    /// Takes the connections that ended since the last call.
+    pub fn take_finished(&mut self) -> Vec<HistoryEntry> {
+        std::mem::take(&mut self.finished)
+    }
+
+    /// Moves the viewers that `ended` picks from the connected to the finished ones.
+    fn finish_viewers(&mut self, ended: impl Fn(&ConnectedViewerEntry) -> bool) {
+        let ended_unix = unix_now();
+        let finished = self
+            .connected_viewers
+            .extract_if(.., |viewer| ended(viewer));
+        self.finished.extend(finished.map(|viewer| HistoryEntry {
+            incoming: true,
+            peer: viewer.peer,
+            user: viewer.username,
+            security: viewer.security_detail,
+            started_unix: viewer.started_unix,
+            ended_unix,
+        }));
+    }
+
     /// Stops the embedded `rfb-server` instance cleanly and releases Privacy Mode.
     pub fn stop(&mut self, rt_handle: &RuntimeHandle) {
         self.startup = None;
@@ -390,7 +567,7 @@ impl InboundServerState {
             rt_handle.block_on(handle.shutdown());
             self.push_log("Inbound VNC server stopped".to_owned());
         }
-        self.connected_viewers.clear();
+        self.finish_viewers(|_| true);
     }
 
     /// Polls incoming `ServerEvent`s and interactive `ApprovalRequest`s without blocking the UI.
@@ -407,7 +584,7 @@ impl InboundServerState {
             self.handle = None;
             self.approval_rx = None;
             self.pending_approvals.clear();
-            self.connected_viewers.clear();
+            self.finish_viewers(|_| true);
             self.push_log("Screen sharing ended; server stopped".into());
             return true;
         }
@@ -453,18 +630,23 @@ impl InboundServerState {
                         username: (!username.is_empty()).then_some(username),
                         role,
                         security_detail,
+                        started_unix: unix_now(),
                     });
                 }
                 ServerEvent::ViewerDisconnected {
                     connection_id,
                     reason,
                 } => {
-                    self.connected_viewers
-                        .retain(|v| v.connection_id != connection_id);
+                    self.finish_viewers(|viewer| viewer.connection_id == connection_id);
                     self.push_log(format!("Viewer #{connection_id} disconnected ({reason})"));
                 }
                 ServerEvent::ViewerRejected { peer, reason } => {
                     self.push_log(format!("Rejected connection from {peer}: {reason}"));
+                }
+                ServerEvent::ReverseFailed { target, reason } => {
+                    let message = format!("Could not connect to {target}: {reason}");
+                    self.push_log(message.clone());
+                    self.last_error = Some(message);
                 }
                 ServerEvent::PrivacyIncomplete { reason } => {
                     let message = format!("Privacy Mode is incomplete: {reason}");
@@ -513,6 +695,8 @@ pub struct InboundPanelActions {
     pub apply_privacy: bool,
     /// Persist edited inbound server settings to storage.
     pub save_settings: bool,
+    /// Connect to the waiting viewer at the entered address.
+    pub connect_to_viewer: bool,
 }
 
 const fn role_label(role: Role, locale: Locale) -> &'static str {
@@ -564,7 +748,7 @@ pub fn render_inbound_panel(
 
 fn render_server_status(
     ui: &mut egui::Ui,
-    state: &InboundServerState,
+    state: &mut InboundServerState,
     locale: Locale,
     pal: &AppPalette,
     actions: &mut InboundPanelActions,
@@ -650,7 +834,143 @@ fn render_server_status(
                 ui.add(egui::Label::new(caption(pal, detail)).truncate());
             });
         }
+        render_reverse_connection(ui, state, locale, pal, actions);
     });
+}
+
+/// Lets the user connect to a viewer that waits for this server.
+fn render_reverse_connection(
+    ui: &mut egui::Ui,
+    state: &mut InboundServerState,
+    locale: Locale,
+    pal: &AppPalette,
+    actions: &mut InboundPanelActions,
+) {
+    let label = t(locale, "Ters bağlantı", "Reverse connection");
+    let description = t(
+        locale,
+        "Bağlantı bekleyen bir bilgisayara buradan ulaşın.",
+        "Reach a computer that is waiting for a connection.",
+    );
+    setting_row(ui, pal, label, Some(description), |ui, width| {
+        let size = egui::vec2(width, CONTROL_HEIGHT);
+        let layout = egui::Layout::right_to_left(egui::Align::Center);
+        ui.allocate_ui_with_layout(size, layout, |ui| {
+            let ready = !state.reverse_target.trim().is_empty();
+            let button = secondary_button(pal, t(locale, "Bağlan", "Connect"));
+            let clicked = ui.add_enabled(ready, button).clicked();
+            let field = text_field(
+                ui,
+                ui.available_width(),
+                egui::TextEdit::singleline(&mut state.reverse_target)
+                    .hint_text(t(locale, "Adres", "Address")),
+            );
+            let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if clicked || (entered && ready) {
+                actions.connect_to_viewer = true;
+                actions.save_settings = true;
+            }
+            field
+        })
+        .inner
+    });
+}
+
+/// Lets the user choose what to share if there is a choice. Returns whether it changed.
+fn render_screen_row(
+    ui: &mut egui::Ui,
+    state: &mut InboundServerState,
+    locale: Locale,
+    pal: &AppPalette,
+) -> bool {
+    if state.monitors.len() < 2 && state.screens == SharedScreens::Default {
+        return false;
+    }
+    let choices = state.screen_choices();
+    let mut screens = state.screens;
+    let row = setting_row(
+        ui,
+        pal,
+        t(locale, "Paylaşılan ekran", "Shared screen"),
+        None,
+        |ui, width| {
+            let label = |choice| state.screen_label(choice, locale);
+            drop_down(
+                ui,
+                pal,
+                "inbound_screens",
+                width,
+                &mut screens,
+                &choices,
+                label,
+            )
+        },
+    );
+    state.screens = screens;
+    row.changed()
+}
+
+/// Returns whether a stored setting changed.
+fn render_password_rows(
+    ui: &mut egui::Ui,
+    state: &mut InboundServerState,
+    locale: Locale,
+    pal: &AppPalette,
+) -> bool {
+    let label = t(locale, "Parola", "Password");
+    let (description, saved) = if state.saved_password.is_some() {
+        (
+            t(
+                locale,
+                "Değiştirmek için yenisini yazın.",
+                "Enter another one to change it.",
+            ),
+            t(locale, "Kayıtlı parola", "Saved password"),
+        )
+    } else if state.remember_password {
+        (
+            t(
+                locale,
+                "Sunucu başlatılınca kaydedilir.",
+                "Saved when the server starts.",
+            ),
+            "",
+        )
+    } else {
+        (
+            t(
+                locale,
+                "Boş bırakılırsa parola sorulmaz.",
+                "Leave empty to connect without a password.",
+            ),
+            "",
+        )
+    };
+    // It is only stored when the server starts, so editing it does not change a setting.
+    setting_row(ui, pal, label, Some(description), |ui, width| {
+        password_field(
+            ui,
+            width,
+            egui::Id::unique(PASSWORD_EDIT_ID),
+            &mut state.password,
+            &mut state.show_password,
+            saved,
+            locale,
+            pal,
+        )
+    });
+    let label = t(locale, "Parolayı hatırla", "Remember the password");
+    let description = t(
+        locale,
+        "Parolanın kendisi değil, geri çevrilemeyen özeti saklanır.",
+        "Only a hash is stored, which does not reveal the password.",
+    );
+    let remember = &mut state.remember_password;
+    let changed = switch_row(ui, pal, remember, label, Some(description)).changed();
+    if !state.remember_password {
+        state.saved_password = None;
+    }
+    changed
 }
 
 /// Returns whether a stored setting changed.
@@ -675,25 +995,7 @@ fn render_access_form(
         text_field(ui, width, egui::TextEdit::singleline(&mut state.bind_addr))
     })
     .changed();
-    let label = t(locale, "Parola", "Password");
-    let description = t(
-        locale,
-        "Boş bırakılırsa parola sorulmaz.",
-        "Leave empty to connect without a password.",
-    );
-    // The password is never stored, so editing it does not count as a changed setting.
-    setting_row(ui, pal, label, Some(description), |ui, width| {
-        password_field(
-            ui,
-            width,
-            egui::Id::unique("inbound_server_password"),
-            &mut state.password,
-            &mut state.show_password,
-            "",
-            locale,
-            pal,
-        )
-    });
+    changed |= render_password_rows(ui, state, locale, pal);
     let label = t(locale, "Bağlananların yetkisi", "What viewers can do");
     changed |= setting_row(ui, pal, label, None, |ui, width| {
         drop_down(
@@ -706,6 +1008,17 @@ fn render_access_form(
             |role| role_label(role, locale),
         )
     })
+    .changed();
+    changed |= render_screen_row(ui, state, locale, pal);
+    changed |= timeout_row(
+        ui,
+        pal,
+        "inbound_idle_timeout",
+        t(locale, "Boştaki bağlantıyı kapat", "Close idle connections"),
+        &mut state.idle_timeout_secs,
+        &[0, 300, 600, 1800, 3600],
+        locale,
+    )
     .changed();
     for (value, label, description) in [
         (
@@ -891,5 +1204,203 @@ pub fn render_inbound_approval_modal(
             pending.request.peer_display, decision
         ));
         let _ = pending.respond.send(decision);
+    }
+}
+
+#[cfg(test)]
+impl InboundServerState {
+    /// Runs a server that shows an empty picture and can only be reached from this computer.
+    #[allow(clippy::expect_used)]
+    pub fn run_test_server(&mut self, runtime: &tokio::runtime::Runtime) {
+        let cfg = ServerConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            rsa_bits: 1024,
+            auth: AuthConfig {
+                vnc_password: Some("password".into()),
+                ..AuthConfig::default()
+            },
+            ..ServerConfig::default()
+        };
+        let started = runtime.block_on(RfbServer::start_with_backends(
+            cfg,
+            Box::new(rfb_server::SyntheticCapturer::new(64, 64)),
+            Box::new(rfb_server::RecordingInputInjector::new()),
+            Arc::new(StaticApprover::allow()),
+        ));
+        self.handle = Some(started.expect("the test server starts"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::apply_theme;
+    use crate::viewer::text_rect;
+
+    const LOCALE: Locale = Locale::En;
+
+    fn hash_of(state: &InboundServerState) -> Option<Password> {
+        state.saved_password.clone()
+    }
+
+    #[test]
+    fn remembered_password_is_only_stored_as_a_hash() -> Result<(), String> {
+        let store = AppStore::open_in_memory().map_err(|err| err.to_string())?;
+        let mut state = InboundServerState::default();
+        assert_eq!(
+            state.login_password(LOCALE)?,
+            None,
+            "open without a password"
+        );
+
+        state.password = Zeroizing::new("a secret word".to_owned());
+        assert_eq!(
+            state.login_password(LOCALE)?,
+            Some("a secret word".into()),
+            "not remembered"
+        );
+        assert_eq!(hash_of(&state), None);
+
+        state.remember_password = true;
+        let used = state.login_password(LOCALE)?.ok_or("no password")?;
+        assert!(used.text().is_none() && used.verify("a secret word"));
+        assert!(state.password.is_empty(), "the text is not needed any more");
+
+        state.save_settings()(&store)?;
+        let raw = store
+            .get_setting(INBOUND_SETTINGS_KEY)
+            .map_err(|err| err.to_string())?
+            .ok_or("nothing saved")?;
+        assert!(!raw.contains("secret"));
+        let mut loaded = InboundServerState::load_from_store(&store);
+        assert_eq!(loaded.login_password(LOCALE)?, Some(used));
+
+        // Forgetting it removes the hash from the database.
+        loaded.remember_password = false;
+        loaded.save_settings()(&store)?;
+        assert_eq!(hash_of(&InboundServerState::load_from_store(&store)), None);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_or_unusable_saved_password_never_opens_the_server() -> Result<(), String> {
+        let store = AppStore::open_in_memory().map_err(|err| err.to_string())?;
+        let mut state = InboundServerState {
+            remember_password: true,
+            ..InboundServerState::default()
+        };
+        assert!(state.login_password(LOCALE).is_err(), "nothing saved yet");
+
+        // Old viewers need the text, which is not saved.
+        state.password = Zeroizing::new("password".to_owned());
+        state.allow_vnc_auth = true;
+        assert_eq!(state.login_password(LOCALE)?, Some("password".into()));
+        assert!(hash_of(&state).is_some());
+        state.password.clear();
+        assert!(state.login_password(LOCALE).is_err());
+
+        for damaged in ["$argon2id$v=19$m=1", "plain", ""] {
+            state.allow_vnc_auth = false;
+            state.saved_password = Some(Password::Hash(damaged.to_owned()));
+            state.save_settings()(&store)?;
+            let mut loaded = InboundServerState::load_from_store(&store);
+            assert!(loaded.login_password(LOCALE).is_err(), "{damaged:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ended_viewers_reach_the_history_once() {
+        let mut state = InboundServerState::default();
+        for connection_id in 1..=3 {
+            state.connected_viewers.push(ConnectedViewerEntry {
+                connection_id,
+                peer: format!("192.0.2.{connection_id}:5000"),
+                username: None,
+                role: Role::Admin,
+                security_detail: "TLS".to_owned(),
+                started_unix: 7,
+            });
+        }
+        state.finish_viewers(|viewer| viewer.connection_id == 2);
+        let first = state.take_finished();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].incoming && first[0].peer == "192.0.2.2:5000");
+        assert!(first[0].started_unix == 7 && first[0].ended_unix > 7);
+        state.finish_viewers(|_| true);
+        assert_eq!(state.take_finished().len(), 2);
+        assert!(state.take_finished().is_empty() && state.connected_viewers.is_empty());
+    }
+
+    #[test]
+    fn reverse_connection_needs_an_address_and_a_running_server() -> std::io::Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let ctx = egui::Context::default();
+        crate::theme::configure_fonts(&ctx);
+        let palette = apply_theme(&ctx, true);
+        let mut state = InboundServerState::default();
+        state.run_test_server(&runtime);
+        let frame = |state: &mut InboundServerState, events| {
+            let mut actions = InboundPanelActions::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(720.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                actions = render_inbound_panel(ui, state, LOCALE, &palette);
+            });
+            output.textures_delta.clear();
+            (output, actions)
+        };
+        let _ = frame(&mut state, vec![]);
+        let button = text_rect(&frame(&mut state, vec![]).0, "Connect").center();
+        for (address, expected) in [("", false), ("192.0.2.1", true)] {
+            state.reverse_target = address.to_owned();
+            let _ = frame(&mut state, vec![egui::Event::PointerMoved(button)]);
+            let mut started = false;
+            for pressed in [true, false] {
+                let event = egui::Event::PointerButton {
+                    pos: button,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                started |= frame(&mut state, vec![event]).1.connect_to_viewer;
+            }
+            assert_eq!(started, expected, "{address:?}");
+        }
+        state.stop(runtime.handle());
+        Ok(())
+    }
+
+    #[test]
+    fn every_saved_screen_stays_selectable() {
+        let monitor = |id| MonitorInfo {
+            id,
+            name: String::new(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: id == 1,
+        };
+        let mut state = InboundServerState {
+            monitors: vec![monitor(1), monitor(2)],
+            ..InboundServerState::default()
+        };
+        let choices = state.screen_choices();
+        assert_eq!(choices[0], SharedScreens::Default);
+        assert!(choices.contains(&SharedScreens::Monitor(1)));
+        let label = state.screen_label(SharedScreens::Monitor(1), LOCALE);
+        assert_eq!(label, "Screen 2 (1920×1080)");
+        // A monitor that is unplugged now.
+        state.screens = SharedScreens::Monitor(4);
+        assert!(state.screen_choices().contains(&SharedScreens::Monitor(4)));
+        let label = state.screen_label(SharedScreens::Monitor(4), LOCALE);
+        assert_eq!(label, "Screen 5");
     }
 }

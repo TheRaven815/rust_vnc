@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use rfb_client::{SessionConfig, SessionEvent, SessionInput, connect};
+use rfb_client::{SessionConfig, SessionEvent, SessionHandle, SessionInput, connect};
 use rfb_core::{Encoding, EncodingId, Rect, RfbError, SecurityTypeId, TextChatPayload};
 use rfb_crypto::{
     InMemoryTrustStore, SecVerifier, SecurityPolicy, TrustDecision, VerificationCallback,
@@ -17,10 +17,11 @@ use rfb_decode::QualityMode;
 use rfb_framebuffer::OutputPixelOrder;
 use rfb_server::capture::{CaptureBackendKind, CapturedFrame, MonitorInfo, ScreenCapturer};
 use rfb_server::{
-    ApprovalDecision, AuthConfig, ChannelApprover, HostClipboard, PrivacyConfig, RecordedInput,
-    RecordingInputInjector, RfbServer, Role, ServerConfig, ServerError, ServerEvent,
-    StaticApprover, SyntheticCapturer, UserAccount,
+    ApprovalDecision, AuthConfig, ChannelApprover, HostClipboard, Password, PrivacyConfig,
+    RecordedInput, RecordingInputInjector, RfbServer, Role, ServerConfig, ServerError, ServerEvent,
+    ServerHandle, SharedScreens, StaticApprover, SyntheticCapturer, UserAccount,
 };
+use rfb_transport::BoxedStream;
 use zeroize::Zeroizing;
 
 use common::{FakeClipboard, FakeScreen};
@@ -355,7 +356,7 @@ async fn restarted_server_keeps_the_identity_its_viewers_trust() {
             ServerConfig {
                 bind_addr: bind_addr.clone(),
                 auth: AuthConfig {
-                    vnc_password: Some(Zeroizing::new("pw".to_owned())),
+                    vnc_password: Some("pw".into()),
                     ..AuthConfig::default()
                 },
                 rsa_bits: 1024,
@@ -459,8 +460,8 @@ impl ScreenCapturer for Flicker {
     fn monitors(&self) -> Vec<MonitorInfo> {
         self.inner.monitors()
     }
-    fn select_monitor(&mut self, index: Option<usize>) -> Result<(), ServerError> {
-        self.inner.select_monitor(index)
+    fn select_screens(&mut self, screens: SharedScreens) -> Result<(), ServerError> {
+        self.inner.select_screens(screens)
     }
     fn capture_frame(&mut self, force_full: bool) -> Result<Option<CapturedFrame>, ServerError> {
         self.tick = self.tick.wrapping_add(1);
@@ -947,7 +948,7 @@ async fn parallel_password_guesses_cannot_exceed_failure_threshold() {
         enable_vencrypt_tls: false,
         enable_ra256: false,
         allow_unencrypted_vnc_auth: true,
-        vnc_password: Some(Zeroizing::new("secret88".to_owned())),
+        vnc_password: Some("secret88".into()),
         ..AuthConfig::default()
     };
 
@@ -1349,5 +1350,181 @@ async fn end_to_end_ultravnc_file_transfer_list_upload_download_and_delete() {
 
     let _ = handle.input_tx.send(SessionInput::Disconnect);
     let _ = tokio::time::timeout(Duration::from_secs(2), handle.task).await;
+    srv.shutdown().await;
+}
+
+async fn serve(cfg: ServerConfig, screen: &FakeScreen, host: StaticApprover) -> ServerHandle {
+    RfbServer::start_with_backends(
+        ServerConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            rsa_bits: 1024,
+            ..cfg
+        },
+        screen.capturer(),
+        Box::new(RecordingInputInjector::new()),
+        Arc::new(host),
+    )
+    .await
+    .expect("start server")
+}
+
+fn password_only(srv: &ServerHandle, password: &str) -> SessionConfig {
+    let mut cfg = SessionConfig::new(srv.local_addr.to_string());
+    cfg.password = Some(Zeroizing::new(password.to_owned()));
+    cfg.verifier = test_verifier();
+    cfg
+}
+
+fn with_password(password: impl Into<Password>) -> AuthConfig {
+    AuthConfig {
+        vnc_password: Some(password.into()),
+        ..AuthConfig::default()
+    }
+}
+
+/// Waits for the first event that `pick` returns something for.
+async fn wait_for<T>(handle: &mut SessionHandle, pick: impl Fn(SessionEvent) -> Option<T>) -> T {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = handle.event_rx.recv().await.expect("session goes on");
+            if let Some(found) = pick(event) {
+                return found;
+            }
+        }
+    })
+    .await
+    .expect("event arrives")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hashed_password_logs_in_like_its_text() {
+    let auth = with_password(Password::hash("a long password").expect("hash"));
+    let cfg = ServerConfig {
+        auth,
+        ..ServerConfig::default()
+    };
+    let srv = serve(cfg, &FakeScreen::new(1, 64, 64), StaticApprover::allow()).await;
+
+    for security in [SecurityTypeId::VeNCrypt, SecurityTypeId::Ra256] {
+        for (password, right) in [("a long password", true), ("a long passw0rd", false)] {
+            let mut cfg = password_only(&srv, password);
+            cfg.security_policy.explicit_order = Some(vec![security]);
+            let result = connect(cfg).await;
+            assert_eq!(result.is_ok(), right, "{security:?} {password}");
+            if let Ok(handle) = result {
+                assert!(handle.info.encrypted);
+            }
+        }
+    }
+    // The first eight characters are not enough, unlike with classic VNC passwords.
+    assert!(connect(password_only(&srv, "a long p")).await.is_err());
+    srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_viewers_are_disconnected_and_active_ones_stay() {
+    let cfg = ServerConfig {
+        auth: with_password("password"),
+        idle_timeout: Some(Duration::from_millis(1500)),
+        ..ServerConfig::default()
+    };
+    let srv = serve(cfg, &FakeScreen::new(1, 64, 64), StaticApprover::allow()).await;
+    let active = connect(password_only(&srv, "password"))
+        .await
+        .expect("active");
+    let idle = connect(password_only(&srv, "password"))
+        .await
+        .expect("idle");
+
+    let mut idle_task = idle.task;
+    let ended = tokio::time::timeout(Duration::from_secs(8), async {
+        let mut x = 0;
+        loop {
+            x = (x + 1) % 60;
+            let _ = active.input_tx.send(SessionInput::PointerEvent {
+                button_mask: 0,
+                x,
+                y: 5,
+            });
+            tokio::select! {
+                _ = &mut idle_task => return,
+                () = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the idle viewer is still connected");
+    assert!(!active.task.is_finished(), "the active viewer was closed");
+    srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_connects_to_a_waiting_viewer_without_approving_it() {
+    let cfg = ServerConfig {
+        auth: with_password("password"),
+        ..ServerConfig::default()
+    };
+    // The host would refuse everyone who connects by themselves.
+    let mut srv = serve(cfg, &FakeScreen::new(1, 64, 64), StaticApprover::deny()).await;
+    assert!(connect(password_only(&srv, "password")).await.is_err());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let target = listener.local_addr().expect("address").to_string();
+    for (password, right) in [("wrong", false), ("password", true)] {
+        srv.connect_to_viewer(&target);
+        let (stream, _) = listener.accept().await.expect("server connects");
+        let stream = BoxedStream::new(stream, "server");
+        let result = rfb_client::connect_with_stream(stream, password_only(&srv, password)).await;
+        assert_eq!(result.is_ok(), right, "{password}");
+    }
+
+    drop(listener);
+    srv.connect_to_viewer(&target);
+    let failed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = srv.events_rx.recv().await.expect("server runs");
+            if let ServerEvent::ReverseFailed { target, .. } = event {
+                return target;
+            }
+        }
+    })
+    .await
+    .expect("failure is reported");
+    assert_eq!(failed, target);
+    srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn viewers_learn_where_each_monitor_is() {
+    let monitors = [Rect::new(0, 0, 100, 80), Rect::new(100, 0, 60, 40)];
+    let screen = FakeScreen::new(1, 160, 80);
+    screen.arrange(&monitors);
+    let cfg = ServerConfig {
+        auth: with_password("password"),
+        ..ServerConfig::default()
+    };
+    let srv = serve(cfg, &screen, StaticApprover::allow()).await;
+    let mut viewer = connect(password_only(&srv, "password"))
+        .await
+        .expect("viewer");
+
+    let layout = |event| match event {
+        SessionEvent::ExtendedDesktopResized { screens, .. } => Some(
+            screens
+                .iter()
+                .map(|s| Rect::new(s.x, s.y, s.width, s.height))
+                .collect::<Vec<_>>(),
+        ),
+        _ => None,
+    };
+    assert_eq!(wait_for(&mut viewer, layout).await, monitors);
+
+    // The second monitor moves below the first one.
+    let moved = [Rect::new(0, 0, 100, 80), Rect::new(0, 80, 60, 40)];
+    screen.arrange(&moved);
+    screen.show(2, 100, 120);
+    assert_eq!(wait_for(&mut viewer, layout).await, moved);
     srv.shutdown().await;
 }

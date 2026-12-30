@@ -3,10 +3,11 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
-use std::io::{BufRead, Read};
+use std::io::{BufRead, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -16,10 +17,10 @@ use rfb_ipc::logging::init_logging;
 use rfb_server::capture::{SyntheticCapturer, create_default_capturer};
 use rfb_server::identity::{IDENTITY_FILE_NAME, LOG_FILE_NAME};
 use rfb_server::{
-    AuthConfig, ConnectionApprover, NativePromptApprover, PrivacyConfig, RfbServer, Role,
-    ServerConfig, ServerEvent, StaticApprover, UserAccount, WINDOWS_SERVICE_LIMITATION,
-    default_identity_path, default_log_path, prepare_process, query_host_session_info,
-    run_windows_service_dispatcher, windows_service_sc_commands,
+    AuthConfig, ConnectionApprover, NativePromptApprover, Password, PrivacyConfig, RfbServer, Role,
+    ServerConfig, ServerEvent, SharedScreens, StaticApprover, UserAccount,
+    WINDOWS_SERVICE_LIMITATION, default_identity_path, default_log_path, prepare_process,
+    query_host_session_info, run_windows_service_dispatcher, windows_service_sc_commands,
 };
 use zeroize::Zeroizing;
 
@@ -69,6 +70,7 @@ enum Command {
         #[arg(short = 'u', long)]
         username: Option<String>,
         /// Password for user account or shared VNC password (prefer `--password-stdin` or `RUSTVNC_SERVER_PASSWORD`).
+        /// The output of `rustvnc-server hash-password` works as well.
         #[arg(
             short = 'p',
             long,
@@ -107,9 +109,22 @@ enum Command {
         /// Use synthetic offscreen test framebuffer instead of OS screen capture.
         #[arg(long)]
         synthetic: bool,
-        /// Select a specific 0-based monitor index to share (default: primary display).
-        #[arg(long)]
-        monitor: Option<usize>,
+        /// Share the monitor with this number from `rustvnc-server info`, or `all` of them side by
+        /// side. By default the primary one on Windows and everything on X11.
+        #[arg(
+            long,
+            value_name = "NUMBER|all",
+            default_value = "default",
+            hide_default_value = true
+        )]
+        monitor: SharedScreens,
+        /// Disconnect viewers that do nothing for this many minutes.
+        #[arg(long, value_name = "MINUTES", value_parser = clap::value_parser!(u16).range(5..=1440))]
+        idle_timeout: Option<u16>,
+        /// Connect to a viewer that waits for servers (reverse connection, default port 5500). It
+        /// still needs the password. Can be given several times.
+        #[arg(long, value_name = "HOST[:PORT]")]
+        connect: Vec<String>,
         /// Let programs that search the local network find this server (mDNS / Bonjour).
         #[arg(long)]
         announce: bool,
@@ -120,12 +135,15 @@ enum Command {
         /// Bind address for the Session 0 service listener.
         #[arg(long, default_value = "0.0.0.0:5900")]
         bind: String,
-        /// File holding the VNC password. Only SYSTEM and Administrators should have access to its
+        /// File holding the VNC password or its hash from `rustvnc-server hash-password`. Only SYSTEM and Administrators should have access to its
         /// folder, because the server also keeps its private keys (`server-identity.pem`) and its
         /// log (`rustvnc-server.log`) there.
         #[arg(long)]
         password_file: PathBuf,
     },
+    /// Read a password from standard input and print its Argon2id hash. The server accepts the
+    /// hash in place of the password, except for `VncAuth` and `X509Vnc`.
+    HashPassword,
     /// Print host capture/session info, Windows Service install commands, and hardening status.
     Info,
 }
@@ -158,6 +176,7 @@ impl fmt::Debug for Command {
                 .field("bind", bind)
                 .field("password_file", password_file)
                 .finish(),
+            Self::HashPassword => f.write_str("HashPassword"),
             Self::Info => f.write_str("Info"),
         }
     }
@@ -244,6 +263,13 @@ fn run_auth_config(
     allow_none: bool,
 ) -> Result<(AuthConfig, Vec<String>), String> {
     let mut warnings = Vec::new();
+    let password = password
+        .map(Password::from_stored)
+        .transpose()
+        .map_err(|err| err.to_string())?;
+    if allow_x509_vnc && matches!(password, Some(Password::Hash(_))) {
+        return Err("--allow-x509-vnc needs the password itself, not its hash".to_owned());
+    }
     let mut auth = AuthConfig {
         allow_x509_vnc: false,
         allow_unencrypted_vnc_auth: allow_vnc_auth,
@@ -317,10 +343,12 @@ fn service_config(bind: String, password_file: &Path) -> Result<ServerConfig, St
     let password = raw
         .trim_start_matches('\u{feff}')
         .trim_end_matches(['\r', '\n']);
+    let password = Password::from_stored(Zeroizing::new(password.to_owned()))
+        .map_err(|err| err.to_string())?;
     let cfg = ServerConfig {
         bind_addr: bind,
         auth: AuthConfig {
-            vnc_password: Some(Zeroizing::new(password.to_owned())),
+            vnc_password: Some(password),
             ..AuthConfig::default()
         },
         // Not the profile folder of SYSTEM: Windows feature updates may clear it.
@@ -337,7 +365,19 @@ fn log_path(command: Option<&Command>) -> Option<PathBuf> {
         Command::Run { .. } => default_log_path(),
         // A service has no console to show its messages.
         Command::Service { password_file, .. } => Some(password_file.with_file_name(LOG_FILE_NAME)),
-        Command::Info => None,
+        Command::HashPassword | Command::Info => None,
+    }
+}
+
+fn hash_password() -> Result<String, String> {
+    if std::io::stdin().is_terminal() {
+        eprintln!("Type the password and press Enter. It stays visible on the screen.");
+    }
+    let password = read_password_line(&mut std::io::stdin().lock(), MAX_STDIN_PASSWORD_BYTES)?;
+    match Password::hash(&password) {
+        Ok(Password::Hash(hash)) => Ok(hash),
+        Ok(Password::Text(_)) => Err("no hash was created".to_owned()),
+        Err(err) => Err(err.to_string()),
     }
 }
 
@@ -360,6 +400,16 @@ fn main() -> ExitCode {
     });
 
     match cli.command.unwrap_or(Command::Info) {
+        Command::HashPassword => match hash_password() {
+            Ok(hash) => {
+                println!("{hash}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
         Command::Info => {
             let sess = query_host_session_info();
             println!(
@@ -442,6 +492,8 @@ fn main() -> ExitCode {
             allow_none,
             synthetic,
             monitor,
+            idle_timeout,
+            connect,
             announce,
         } => {
             if privacy_mode && !cfg!(windows) {
@@ -485,7 +537,8 @@ fn main() -> ExitCode {
                 desktop_name: name,
                 announce,
                 max_viewers,
-                monitor_index: monitor,
+                screens: monitor,
+                idle_timeout: idle_timeout.map(|minutes| Duration::from_mins(minutes.into())),
                 auth,
                 privacy: PrivacyConfig {
                     blank_screen: privacy_mode,
@@ -539,6 +592,10 @@ fn main() -> ExitCode {
                     );
                 }
 
+                for viewer in &connect {
+                    handle.connect_to_viewer(viewer);
+                }
+
                 let shutdown_sig = wait_for_shutdown_signal();
                 tokio::pin!(shutdown_sig);
 
@@ -574,6 +631,9 @@ fn main() -> ExitCode {
                         }
                         ServerEvent::ViewerRejected { peer, reason } => {
                             println!("[!] Viewer rejected ({peer}): {reason}");
+                        }
+                        ServerEvent::ReverseFailed { target, reason } => {
+                            eprintln!("Could not connect to the viewer at {target}: {reason}");
                         }
                         ServerEvent::PrivacyIncomplete { reason } => {
                             eprintln!("WARNING: Privacy Mode is incomplete: {reason}");
@@ -649,6 +709,27 @@ mod tests {
             build(Some("bob"), Some("pw"), false)
                 .is_ok_and(|(auth, warnings)| auth.users.len() == 1 && warnings.is_empty())
         );
+    }
+
+    #[test]
+    fn hash_replaces_the_password_where_its_text_is_not_needed() -> Result<(), String> {
+        let Ok(Password::Hash(hash)) = Password::hash("s3cret") else {
+            return Err("no hash".to_owned());
+        };
+        let build = |user: Option<&str>, x509_vnc, vnc_auth| {
+            let password = Some(Zeroizing::new(hash.clone()));
+            let user = user.map(str::to_owned);
+            run_auth_config(user, password, Role::Admin, x509_vnc, vnc_auth, false)
+        };
+        let (shared, _) = build(None, false, false)?;
+        assert!(shared.verify_vnc_password_plain("s3cret").is_some());
+        assert!(shared.verify_vnc_password_plain(&hash).is_none());
+        let (account, _) = build(Some("alice"), false, false)?;
+        assert!(account.verify_user_pass("alice", "s3cret").is_some());
+        assert!(build(None, true, false).is_err());
+        assert!(build(None, false, true).is_err());
+        assert!(build(Some("alice"), false, true).is_err());
+        Ok(())
     }
 
     #[test]
