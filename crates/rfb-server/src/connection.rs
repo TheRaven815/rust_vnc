@@ -31,15 +31,16 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth::{AuthConfig, ServerIdentity, perform_server_handshake};
 use crate::capture::{CapturedCursor, CapturedFrame};
-use crate::encoder::ClientEncoderState;
+use crate::encoder::{ClientEncoderState, Motion, VideoEncoding};
 use crate::error::ServerError;
-use crate::file_transfer::ServerFileTransfer;
+use crate::file_transfer::{ServerFileTransfer, SharedFiles};
+use crate::geometry::bounds;
 use crate::input::hub::{InputHub, ViewerInput};
 use crate::limits::{AuthRateLimiter, ClientKey, HandshakeTimeouts, PendingHandshakeGuard};
 use crate::rbac::{
     ApprovalRequest, AuthenticatedPrincipal, ConnectionApprover, Role, apply_approval,
 };
-use damage::{Damage, bounds};
+use damage::Damage;
 use outbox::Outbox;
 
 /// Server-to-viewer broadcast sideband events (clipboard, chat, bell, forced disconnect).
@@ -148,6 +149,10 @@ pub struct ConnectionContext {
     pub disconnect_others_on_non_shared: bool,
     /// Disconnects a viewer that does nothing for this long. Viewers that may only watch stay.
     pub idle_timeout: Option<Duration>,
+    /// Which files the viewer can transfer.
+    pub files: SharedFiles,
+    /// Whether videos are sent as H.264.
+    pub video: VideoEncoding,
     /// Server shutdown token.
     pub server_cancel: CancellationToken,
     /// Timeouts for the pre-authentication handshake (banner and overall).
@@ -354,17 +359,28 @@ pub async fn run_server_connection(
         Arc::clone(&extended_buttons),
     );
     let desktop_size = (initial_frame.width, initial_frame.height);
+    let mut principal = principal;
+    let shared_folder = match &ctx.files {
+        SharedFiles::All => None,
+        SharedFiles::Folder(folder) => Some(folder.clone()),
+        SharedFiles::Off => {
+            principal.permissions.file_transfer = false;
+            None
+        }
+    };
     let session = ViewerSession {
         // Releases the keys and buttons this viewer holds, however the connection ends.
         input: ctx.input.viewer(ctx.connection_id),
-        file_transfer: ServerFileTransfer::new(ctx.connection_id, None),
+        encoder: Some(Box::new(
+            ClientEncoderState::new(native_pf).with_video(ctx.video),
+        )),
+        file_transfer: ServerFileTransfer::new(ctx.connection_id, shared_folder),
         ctx,
         principal,
         outbox,
         messages,
         sideband: sideband_rx,
         extended_buttons,
-        encoder: Some(Box::new(ClientEncoderState::new(native_pf))),
         job: None,
         wants_cursor: false,
         last_cursor_sent: None,
@@ -374,6 +390,7 @@ pub async fn run_server_connection(
         screens: Arc::default(),
         idle_since: Instant::now(),
         damage: Damage::new(desktop_size.0, desktop_size.1),
+        motion: Motion::default(),
         last_sequence: None,
         request: None,
         continuous_area: None,
@@ -457,6 +474,7 @@ struct ViewerSession {
     /// When the viewer last did something.
     idle_since: Instant,
     damage: Damage,
+    motion: Motion,
     /// Sequence number of the last frame added to `damage`.
     last_sequence: Option<u64>,
     /// Area of the unanswered `FramebufferUpdateRequest`.
@@ -491,11 +509,16 @@ impl ViewerSession {
                 self.idle_since = Instant::now();
                 self.outbox.send(&chunk)?;
             }
+            // Otherwise more of the video may follow as soon as it can be sent.
+            let can_send = !self.outbox.has_update()
+                && (self.request.is_some() || self.continuous_area.is_some());
+            let encoder = self.encoder.as_ref().filter(|_| can_send);
+            let sharpen_at = encoder.and_then(|encoder| encoder.sharpen_at());
 
             tokio::select! {
                 biased;
                 () = self.ctx.server_cancel.cancelled() => return Ok(()),
-                () = idle_for(self.idle_since, idle_timeout) => {
+                () = wait_until(idle_timeout.map(|timeout| self.idle_since + timeout)) => {
                     return Err(ServerError::Idle);
                 }
                 event = self.sideband.recv() => {
@@ -504,6 +527,12 @@ impl ViewerSession {
                     }
                 }
                 output = job_output(&mut self.job) => self.finish_update(output)?,
+                () = wait_until(sharpen_at) => {
+                    if let Some(area) = self.encoder.as_mut().and_then(|encoder| encoder.sharpen()) {
+                        self.motion.clear();
+                        self.damage.add(&[area]);
+                    }
+                }
                 () = self.outbox.written() => {}
                 changed = self.ctx.frame_rx.changed(), if sees_screen => {
                     if changed.is_err() {
@@ -534,6 +563,7 @@ impl ViewerSession {
             // A watch channel skips frames if this task is busy for too long.
             let follows = self.last_sequence == Some(sequence.wrapping_sub(1));
             self.damage.add_frame(&frame, follows);
+            self.motion.add_frame(Instant::now(), &frame);
             self.last_sequence = Some(sequence);
         }
         Some(frame)
@@ -590,6 +620,9 @@ impl ViewerSession {
         } else {
             None
         };
+        let screen = Rect::new(0, 0, size.0, size.1);
+        let moving = self.motion.area(Instant::now());
+        encoder.set_video_area(bounds(area, screen) == area, moving);
         let (moves, dirty) = self.damage.take(area);
         if moves.is_empty() && dirty.is_empty() && cursor.is_none() && !encoder.has_announcements()
         {
@@ -873,9 +906,9 @@ async fn job_output(job: &mut Option<EncodeJob>) -> Result<EncodeOutput, tokio::
 }
 
 /// Finishes when nothing happened for `timeout` since `start`, or never without a timeout.
-async fn idle_for(start: Instant, timeout: Option<Duration>) {
-    match timeout {
-        Some(timeout) => tokio::time::sleep_until((start + timeout).into()).await,
+async fn wait_until(time: Option<Instant>) {
+    match time {
+        Some(time) => tokio::time::sleep_until(time.into()).await,
         None => std::future::pending().await,
     }
 }
@@ -1262,6 +1295,8 @@ mod tests {
             server_cancel: CancellationToken::new(),
             handshake_timeouts: HandshakeTimeouts::default(),
             idle_timeout: None,
+            files: SharedFiles::All,
+            video: VideoEncoding::Off,
             auth_limiter: Arc::new(AuthRateLimiter::new(
                 crate::limits::AuthRateLimiterConfig::default(),
             )),

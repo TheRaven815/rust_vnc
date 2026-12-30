@@ -1,5 +1,5 @@
 //! RFB rectangle decoders (`Raw`, `CopyRect`, `RRE`, `Hextile`, `Zlib`, `TRLE`, `ZRLE`,
-//! `Tight` + pure-Rust `JPEG`), wire payload framing, and adaptive `QualSelector`.
+//! `Tight` + pure-Rust `JPEG`, `Open H.264` with a decoder of the system), wire payload framing, and adaptive `QualSelector`.
 
 #![forbid(unsafe_code)]
 
@@ -11,6 +11,7 @@ pub mod quality;
 pub mod raw;
 pub mod rre;
 pub mod tight;
+pub mod video;
 mod wire;
 pub mod zlib;
 pub mod zlibhex;
@@ -19,15 +20,19 @@ pub mod zrle;
 use rfb_core::{Encoding, EncodingId, RectHeader, RfbError};
 use rfb_framebuffer::WritableFramebuffer;
 use tokio::io::AsyncRead;
+use video::VideoStreams;
 
 pub use copyrect::CopyRectDecoder;
 pub use framing::read_rect_payload;
 pub use hextile::HextileDecoder;
 pub use jpeg::JpegDecoder;
-pub use quality::{ColorLevel, QualSelector, QualityMode, QualityProfile, QualityTier};
+pub use quality::{
+    ColorLevel, QualSelector, QualityMode, QualityProfile, QualityTier, offer_video,
+};
 pub use raw::RawDecoder;
 pub use rre::{CoRreDecoder, RreDecoder};
 pub use tight::TightDecoder;
+pub use video::{OpenVideoDecoder, VideoDecoder};
 pub use zlib::{MAX_COMPRESSED_RECT_BYTES, MAX_DECOMPRESSED_RECT_BYTES, ZlibDecoder};
 pub use zlibhex::ZlibHexDecoder;
 pub use zrle::{TrleDecoder, ZrleDecoder};
@@ -44,6 +49,7 @@ pub struct Dispatcher {
     zrle: ZrleDecoder,
     tight: TightDecoder,
     jpeg: JpegDecoder,
+    video: VideoStreams,
 }
 
 impl Dispatcher {
@@ -61,7 +67,21 @@ impl Dispatcher {
             zrle: ZrleDecoder::new(),
             tight: TightDecoder::new(),
             jpeg: JpegDecoder::new(),
+            video: VideoStreams::default(),
         }
+    }
+
+    /// Also supports `Open H.264` if there is a way to `open` a decoder.
+    #[must_use]
+    pub fn with_video(mut self, open: Option<OpenVideoDecoder>) -> Self {
+        self.video = VideoStreams::new(open);
+        self
+    }
+
+    /// Why `Open H.264` rectangles are not shown, if a decoder failed.
+    #[must_use]
+    pub fn video_failure(&self) -> Option<&str> {
+        self.video.failure()
     }
 
     /// Resets all persistent zlib compression contexts.
@@ -103,6 +123,9 @@ impl Dispatcher {
                 self.tight.decode(reader, header.rect, fb).await
             }
             EncodingId::Encoding(Encoding::Jpeg) => self.jpeg.decode(reader, header.rect, fb).await,
+            EncodingId::Encoding(Encoding::OpenH264) => {
+                self.video.decode(reader, header.rect, fb).await
+            }
             other => Err(RfbError::UnsupportedEncoding(i32::from(other))),
         }
     }

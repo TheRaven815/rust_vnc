@@ -497,6 +497,7 @@ impl ViewerApp {
         cfg.shared = opts.shared;
         cfg.view_only = opts.view_only;
         cfg.encodings = opts.encoding.to_encoding_list();
+        cfg.video_decoder = opts.encoding.video_decoder();
         cfg.quality_mode = opts.quality_mode;
         cfg.output_order = OutputPixelOrder::Rgba8;
 
@@ -686,6 +687,7 @@ impl ViewerApp {
         cfg.shared = opts.shared;
         cfg.view_only = opts.view_only;
         cfg.encodings = opts.encoding.to_encoding_list();
+        cfg.video_decoder = opts.encoding.video_decoder();
         cfg.output_order = OutputPixelOrder::Rgba8;
         cfg.on_stage = Some(self.stage_reporter(attempt_id));
 

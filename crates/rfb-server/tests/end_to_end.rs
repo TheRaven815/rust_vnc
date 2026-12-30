@@ -7,19 +7,26 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use rfb_client::{SessionConfig, SessionEvent, SessionHandle, SessionInput, connect};
-use rfb_core::{Encoding, EncodingId, Rect, RfbError, SecurityTypeId, TextChatPayload};
+use rfb_client::{
+    SessionConfig, SessionEvent, SessionHandle, SessionInput, connect, system_video_decoder,
+};
+use rfb_core::file_transfer::decode_win32_find_data;
+use rfb_core::{
+    Encoding, EncodingId, FileTransferOp, Rect, RfbError, SecurityTypeId, TextChatPayload, ft_param,
+};
 use rfb_crypto::{
     InMemoryTrustStore, SecVerifier, SecurityPolicy, TrustDecision, VerificationCallback,
     VerificationPrompt,
 };
-use rfb_decode::QualityMode;
+use rfb_decode::{OpenVideoDecoder, QualityMode};
 use rfb_framebuffer::OutputPixelOrder;
+use rfb_platform::video::{EncoderKind, EncoderSettings, VideoEncoder};
 use rfb_server::capture::{CaptureBackendKind, CapturedFrame, MonitorInfo, ScreenCapturer};
 use rfb_server::{
     ApprovalDecision, AuthConfig, ChannelApprover, HostClipboard, Password, PrivacyConfig,
     RecordedInput, RecordingInputInjector, RfbServer, Role, ServerConfig, ServerError, ServerEvent,
-    ServerHandle, SharedScreens, StaticApprover, SyntheticCapturer, UserAccount,
+    ServerHandle, SharedFiles, SharedScreens, StaticApprover, SyntheticCapturer, UserAccount,
+    VideoEncoding,
 };
 use rfb_transport::BoxedStream;
 use zeroize::Zeroizing;
@@ -1160,9 +1167,6 @@ async fn username_server_rejects_password_only_x509_vnc_and_ra256_by_default() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::too_many_lines)]
 async fn end_to_end_ultravnc_file_transfer_list_upload_download_and_delete() {
-    use rfb_core::file_transfer::decode_win32_find_data;
-    use rfb_core::{FileTransferOp, ft_param};
-
     let tmp = tempfile::tempdir().expect("tempdir");
     let seed_file = tmp.path().join("seed.txt");
     std::fs::write(&seed_file, b"hello from server").expect("write seed");
@@ -1421,6 +1425,104 @@ async fn hashed_password_logs_in_like_its_text() {
     srv.shutdown().await;
 }
 
+/// Whether the server allows file transfer.
+async fn may_transfer_files(handle: &mut SessionHandle) -> bool {
+    let access = async {
+        while let Some(event) = handle.event_rx.recv().await {
+            if let SessionEvent::FileTransferReceived {
+                op: FileTransferOp::FileTransferAccess,
+                param,
+                ..
+            } = event
+            {
+                return param == 1;
+            }
+        }
+        false
+    };
+    tokio::time::timeout(Duration::from_secs(2), access)
+        .await
+        .unwrap_or(false)
+}
+
+/// Names in the remote folder `path`, or `None` if the server does not answer.
+async fn list_files(handle: &mut SessionHandle, path: &str) -> Option<Vec<String>> {
+    let _ = handle.input_tx.send(SessionInput::SendFileTransfer {
+        op: FileTransferOp::DirContentRequest,
+        param: ft_param::R_DIR_CONTENT,
+        size: 0,
+        payload: path.as_bytes().to_vec(),
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        let mut names = Vec::new();
+        loop {
+            match handle.event_rx.recv().await? {
+                SessionEvent::FileTransferReceived {
+                    op: FileTransferOp::DirPacket,
+                    payload,
+                    ..
+                } if payload.is_empty() => return Some(names),
+                SessionEvent::FileTransferReceived {
+                    op: FileTransferOp::DirPacket,
+                    payload,
+                    ..
+                } => names.extend(decode_win32_find_data(&payload).map(|entry| entry.name)),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn viewers_only_reach_the_shared_folder() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let shared = temp.path().join("shared");
+    std::fs::create_dir(&shared).expect("folder");
+    std::fs::write(shared.join("inside"), "").expect("file");
+    std::fs::write(temp.path().join("outside"), "").expect("file");
+    let parent = temp.path().to_string_lossy().into_owned();
+    let config = |files| ServerConfig {
+        auth: with_password("password"),
+        files,
+        ..ServerConfig::default()
+    };
+
+    let screen = FakeScreen::new(1, 64, 64);
+    let folder = config(SharedFiles::Folder(shared.clone()));
+    let srv = serve(folder, &screen, StaticApprover::allow()).await;
+    let mut viewer = connect(password_only(&srv, "password"))
+        .await
+        .expect("viewer");
+    assert!(may_transfer_files(&mut viewer).await);
+    let names = list_files(&mut viewer, "/").await;
+    assert_eq!(names, Some(vec!["inside".to_owned()]));
+    for path in ["/..", "../", parent.as_str()] {
+        let names = list_files(&mut viewer, path).await;
+        assert_eq!(names, Some(Vec::new()), "{path}");
+    }
+    srv.shutdown().await;
+
+    let srv = serve(config(SharedFiles::Off), &screen, StaticApprover::allow()).await;
+    let mut viewer = connect(password_only(&srv, "password"))
+        .await
+        .expect("viewer");
+    assert!(!may_transfer_files(&mut viewer).await);
+    srv.shutdown().await;
+
+    let missing = config(SharedFiles::Folder(temp.path().join("missing")));
+    let result = RfbServer::start_with_backends(
+        missing,
+        Box::new(SyntheticCapturer::new(64, 64)),
+        Box::new(RecordingInputInjector::new()),
+        Arc::new(StaticApprover::allow()),
+    )
+    .await;
+    assert!(matches!(result, Err(ServerError::Config(_))));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_viewers_are_disconnected_and_active_ones_stay() {
     let cfg = ServerConfig {
@@ -1527,4 +1629,120 @@ async fn viewers_learn_where_each_monitor_is() {
     screen.show(2, 100, 120);
     assert_eq!(wait_for(&mut viewer, layout).await, moved);
     srv.shutdown().await;
+}
+
+/// Where [`watch_video`] plays, with a position and size that are not multiples of 16.
+const PLAYER: Rect = Rect::new(67, 41, 650, 370);
+
+/// Plays a video on the screen of a server until `seen` and for some more pictures, and returns
+/// whether that happened. Checks that the last picture arrives with sharp pixels.
+async fn watch_video(
+    video: VideoEncoding,
+    decoder: OpenVideoDecoder,
+    seen: impl Fn(&SessionEvent) -> bool,
+) -> bool {
+    // An odd size, like some windows of virtual machines.
+    let screen = FakeScreen::new(3, 801, 601);
+    // Few colours, so that sharp pixels are sent without loss.
+    screen.paint(Rect::new(0, 0, 801, 601), |_, _| [20, 30, 40, 255]);
+    let config = ServerConfig {
+        auth: with_password("s3cr3t!"),
+        video,
+        ..ServerConfig::default()
+    };
+    let srv = serve(config, &screen, StaticApprover::allow()).await;
+    let mut cfg = password_only(&srv, "s3cr3t!");
+    cfg.video_decoder = Some(decoder);
+    let mut handle = connect(cfg).await.expect("connect");
+
+    let mut left = None;
+    for step in 0..600u16 {
+        screen.paint(PLAYER, |x, y| {
+            let [low, _] = (x + y + step * 5).to_le_bytes();
+            [low, 128, 255 - low, 255]
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        while let Ok(event) = handle.event_rx.try_recv() {
+            if let SessionEvent::Closed { reason, detail } = event {
+                panic!("session closed, {reason:?} {detail:?}");
+            }
+            if left.is_none() && seen(&event) {
+                left = Some(40);
+            }
+        }
+        match &mut left {
+            Some(0) => break,
+            Some(left) => *left -= 1,
+            None => {}
+        }
+    }
+
+    // Videos have only one colour for four pixels, so these stripes would become purple.
+    let stripes = |x: u16, _| {
+        if x.is_multiple_of(2) {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        }
+    };
+    screen.paint(PLAYER, stripes);
+    let is_sharp = |handle: &SessionHandle| {
+        (0..PLAYER.height).step_by(7).all(|y| {
+            (0..PLAYER.width).all(|x| {
+                handle.framebuffer.pixel_at(PLAYER.x + x, PLAYER.y + y) == Some(stripes(x, y))
+            })
+        })
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !is_sharp(&handle) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "picture stays blurred"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    srv.shutdown().await;
+    left.is_some()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn videos_are_sent_as_h264_and_become_sharp_when_they_stop() {
+    for (video, kind) in [
+        (VideoEncoding::Hardware, EncoderKind::Hardware),
+        (VideoEncoding::Software, EncoderKind::Software),
+    ] {
+        let encoder = VideoEncoder::start(EncoderSettings {
+            width: 640,
+            height: 360,
+            bitrate: 2_000_000,
+            kind,
+        });
+        let opened = encoder.and_then(|mut e| e.wait_until_ready(Duration::from_secs(20)));
+        let (Ok(name), Some(decoder)) = (opened, system_video_decoder()) else {
+            eprintln!("skipped, this computer has no {kind:?} encoder");
+            continue;
+        };
+        let used = watch_video(video, decoder, |event| {
+            matches!(event, SessionEvent::StatsUpdated(stats)
+                if stats.last_encoding == Some(Encoding::OpenH264))
+        });
+        assert!(used.await, "{name} was not used");
+    }
+}
+
+/// The same way servers and viewers without H.264 work, and everything on Linux.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn viewers_go_on_without_a_broken_h264_decoder() {
+    let opened = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&opened);
+    let broken: OpenVideoDecoder = Arc::new(move || {
+        count.fetch_add(1, Ordering::Relaxed);
+        Err("driver problem".to_owned())
+    });
+    let tried = watch_video(VideoEncoding::Software, broken, |_| {
+        opened.load(Ordering::Relaxed) > 0
+    });
+    if tried.await {
+        assert_eq!(opened.load(Ordering::Relaxed), 1, "H.264 was used again");
+    }
 }

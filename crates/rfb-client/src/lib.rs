@@ -8,6 +8,7 @@ pub mod pipeline;
 pub mod queue;
 pub mod session;
 pub mod trust;
+pub mod video;
 
 pub use clipboard::{
     ClipboardConfig, ClipboardManager, DEFAULT_MAX_UNSOLICITED_CLIPBOARD, ExtendedClipboardAction,
@@ -22,3 +23,4 @@ pub use session::{
     default_pseudo_encodings,
 };
 pub use trust::SqliteTrustStore;
+pub use video::system_video_decoder;

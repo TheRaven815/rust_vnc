@@ -18,9 +18,10 @@ use rfb_server::capture::{SyntheticCapturer, create_default_capturer};
 use rfb_server::identity::{IDENTITY_FILE_NAME, LOG_FILE_NAME};
 use rfb_server::{
     AuthConfig, ConnectionApprover, NativePromptApprover, Password, PrivacyConfig, RfbServer, Role,
-    ServerConfig, ServerEvent, SharedScreens, StaticApprover, UserAccount,
-    WINDOWS_SERVICE_LIMITATION, default_identity_path, default_log_path, prepare_process,
-    query_host_session_info, run_windows_service_dispatcher, windows_service_sc_commands,
+    ServerConfig, ServerEvent, SharedFiles, SharedScreens, StaticApprover, UserAccount,
+    VideoEncoding, WINDOWS_SERVICE_LIMITATION, default_identity_path, default_log_path,
+    prepare_process, query_host_session_info, run_windows_service_dispatcher,
+    windows_service_sc_commands,
 };
 use zeroize::Zeroizing;
 
@@ -118,6 +119,19 @@ enum Command {
             hide_default_value = true
         )]
         monitor: SharedScreens,
+        /// Files that viewers can transfer: a folder and what is in it, or `off`. By default every
+        /// file that you can open. Roles that may only watch never get file transfer.
+        #[arg(
+            long,
+            value_name = "FOLDER|off|all",
+            default_value = "all",
+            hide_default_value = true
+        )]
+        files: SharedFiles,
+        /// Compress videos as H.264 for viewers that support it: with the graphics hardware, with
+        /// the processor or not at all. Windows only.
+        #[arg(long, value_name = "hardware|software|off", default_value = "hardware")]
+        h264: VideoEncoding,
         /// Disconnect viewers that do nothing for this many minutes.
         #[arg(long, value_name = "MINUTES", value_parser = clap::value_parser!(u16).range(5..=1440))]
         idle_timeout: Option<u16>,
@@ -492,6 +506,8 @@ fn main() -> ExitCode {
             allow_none,
             synthetic,
             monitor,
+            files,
+            h264,
             idle_timeout,
             connect,
             announce,
@@ -538,6 +554,8 @@ fn main() -> ExitCode {
                 announce,
                 max_viewers,
                 screens: monitor,
+                files,
+                video: h264,
                 idle_timeout: idle_timeout.map(|minutes| Duration::from_mins(minutes.into())),
                 auth,
                 privacy: PrivacyConfig {

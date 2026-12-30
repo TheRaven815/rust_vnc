@@ -8,17 +8,17 @@
   ```powershell
   cargo build --release --locked -p rfb-app -p rfb-server
   wix build packaging/windows/main.wxs -arch x64 `
-    -d Version=0.2.1 `
+    -d Version=0.3.0 `
     -d BinaryPath=target/release/rustvnc.exe `
     -d ServerBinaryPath=target/release/rustvnc-server.exe `
     -d IconPath=packaging/windows/rustvnc.ico `
-    -o dist/rustvnc-v0.2.1-x64.msi
+    -o dist/rustvnc-v0.3.0-x64.msi
   ```
   Installs `rustvnc.exe`, `rustvnc-server.exe`, Start Menu shortcut, `.vnc` file association, and `rustvnc://` protocol handler.
 - **Authenticode Code Signing (`packaging/windows/sign.ps1`):**
   ```powershell
   # WIN_CERT_PFX_B64: the .pfx file as Base64, WIN_CERT_PASSWORD: its password
-  ./packaging/windows/sign.ps1 dist/rustvnc-v0.2.1-x64.msi
+  ./packaging/windows/sign.ps1 dist/rustvnc-v0.3.0-x64.msi
   ```
   The release workflow signs both programs and the MSI when these two repository secrets exist. Without them it shows a warning and the files stay unsigned.
 
@@ -74,7 +74,7 @@ Optional and not used by official releases: the built-in updater checks packages
 rustvnc verify-update \
   --manifest update-manifest.json \
   --pubkey-hex <64-hex-char-ed25519-verifying-key> \
-  --artifact dist/rustvnc-0.2.1-x64.msi
+  --artifact dist/rustvnc-0.3.0-x64.msi
 ```
 
 ## Publishing a Release
@@ -96,6 +96,6 @@ To build the packages without publishing, start the workflow by hand and leave *
 
 ### Check a downloaded file
 ```bash
-gh attestation verify rustvnc-v0.2.1-x64.msi --repo TheRaven815/rust_vnc
+gh attestation verify rustvnc-v0.3.0-x64.msi --repo TheRaven815/rust_vnc
 ```
 This confirms that the release workflow of this repository built the file. Releases up to `v0.1.4` have no attestations.

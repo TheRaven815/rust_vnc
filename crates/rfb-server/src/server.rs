@@ -22,13 +22,15 @@ use crate::capture::{ScreenCapturer, SharedScreens, create_default_capturer};
 use crate::connection::{
     ConnectionContext, CursorUpdate, FrameUpdate, ServerEvent, SidebandEvent, run_server_connection,
 };
+use crate::encoder::VideoEncoding;
 use crate::error::ServerError;
+use crate::file_transfer::SharedFiles;
 use crate::host_clipboard::{self, HostClipboard, OsClipboard};
 use crate::input::hub::InputHub;
 use crate::input::{InputInjector, create_default_injector};
 use crate::limits::{
-    AuthRateLimiter, AuthRateLimiterConfig, ClientKey, HandshakeTimeouts, PendingHandshakeLimiter,
-    ViewerGuard,
+    AuthRateLimiter, AuthRateLimiterConfig, ClientKey, HandshakeTimeouts, PendingHandshakeGuard,
+    PendingHandshakeLimiter, ViewerGuard,
 };
 use crate::privacy::{PrivacyConfig, PrivacyController};
 use crate::rbac::{ConnectionApprover, StaticApprover};
@@ -51,6 +53,11 @@ pub struct ServerConfig {
     pub capture_interval: Duration,
     /// Which monitors viewers see.
     pub screens: SharedScreens,
+    /// Which files viewers can transfer.
+    pub files: SharedFiles,
+    /// Whether videos are sent as H.264 to viewers that support it (default: with graphics
+    /// hardware).
+    pub video: VideoEncoding,
     /// Disconnects a viewer that does nothing for this long (default `None`). Viewers that may
     /// only watch are not affected.
     pub idle_timeout: Option<Duration>,
@@ -99,6 +106,8 @@ impl Default for ServerConfig {
             disconnect_others_on_non_shared: true,
             capture_interval: Duration::from_millis(25),
             screens: SharedScreens::Default,
+            files: SharedFiles::All,
+            video: VideoEncoding::default(),
             idle_timeout: None,
             auth: AuthConfig::default(),
             privacy: PrivacyConfig::default(),
@@ -222,6 +231,42 @@ struct ServerRuntime {
 }
 
 impl ServerRuntime {
+    fn connection_context(
+        &self,
+        connection_id: u64,
+        peer_addr: SocketAddr,
+        origin: Origin,
+        pending_guard: PendingHandshakeGuard,
+    ) -> ConnectionContext {
+        ConnectionContext {
+            connection_id,
+            peer_addr,
+            desktop_name: self.config.desktop_name.clone(),
+            auth: Arc::new(self.config.auth.clone()),
+            identity: Arc::clone(&self.identity),
+            approver: match origin {
+                Origin::Viewer => Arc::clone(&self.approver),
+                Origin::Host => Arc::new(StaticApprover::allow()),
+            },
+            input: Arc::clone(&self.input),
+            host_clipboard: self.host_clipboard.clone(),
+            frame_rx: self.frame_rx.clone(),
+            cursor_rx: self.cursor_rx.clone(),
+            sideband_tx: self.sideband_tx.clone(),
+            disconnect_others_on_non_shared: self.config.disconnect_others_on_non_shared,
+            files: self.config.files.clone(),
+            video: self.config.video,
+            idle_timeout: self.config.idle_timeout,
+            server_cancel: self.cancel.clone(),
+            handshake_timeouts: HandshakeTimeouts {
+                banner: self.config.banner_timeout,
+                handshake: self.config.handshake_timeout,
+            },
+            auth_limiter: Arc::clone(&self.auth_limiter),
+            pending_guard: Some(pending_guard),
+        }
+    }
+
     /// Returns `false` if too many connections are waiting for a login.
     fn spawn_connection(
         self: &Arc<Self>,
@@ -257,31 +302,7 @@ impl ServerRuntime {
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let rt = Arc::clone(self);
         tokio::spawn(async move {
-            let ctx = ConnectionContext {
-                connection_id: conn_id,
-                peer_addr,
-                desktop_name: rt.config.desktop_name.clone(),
-                auth: Arc::new(rt.config.auth.clone()),
-                identity: Arc::clone(&rt.identity),
-                approver: match origin {
-                    Origin::Viewer => Arc::clone(&rt.approver),
-                    Origin::Host => Arc::new(StaticApprover::allow()),
-                },
-                input: Arc::clone(&rt.input),
-                host_clipboard: rt.host_clipboard.clone(),
-                frame_rx: rt.frame_rx.clone(),
-                cursor_rx: rt.cursor_rx.clone(),
-                sideband_tx: rt.sideband_tx.clone(),
-                disconnect_others_on_non_shared: rt.config.disconnect_others_on_non_shared,
-                idle_timeout: rt.config.idle_timeout,
-                server_cancel: rt.cancel.clone(),
-                handshake_timeouts: HandshakeTimeouts {
-                    banner: rt.config.banner_timeout,
-                    handshake: rt.config.handshake_timeout,
-                },
-                auth_limiter: Arc::clone(&rt.auth_limiter),
-                pending_guard: Some(pending_guard),
-            };
+            let ctx = rt.connection_context(conn_id, peer_addr, origin, pending_guard);
 
             let mut viewer_guard: Option<ViewerGuard> = None;
             let mut privacy_lease = None;
@@ -550,6 +571,7 @@ impl RfbServer {
         approver: Arc<dyn ConnectionApprover>,
     ) -> Result<ServerHandle, ServerError> {
         config.auth.validate()?;
+        config.files.check()?;
         if config.auth.has_des_truncated_password() {
             tracing::warn!(
                 target: "RfbServer",

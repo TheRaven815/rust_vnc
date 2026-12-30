@@ -1,13 +1,14 @@
-//! Cross-platform OS System Tray icon & menu (`tray-icon` on Windows/macOS — `#![forbid(unsafe_code)]`).
+//! Cross-platform OS System Tray icon & menu (`tray-icon` on Windows/macOS, D-Bus on Linux).
 //!
 //! Displays the `RustVNC` icon in the host OS notification area with live Inbound Server /
 //! active viewer status tooltip and quick actions (Show Window, Toggle Inbound Server, Quit).
 //! Caches the last tooltip string so `Shell_NotifyIconW` is only invoked on real state changes,
 //! preventing event-loop stalls during window dragging.
 
+use crate::i18n::{Locale, t};
+
 /// High-level action triggered from the OS system tray icon or its context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum TrayAction {
     /// Bring the main application window to the foreground.
     ShowWindow,
@@ -17,6 +18,42 @@ pub enum TrayAction {
     Quit,
 }
 
+impl TrayAction {
+    const fn label(self, locale: Locale) -> &'static str {
+        match self {
+            Self::ShowWindow => t(locale, "RustVNC'yi göster", "Show RustVNC"),
+            Self::ToggleInboundServer => {
+                t(locale, "Sunucuyu başlat / durdur", "Start / stop server")
+            }
+            Self::Quit => t(locale, "Çık", "Quit"),
+        }
+    }
+}
+
+/// Text shown when the pointer rests on the icon.
+fn status_text(
+    server_running: bool,
+    active_viewers: usize,
+    active_tabs: usize,
+    locale: Locale,
+) -> String {
+    if server_running {
+        format!(
+            "RustVNC — {} ({active_viewers} {}) | {active_tabs} {}",
+            t(locale, "Sunucu çalışıyor", "Server running"),
+            t(locale, "izleyici", "viewer(s)"),
+            t(locale, "oturum", "session(s)"),
+        )
+    } else if active_tabs > 0 {
+        format!(
+            "RustVNC — {active_tabs} {}",
+            t(locale, "aktif VNC oturumu", "active VNC session(s)")
+        )
+    } else {
+        "RustVNC".to_owned()
+    }
+}
+
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod native {
     use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
@@ -24,8 +61,8 @@ mod native {
         Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     };
 
-    use super::TrayAction;
-    use crate::i18n::{Locale, t};
+    use super::{TrayAction, status_text};
+    use crate::i18n::Locale;
 
     /// Live OS system tray icon handle.
     pub struct AppTray {
@@ -50,15 +87,11 @@ mod native {
         pub fn try_new(rgba: Vec<u8>, width: u32, height: u32, locale: Locale) -> Option<Self> {
             let icon = Icon::from_rgba(rgba, width, height).ok()?;
             let menu = Menu::new();
-            let show_item =
-                MenuItem::new(t(locale, "RustVNC'yi göster", "Show RustVNC"), true, None);
-            let toggle_server_item = MenuItem::new(
-                t(locale, "Sunucuyu başlat / durdur", "Start / stop server"),
-                true,
-                None,
-            );
+            let item = |action: TrayAction| MenuItem::new(action.label(locale), true, None);
+            let show_item = item(TrayAction::ShowWindow);
+            let toggle_server_item = item(TrayAction::ToggleInboundServer);
             let sep = PredefinedMenuItem::separator();
-            let quit_item = MenuItem::new(t(locale, "Çık", "Quit"), true, None);
+            let quit_item = item(TrayAction::Quit);
 
             let show_id = show_item.id().clone();
             let toggle_server_id = toggle_server_item.id().clone();
@@ -69,7 +102,7 @@ mod native {
             let _ = menu.append(&sep);
             let _ = menu.append(&quit_item);
 
-            let initial_tip = t(locale, "RustVNC", "RustVNC").to_owned();
+            let initial_tip = status_text(false, 0, 0, locale);
             let tray = TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
                 .with_tooltip(&initial_tip)
@@ -94,21 +127,7 @@ mod native {
             active_tabs: usize,
             locale: Locale,
         ) {
-            let tip = if server_running {
-                format!(
-                    "RustVNC — {} ({active_viewers} {}) | {active_tabs} {}",
-                    t(locale, "Sunucu çalışıyor", "Server running"),
-                    t(locale, "izleyici", "viewer(s)"),
-                    t(locale, "oturum", "session(s)"),
-                )
-            } else if active_tabs > 0 {
-                format!(
-                    "RustVNC — {active_tabs} {}",
-                    t(locale, "aktif VNC oturumu", "active VNC session(s)")
-                )
-            } else {
-                t(locale, "RustVNC", "RustVNC").to_owned()
-            };
+            let tip = status_text(server_running, active_viewers, active_tabs, locale);
             if tip != self.last_tooltip {
                 let _ = self.tray.set_tooltip(Some(&tip));
                 self.last_tooltip = tip;
@@ -148,40 +167,8 @@ mod native {
     }
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-mod native {
-    use super::TrayAction;
-    use crate::i18n::Locale;
-
-    /// Headless/Linux no-op tray handle when native GTK/AppIndicator deps are not enabled.
-    #[derive(Debug)]
-    pub struct AppTray;
-
-    impl AppTray {
-        /// Returns `None` on platforms without native pure-Rust tray bindings.
-        #[must_use]
-        pub fn try_new(_rgba: Vec<u8>, _width: u32, _height: u32, _locale: Locale) -> Option<Self> {
-            None
-        }
-
-        /// No-op status update.
-        #[allow(clippy::unused_self)]
-        pub fn update_status(
-            &mut self,
-            _server_running: bool,
-            _active_viewers: usize,
-            _active_tabs: usize,
-            _locale: Locale,
-        ) {
-        }
-
-        /// Always returns `None`.
-        #[must_use]
-        #[allow(clippy::unused_self)]
-        pub const fn poll_action(&self) -> Option<TrayAction> {
-            None
-        }
-    }
-}
+#[cfg(target_os = "linux")]
+#[path = "tray/linux.rs"]
+mod native;
 
 pub use native::AppTray;

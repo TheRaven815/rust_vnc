@@ -2,11 +2,11 @@
 
 use std::fmt;
 
-use rfb_client::default_pseudo_encodings;
+use rfb_client::{default_pseudo_encodings, system_video_decoder};
 use rfb_config::{BookmarkEntry, VncConnectionFile, canonical_host_port};
 use rfb_core::{Encoding, EncodingId, PseudoEncoding, branding};
 use rfb_crypto::EncryptionLevel;
-use rfb_decode::{QualityMode, QualityProfile, QualityTier};
+use rfb_decode::{OpenVideoDecoder, QualityMode, QualityProfile, QualityTier};
 use rfb_ipc::ParsedVncUri;
 use zeroize::Zeroizing;
 
@@ -83,6 +83,12 @@ impl EncodingPreset {
             "raw" => Self::Raw,
             _ => Self::Auto,
         }
+    }
+
+    /// Decoder for videos from servers that choose the encoding themselves.
+    #[must_use]
+    pub fn video_decoder(self) -> Option<OpenVideoDecoder> {
+        (self == Self::Auto).then(system_video_decoder).flatten()
     }
 
     /// Converts this preset into the RFB `SetEncodings` list.

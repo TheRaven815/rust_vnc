@@ -308,9 +308,7 @@ pub(super) fn render_tools_menu(
             session.file_manager.open = !session.file_manager.open;
             if session.file_manager.open {
                 session.file_manager.refresh_local();
-                actions
-                    .extra_inputs
-                    .push(session.file_manager.build_list_remote());
+                session.file_manager.refresh_remote();
             }
         }
     })

@@ -17,6 +17,8 @@ use rfb_core::{
     FT_ERROR_SIZE, FT_PROTOCOL_VERSION_1, FileTransferOp, RemoteFileEntry, ServerMessage, ft_param,
 };
 
+use crate::error::ServerError;
+
 /// Chunk size for server-to-client download packets (`64 KiB`).
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -28,6 +30,45 @@ const MAX_DIR_ENTRIES: usize = 10_000;
 
 /// Maximum wire path length accepted from a viewer.
 const MAX_PATH_BYTES: usize = 4096;
+
+/// Which files viewers may reach if their role allows file transfer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SharedFiles {
+    /// Everything the user of the server can open.
+    #[default]
+    All,
+    /// Only this folder and what is in it.
+    Folder(PathBuf),
+    /// Nothing: file transfer is turned off.
+    Off,
+}
+
+impl SharedFiles {
+    /// Returns an error if the folder does not exist.
+    pub fn check(&self) -> Result<(), ServerError> {
+        match self {
+            Self::Folder(folder) if !folder.is_dir() => Err(ServerError::Config(format!(
+                "the shared folder {} does not exist",
+                folder.display()
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl std::str::FromStr for SharedFiles {
+    type Err = String;
+
+    /// Reads `all`, `off` or the path of a folder.
+    fn from_str(raw: &str) -> Result<Self, String> {
+        match raw {
+            "" => Err("expected all, off or a folder".to_owned()),
+            "all" => Ok(Self::All),
+            "off" => Ok(Self::Off),
+            _ => Ok(Self::Folder(raw.into())),
+        }
+    }
+}
 
 #[derive(Debug)]
 struct ActiveDownload {
@@ -207,24 +248,34 @@ impl ServerFileTransfer {
                     payload: encode_win32_find_data(&entry),
                 });
             }
-            out.push(end_of_dir_msg());
+            out.push(end_of_dir_msg(true));
             return out;
         }
 
         let Ok(dir_path) = self.resolve_existing_path(&raw_path) else {
-            return vec![end_of_dir_msg()];
+            return vec![end_of_dir_msg(false)];
         };
         let Ok(read_dir) = fs::read_dir(&dir_path) else {
-            return vec![end_of_dir_msg()];
+            return vec![end_of_dir_msg(false)];
         };
 
         let mut out = Vec::new();
-        for item in read_dir.flatten().take(MAX_DIR_ENTRIES) {
+        let mut complete = true;
+        for item in read_dir {
+            let Ok(item) = item else {
+                complete = false;
+                continue;
+            };
+            if out.len() == MAX_DIR_ENTRIES {
+                complete = false;
+                break;
+            }
             let name = item.file_name().to_string_lossy().into_owned();
             if name.is_empty() || name == "." || name == ".." {
                 continue;
             }
             let Ok(meta) = item.metadata() else {
+                complete = false;
                 continue;
             };
             let is_dir = meta.is_dir();
@@ -248,7 +299,7 @@ impl ServerFileTransfer {
                 payload: encode_win32_find_data(&entry),
             });
         }
-        out.push(end_of_dir_msg());
+        out.push(end_of_dir_msg(complete));
         out
     }
 
@@ -382,11 +433,6 @@ impl ServerFileTransfer {
         }
         drop(upload.file);
 
-        // On Windows, `rename` fails if the destination already exists.
-        #[cfg(windows)]
-        if upload.dest_path.is_file() {
-            let _ = fs::remove_file(&upload.dest_path);
-        }
         if let Err(err) = fs::rename(&upload.temp_path, &upload.dest_path) {
             let _ = fs::remove_file(&upload.temp_path);
             return abort_msg(&format!("failed to commit upload: {err}"));
@@ -563,11 +609,12 @@ fn normalize_host_path_str(raw: &str) -> String {
     }
 }
 
-const fn end_of_dir_msg() -> ServerMessage {
+/// Ends a listing. `size` tells our own viewer that entries are missing; others ignore it.
+const fn end_of_dir_msg(complete: bool) -> ServerMessage {
     ServerMessage::FileTransfer {
         op: FileTransferOp::DirPacket,
         param: ft_param::A_DIRECTORY,
-        size: 0,
+        size: if complete { 0 } else { FT_ERROR_SIZE },
         payload: Vec::new(),
     }
 }
@@ -784,7 +831,7 @@ mod tests {
                 0,
                 folder.as_bytes(),
             );
-            assert_eq!(list, [end_of_dir_msg()], "list {folder}");
+            assert_eq!(list, [end_of_dir_msg(false)], "list {folder}");
 
             let secret = format!("{folder}/secret.txt");
             let get =

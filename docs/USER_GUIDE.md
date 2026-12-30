@@ -61,6 +61,8 @@ On Windows, RustVNC is a desktop program, so the terminal does not wait for its 
   rustvnc-server hash-password   # asks for the password on standard input
   ```
 - **Shared screen** (`--monitor NUMBER|all`): shown when the computer has more than one monitor. On Windows the main screen is shared unless you choose another one or all of them. Viewers can switch between the monitors of a computer that shares all of them. On Wayland you choose the monitor in the dialog of the system instead.
+- **File transfer** (`--files FOLDER|off|all`): by default, viewers whose role allows it can reach every file that you can open. Choose a **Shared folder** to limit them to it and what is in it, or switch file transfer off.
+- **Videos** (`--h264 hardware|software|off`, Windows only): while a part of the screen shows a video or keeps moving, it is sent as H.264 to viewers that support it, which needs far less data. As soon as it stops, the area is sent again with sharp pixels. The graphics hardware does the work; if it cannot, the server uses the normal encodings. `software` compresses with the processor instead. There is no setting for it in the app.
 - **Close idle connections** (`--idle-timeout MINUTES`): disconnects viewers that send no input and transfer no files for that long. Viewers that may only watch stay connected. The viewer does not reconnect by itself after such a timeout.
 
 ### Connection history
@@ -88,7 +90,7 @@ On Windows, RustVNC is a desktop program, so the terminal does not wait for its 
   - **Screen Recorder:** Saves frames to an AVI file in your data directory.
   - **Files:** See [File transfer](#file-transfer).
   - **Chat:** Real-time session chat over RFB `TextChat (11)`.
-  - **Audio:** PCM playback stream over `QEMU Audio (-259)`.
+  - **Audio:** PCM playback stream over `QEMU Audio (-259)`. On Linux it is played with `pw-cat`, `paplay` or `aplay`, whichever is installed and works.
   - **Annotations:** Draw pen, highlighter, arrow, and laser pointers over the viewport.
   - **Remote Power (`XVP`):** Confirmed Shutdown / Reboot / Reset over RFB `xvp (250)`.
 
@@ -96,9 +98,10 @@ On Windows, RustVNC is a desktop program, so the terminal does not wait for its 
 
 **Tools -> Files** shows the folders of both computers next to each other. It works with `rustvnc-server`, UltraVNC and other servers that support the UltraVNC protocol `rfbFileTransfer (7)`.
 
-- **Upload** with the button in the row, or drop files on the session window. Several uploads wait in a queue.
-- **Download** one file at a time. If a file with the same name exists, RustVNC asks before replacing it. Files whose name could leave the chosen folder are refused.
-- Only single files smaller than 4 GiB can be transferred, not whole folders. An interrupted transfer starts from the beginning.
+- **Upload** or **download** files and whole folders with the button in the row, or drop them on the session window to upload. They wait in a queue and are transferred one after another.
+- If a file or folder with the same name exists, RustVNC asks before replacing it. A file is only replaced once the new one has arrived completely. Names that could leave the chosen folder are refused.
+- If some files of a folder cannot be transferred, the others still are, and the window lists what is missing.
+- Single files have to be smaller than 4 GiB. An interrupted transfer starts from the beginning.
 - On the remote computer you can also create a folder, and delete files and folders.
 - Turn off **Allow file transfer** in the same window to block transfers in this session.
 

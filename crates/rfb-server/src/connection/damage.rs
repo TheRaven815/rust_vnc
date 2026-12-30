@@ -4,6 +4,7 @@ use rfb_core::Rect;
 
 use crate::capture::CapturedFrame;
 use crate::encoder::{MoveRect, push_merged};
+use crate::geometry::{bounds, intersect, outside};
 
 /// More separate areas than this are combined into coarser ones.
 const MAX_RECTS: usize = 256;
@@ -101,10 +102,7 @@ impl Damage {
 
     /// Remembers everything above, below, left and right of `area`, each as one rectangle.
     fn leave_out(&mut self, rects: &[Rect], area: Rect) {
-        let sides = sides(area, self.screen());
-        self.left_out = sides
-            .into_iter()
-            .flatten()
+        self.left_out = outside(self.screen(), area)
             .filter_map(|side| {
                 rects
                     .iter()
@@ -120,53 +118,6 @@ impl Damage {
             self.add(&moved);
         }
     }
-}
-
-/// Builds a rectangle from its edges, or returns `None` when it is empty.
-fn from_edges(left: u32, top: u32, right: u32, bottom: u32) -> Option<Rect> {
-    let side = |v: u32| u16::try_from(v).unwrap_or(u16::MAX);
-    (left < right && top < bottom).then(|| {
-        Rect::new(
-            side(left),
-            side(top),
-            side(right - left),
-            side(bottom - top),
-        )
-    })
-}
-
-pub(super) fn intersect(a: Rect, b: Rect) -> Option<Rect> {
-    from_edges(
-        a.x.max(b.x).into(),
-        a.y.max(b.y).into(),
-        a.right().min(b.right()),
-        a.bottom().min(b.bottom()),
-    )
-}
-
-/// The smallest rectangle that contains both.
-pub(super) fn bounds(a: Rect, b: Rect) -> Rect {
-    from_edges(
-        a.x.min(b.x).into(),
-        a.y.min(b.y).into(),
-        a.right().max(b.right()),
-        a.bottom().max(b.bottom()),
-    )
-    .unwrap_or(a)
-}
-
-/// Splits the part of `screen` outside `area` into its top, bottom, left and right.
-fn sides(area: Rect, screen: Rect) -> [Option<Rect>; 4] {
-    let Some(area) = intersect(area, screen) else {
-        return [Some(screen), None, None, None];
-    };
-    let (left, top) = (u32::from(area.x), u32::from(area.y));
-    [
-        from_edges(0, 0, screen.right(), top),
-        from_edges(0, area.bottom(), screen.right(), screen.bottom()),
-        from_edges(0, top, left, area.bottom()),
-        from_edges(area.right(), top, screen.right(), area.bottom()),
-    ]
 }
 
 /// Covers `rects`, which lie inside `width x height`, with rectangles that do not overlap.

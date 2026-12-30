@@ -54,13 +54,13 @@ Both Linux executables link to `libpipewire-0.3.so.0`, including when running on
 
 ### Desktop Viewer (`rustvnc`)
 - **Modern Multi-Session UI:** Address Book with favorites, tags, search, live mDNS/Bonjour LAN discovery and optional server announcement (`_rfb._tcp.local.`), cached SQLite desktop thumbnails, hybrid tab bar + detachable OS windows (`MultiSurface`), and full **English / Turkish** localization with dark & light themes.
-- **Pixel encodings:** `Tight` + JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`, `CopyRect`, and `Raw`.
+- **Pixel encodings:** `Tight` + JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`, `CopyRect`, and `Raw`. On Windows also `Open H.264`, decoded by the graphics hardware.
 - **Low-Latency Frame Pacing:** Dedicated CPU decode worker thread, `Fence` RTT estimation, `ContinuousUpdates`, `ExtendedDesktopSize`, `ClientRedirect (-311)` confirmation, and fast-path `BGRA`/`RGBA`/`RGB565` pixel blitting.
 - **Rich Remote Productivity:**
   - **Clipboard Sync:** Bidirectional `ExtendedClipboard` + legacy Latin-1/UTF-8 with echo suppression.
-  - **Live Audio Output:** QEMU Audio (`-259`) with lock-safe ring buffer, linear resampler, and live `cpal` OS speaker playback on Windows & macOS.
+  - **Live Audio Output:** QEMU Audio (`-259`) with lock-safe ring buffer, linear resampler, and live speaker playback: `cpal` on Windows & macOS, `pw-cat`, `paplay` or `aplay` on Linux.
   - **Screen Recording:** RIFF/AVI recorder supporting **MJPEG** (with adaptive bitrate quality steering) and **Raw BGR24**.
-  - **Collaboration & Tools:** File Manager, live Chat panel, on-screen Annotations, XVP power controls, OS System Tray, and single-instance `rustvnc://` URI / `.vnc` file handling.
+  - **Collaboration & Tools:** File Manager for files and whole folders in both directions, live Chat panel, on-screen Annotations, XVP power controls, system tray on Windows and Linux, and single-instance `rustvnc://` URI / `.vnc` file handling.
 - **Flexible Networking:** Direct TCP, HTTP `CONNECT`, SOCKS5, **Windows WinHTTP** automatic system proxy (WPAD/PAC & IE settings), and Reverse VNC in both roles: the viewer waits (`rustvnc listen`) and the server connects to it.
 
 ### Server (built-in or standalone)
@@ -74,6 +74,8 @@ Both Linux executables link to `libpipewire-0.3.so.0`, including when running on
 - **Idle Timeout & History:** Viewers that do nothing for a chosen time can be disconnected. The app keeps a local history of finished connections in both directions, which you can clear or turn off.
 - **Stored Password:** The server password is kept only if you ask for it, and only as an Argon2id hash. `VncAuth` and `X509Vnc` need the password itself, so they are not available with a hash.
 - **Clipboard:** Text copied on the host while a viewer is connected is shared with viewers, and text they send is placed on the host clipboard, if their role allows clipboard use.
+- **Hardware H.264 (Windows):** The part of the screen that shows a video is sent as H.264 to viewers that support it, compressed by the graphics hardware, and sent again with sharp pixels when it stops. Without such hardware, or on Linux, the other encodings are used.
+- **Shared Files:** Viewers whose role allows it can transfer files. You can limit them to one folder or switch file transfer off (`--files`).
 - **Standalone mode:** `rustvnc-server run` starts a user-mode server. It refuses to start without a password unless you pass `--allow-none`. The Windows service reads its password from the file given with `--password-file`; `rustvnc-server info` prints the setup commands. The Windows service is **experimental**: it runs outside the user's desktop session and cannot share that desktop yet, so use `rustvnc-server run` or the built-in server instead. The MSI does not install or start it.
 
 #### Sharing a Wayland desktop
@@ -128,14 +130,14 @@ The server starts listening only after approval and the first video frame. Denyi
 | `rfb-core` | `forbid` | RFB 3.3–3.8 wire types, security/encoding IDs, `PixelFormat`, errors, branding |
 | `rfb-transport` | `forbid` | Async TCP framing, HTTP `CONNECT` & SOCKS5 proxies, Reverse VNC listener, mDNS discovery and announcement |
 | `rfb-crypto` | `forbid` | `VeNCrypt` TLS/X.509 (`rustls`), `RA2`/`RA256` (RSA + AES-EAX), Apple `ARD`, `VncAuth`, `SecVerifier` |
-| `rfb-decode` | `forbid` | Pixel decoders (`Tight`/JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`) and the framing of their data |
+| `rfb-decode` | `forbid` | Pixel decoders (`Tight`/JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`, `Open H.264` with a decoder of the system) and the framing of their data |
 | `rfb-framebuffer` | `forbid` | Dirty-region RGBA framebuffer, fast pixel format conversion, overlap-safe `CopyRect` |
 | `rfb-config` | `forbid` | Priority config registry, SQLite store, `.vnc` parser, OS Keyring, Argon2id vault, Ed25519 updater, diagnostics ZIP |
 | `rfb-ipc` | `forbid` | Single-instance loopback IPC, `rustvnc://` URI parser, ring-buffer structured logging and rotating log files |
 | `rfb-client` | `forbid` | Async session runner, flow control (`Fence`, `ContinuousUpdates`), cursor & clipboard managers |
 | `rfb-app` | `forbid` | Desktop GUI (`winit` + `wgpu` + `egui`), CLI, audio, MJPEG recorder, tray, inbound UI |
 | `rfb-hardening` | `deny` *(isolated FFI)* | Windows Process Mitigations, Linux Landlock/seccomp-bpf, Windows WinHTTP proxy resolver |
-| `rfb-platform` | `deny` *(isolated FFI)* | Keyboard shortcut grab (Windows, Wayland, X11), link and `.vnc` file association, and terminal output of the Windows GUI program |
+| `rfb-platform` | `deny` *(isolated FFI)* | Keyboard shortcut grab (Windows, Wayland, X11), link and `.vnc` file association, terminal output of the Windows GUI program, and H.264 through Media Foundation |
 | `rfb-server` | `deny` *(isolated FFI)* | Inbound VNC host (`rustvnc-server`), OS screen capture & input injection, RBAC, Privacy Mode, experimental Win32 Service |
 
 </details>

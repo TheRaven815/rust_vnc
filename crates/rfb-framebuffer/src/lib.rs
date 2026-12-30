@@ -4,10 +4,12 @@
 
 pub mod buffer;
 pub mod color;
+pub mod nv12;
 pub mod region;
 
 pub use buffer::{FullFramePixelBuffer, WritableFramebuffer};
 pub use color::{ColorConverter, ColourMap, OutputPixelOrder, expand_3byte_row};
+pub use nv12::{Nv12Picture, write_nv12};
 pub use region::Region;
 
 #[cfg(test)]

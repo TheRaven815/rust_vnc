@@ -16,6 +16,7 @@ pub mod connection;
 pub mod encoder;
 pub mod error;
 pub mod file_transfer;
+mod geometry;
 pub mod host_clipboard;
 pub mod identity;
 pub mod input;
@@ -34,9 +35,9 @@ pub use capture::{
     SyntheticCapturer, create_default_capturer, list_monitors, prepare_process,
 };
 pub use connection::{ServerEvent, SidebandEvent};
-pub use encoder::{ClientEncoderState, MoveRect, TileDiffer};
+pub use encoder::{ClientEncoderState, MoveRect, TileDiffer, VideoEncoding};
 pub use error::ServerError;
-pub use file_transfer::ServerFileTransfer;
+pub use file_transfer::{ServerFileTransfer, SharedFiles};
 pub use host_clipboard::{HostClipboard, OsClipboard};
 pub use identity::{default_identity_path, default_log_path};
 pub use input::hub::{InputHub, ViewerInput};

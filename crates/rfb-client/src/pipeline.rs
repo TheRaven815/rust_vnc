@@ -4,12 +4,13 @@
 //! network loop and the 60fps `wgpu`/`egui` UI render thread via a bounded channel
 //! (providing automatic backpressure) and double-buffered [`crate::SharedFramebuffer`] publishes.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rfb_core::{ColourMapEntry, PixelFormat, RectHeader, RfbError};
-use rfb_decode::Dispatcher;
+use rfb_decode::{Dispatcher, OpenVideoDecoder};
 use rfb_framebuffer::FullFramePixelBuffer;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -54,6 +55,8 @@ pub(crate) struct DecoderPipeline {
     tx: Option<std_mpsc::SyncSender<DecodeJob>>,
     fatal_error: Arc<Mutex<Option<RfbError>>>,
     handle: Option<JoinHandle<()>>,
+    /// Set when H.264 cannot be decoded and the server has to use something else.
+    video_failed: Arc<AtomicBool>,
     /// Free memory for queued rectangles in KiB.
     memory: Arc<Semaphore>,
 }
@@ -72,15 +75,26 @@ impl DecoderPipeline {
         local_fb: FullFramePixelBuffer,
         shared_fb: Arc<SharedFramebuffer>,
         event_tx: QueueSender<SessionEvent>,
+        video: Option<OpenVideoDecoder>,
     ) -> Result<Self, RfbError> {
         let (tx, rx) = std_mpsc::sync_channel::<DecodeJob>(PIPELINE_CHANNEL_CAPACITY);
         let fatal_error = Arc::new(Mutex::new(None));
         let err_slot = Arc::clone(&fatal_error);
+        let video_failed = Arc::new(AtomicBool::new(false));
+        let video_flag = Arc::clone(&video_failed);
 
         let handle = thread::Builder::new()
             .name("rfb-decoder".to_owned())
             .spawn(move || {
-                run_decoder_worker(&rx, local_fb, &shared_fb, &event_tx, &err_slot);
+                let dispatcher = Dispatcher::new().with_video(video);
+                run_decoder_worker(
+                    &rx,
+                    local_fb,
+                    &shared_fb,
+                    &event_tx,
+                    &err_slot,
+                    (dispatcher, &video_flag),
+                );
             })
             .map_err(|err| {
                 RfbError::ProtocolViolation(format!("failed to spawn rfb-decoder thread: {err}"))
@@ -90,6 +104,7 @@ impl DecoderPipeline {
             tx: Some(tx),
             fatal_error,
             handle: Some(handle),
+            video_failed,
             memory: Arc::new(Semaphore::new(MAX_QUEUED_KIB as usize)),
         })
     }
@@ -149,6 +164,11 @@ impl DecoderPipeline {
         Ok(())
     }
 
+    /// Whether decoding H.264 failed since the last call.
+    pub(crate) fn take_video_failure(&self) -> bool {
+        self.video_failed.swap(false, Ordering::Relaxed)
+    }
+
     fn take_error(&self) -> Option<RfbError> {
         self.fatal_error.lock().ok().and_then(|mut g| g.take())
     }
@@ -170,6 +190,7 @@ fn run_decoder_worker(
     shared_fb: &SharedFramebuffer,
     event_tx: &QueueSender<SessionEvent>,
     fatal_error: &Mutex<Option<RfbError>>,
+    (mut dispatcher, video_failed): (Dispatcher, &AtomicBool),
 ) {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() else {
         if let Ok(mut slot) = fatal_error.lock() {
@@ -180,7 +201,7 @@ fn run_decoder_worker(
         return;
     };
 
-    let mut dispatcher = Dispatcher::new();
+    let mut video_works = true;
     let mut decoded_rects = 0;
     let mut last_publish = Instant::now();
 
@@ -202,6 +223,11 @@ fn run_decoder_worker(
                     Ok::<(), RfbError>(())
                 });
                 drop(memory);
+                if video_works && let Some(reason) = dispatcher.video_failure() {
+                    tracing::warn!(target: "RfbDecoder", reason, "Going on without H.264");
+                    video_works = false;
+                    video_failed.store(true, Ordering::Relaxed);
+                }
                 if res.is_ok() && (last || last_publish.elapsed() >= PARTIAL_PUBLISH_INTERVAL) {
                     let dirty = local_fb.take_dirty_region();
                     if !dirty.is_empty() {
@@ -269,7 +295,7 @@ mod tests {
         let fb = FullFramePixelBuffer::new(256, 256, pf, OutputPixelOrder::Rgba8)?;
         let shared = Arc::new(SharedFramebuffer::new(256, 256, OutputPixelOrder::Rgba8));
         let (event_tx, mut events) = crate::queue::queue();
-        let pipeline = DecoderPipeline::spawn(fb, Arc::clone(&shared), event_tx)?;
+        let pipeline = DecoderPipeline::spawn(fb, Arc::clone(&shared), event_tx, None)?;
         // More than may be queued at once.
         for value in 0..200u8 {
             for part in 0..4 {

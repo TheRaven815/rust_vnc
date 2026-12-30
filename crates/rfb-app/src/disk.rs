@@ -1,9 +1,10 @@
 //! Disk access of the file manager on background threads: a slow or unreachable drive must not
 //! stop the window.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel, sync_channel};
 
 /// Chunk size for file upload packets (`64 KiB`).
@@ -81,10 +82,10 @@ pub struct UploadReader {
 
 impl UploadReader {
     /// Starts to read the bytes from `offset` to `total`.
-    pub fn start(mut file: File, offset: u64, total: u64) -> std::io::Result<Self> {
+    pub fn start(path: PathBuf, offset: u64, total: u64) -> std::io::Result<Self> {
         let (tx, steps) = sync_channel(CHUNKS_AHEAD);
         spawn(move || {
-            let last = match read_chunks(&mut file, offset, total, |chunk| {
+            let last = match read_chunks(&path, offset, total, |chunk| {
                 tx.send(UploadStep::Chunk(chunk)).is_ok()
             }) {
                 Ok(true) => UploadStep::End,
@@ -113,11 +114,12 @@ impl UploadReader {
 
 /// Returns `false` if `send` did not want any more chunks.
 fn read_chunks(
-    file: &mut File,
+    path: &Path,
     offset: u64,
     total: u64,
     send: impl Fn(Vec<u8>) -> bool,
 ) -> std::io::Result<bool> {
+    let mut file = File::open(path)?;
     if offset > 0 {
         file.seek(SeekFrom::Start(offset))?;
     }
@@ -138,43 +140,125 @@ fn read_chunks(
     Ok(true)
 }
 
-/// Writes a downloaded file in the background. Dropping it closes the file.
+/// Most files and folders in one folder transfer.
+pub const MAX_FOLDER_ENTRIES: usize = 100_000;
+
+/// Deepest folder below the transferred one. Stops folders that contain themselves.
+pub const MAX_FOLDER_DEPTH: usize = 64;
+
+/// Content of a local folder. Paths are relative to it and use `/`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct FolderTree {
+    /// Folders below the root, parents first.
+    pub folders: Vec<String>,
+    /// Files with their size in bytes.
+    pub files: Vec<(String, u64)>,
+    /// Entries that cannot be sent: links, unreadable folders and names that are not Unicode.
+    pub skipped: Vec<String>,
+}
+
+/// Lists everything below `root` in the background. `None` means that it is too much.
+pub fn scan_folder(root: PathBuf) -> std::io::Result<Receiver<Option<FolderTree>>> {
+    let (tx, rx) = channel();
+    spawn(move || {
+        let _ = tx.send(read_tree(&root));
+    })?;
+    Ok(rx)
+}
+
+fn read_tree(root: &Path) -> Option<FolderTree> {
+    let mut tree = FolderTree::default();
+    let mut open = vec![(root.to_path_buf(), String::new(), 0)];
+    let mut count = 0;
+    while let Some((dir, prefix, depth)) = open.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            tree.skipped.push(if prefix.is_empty() {
+                ".".to_owned()
+            } else {
+                prefix
+            });
+            continue;
+        };
+        for entry in entries {
+            count += 1;
+            if count > MAX_FOLDER_ENTRIES {
+                return None;
+            }
+            let Ok(entry) = entry else {
+                tree.skipped.push(format!("{prefix}?"));
+                continue;
+            };
+            let file_name = entry.file_name();
+            let path = format!("{prefix}{}", file_name.to_string_lossy());
+            // Metadata of a directory entry does not follow links.
+            match entry.metadata() {
+                Ok(meta) if file_name.to_str().is_some() && meta.is_file() => {
+                    tree.files.push((path, meta.len()));
+                }
+                Ok(meta)
+                    if file_name.to_str().is_some()
+                        && meta.is_dir()
+                        && depth < MAX_FOLDER_DEPTH =>
+                {
+                    open.push((entry.path(), format!("{path}/"), depth + 1));
+                    tree.folders.push(path);
+                }
+                _ => tree.skipped.push(path),
+            }
+        }
+    }
+    tree.files.sort_unstable();
+    Some(tree)
+}
+
+/// Creates `folders` in the background and returns the ones that could not be created.
+pub fn create_folders(folders: Vec<PathBuf>) -> std::io::Result<Receiver<Vec<String>>> {
+    let (tx, rx) = channel();
+    spawn(move || {
+        let failed = folders
+            .iter()
+            .filter_map(|folder| {
+                let err = std::fs::create_dir_all(folder).err()?;
+                Some(format!("{}: {err}", folder.display()))
+            })
+            .collect();
+        let _ = tx.send(failed);
+    })?;
+    Ok(rx)
+}
+
+/// Stores a downloaded file in the background. The data goes to a temporary file next to the
+/// destination, which only replaces it once everything arrived. Dropping the writer before that
+/// deletes the temporary file.
 #[derive(Debug)]
 pub struct DownloadWriter {
-    chunks: Option<Sender<Vec<u8>>>,
+    /// `None` ends the file.
+    chunks: Sender<Option<Vec<u8>>>,
     result: Receiver<Result<(), String>>,
 }
 
 impl DownloadWriter {
-    /// Starts to write to `file`.
-    pub fn start(mut file: File) -> std::io::Result<Self> {
-        let (chunks, queue) = channel::<Vec<u8>>();
+    /// Starts to write the file for `destination`.
+    pub fn start(destination: PathBuf) -> std::io::Result<Self> {
+        let (chunks, queue) = channel();
         let (tx, result) = channel();
         spawn(move || {
-            let written = queue
-                .into_iter()
-                .try_for_each(|chunk| file.write_all(&chunk))
-                .and_then(|()| file.flush());
-            // The file is complete and closed when the result arrives.
-            drop(file);
-            let _ = tx.send(written.map_err(|e| e.to_string()));
+            let stored = store(&destination, &queue);
+            if let Some(result) = stored.transpose() {
+                let _ = tx.send(result.map_err(|e| e.to_string()));
+            }
         })?;
-        Ok(Self {
-            chunks: Some(chunks),
-            result,
-        })
+        Ok(Self { chunks, result })
     }
 
     /// Appends `chunk`. Errors of the disk are reported by [`Self::result`].
     pub fn write(&self, chunk: Vec<u8>) {
-        if let Some(chunks) = &self.chunks {
-            let _ = chunks.send(chunk);
-        }
+        let _ = self.chunks.send(Some(chunk));
     }
 
-    /// Tells the writer that no more chunks follow.
-    pub fn finish(&mut self) {
-        self.chunks = None;
+    /// Tells the writer that the file is complete.
+    pub fn finish(&self) {
+        let _ = self.chunks.send(None);
     }
 
     /// Returns how the writing ended: `Ok` only after [`Self::finish`], errors at any time.
@@ -186,5 +270,65 @@ impl DownloadWriter {
                 Some(Err("the local file cannot be written".to_owned()))
             }
         }
+    }
+}
+
+/// Returns `Ok(None)` if the download was given up.
+fn store(destination: &Path, chunks: &Receiver<Option<Vec<u8>>>) -> std::io::Result<Option<()>> {
+    static NUMBER: AtomicU64 = AtomicU64::new(0);
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+    let temporary =
+        destination.with_file_name(format!(".rustvnc-{}-{number}.part", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let mut write_all = || {
+        while let Ok(chunk) = chunks.recv() {
+            let Some(chunk) = chunk else {
+                file.flush()?;
+                return Ok(Some(()));
+            };
+            file.write_all(&chunk)?;
+        }
+        Ok(None)
+    };
+    let mut result = write_all();
+    // Closed before it is renamed or deleted.
+    drop(file);
+    if matches!(result, Ok(Some(()))) {
+        #[cfg(unix)]
+        if let Ok(old) = std::fs::metadata(destination) {
+            let _ = std::fs::set_permissions(&temporary, old.permissions());
+        }
+        result = std::fs::rename(&temporary, destination).map(Some);
+    }
+    if !matches!(result, Ok(Some(()))) {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_are_listed_with_relative_paths() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("rustvnc-tree-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("a/empty"))?;
+        std::fs::write(root.join("a/ğ.txt"), "12")?;
+        std::fs::write(root.join("top"), "")?;
+        let tree = read_tree(&root);
+        std::fs::remove_dir_all(&root)?;
+        assert_eq!(
+            tree,
+            Some(FolderTree {
+                folders: vec!["a".to_owned(), "a/empty".to_owned()],
+                files: vec![("a/ğ.txt".to_owned(), 2), ("top".to_owned(), 0)],
+                skipped: Vec::new(),
+            })
+        );
+        Ok(())
     }
 }

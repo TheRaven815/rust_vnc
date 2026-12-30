@@ -32,6 +32,7 @@ rfb-crypto.workspace = true
 rfb-framebuffer.workspace = true
 rfb-hardening.workspace = true
 rfb-ipc.workspace = true
+rfb-platform.workspace = true
 rfb-transport.workspace = true
 rsa.workspace = true
 rustls.workspace = true

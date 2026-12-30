@@ -45,7 +45,8 @@ What RustVNC supports for each server. Only the software in the next table is te
 - [x] `TRLE (15)` (16×16 tiles) and `ZRLE (16)` (64×64 tiles, both with 3-byte `CPIXEL`, Solid/Raw/Packed Palette/Plain RLE/Palette RLE)
 - [x] `Tight (7)` (4 zlib streams, Fill/Basic/JPEG, Copy/Palette/Gradient filters, `zune-jpeg`)
 - [x] `JPEG (21)`
-- [ ] H.264 (`20` / `50`)
+- [x] `Open H.264 (50)` on Windows, for moving parts of the screen, with Media Foundation (graphics hardware, or the processor if chosen). The viewer offers it after `Tight` when the encoding is automatic. Not available on Linux
+- [ ] `H.264 (20)`
 
 ### Pseudo-Encodings & Extension Channels
 - [x] `DesktopSize (-223)`, `LastRect (-224)`, `DesktopName (-307)`

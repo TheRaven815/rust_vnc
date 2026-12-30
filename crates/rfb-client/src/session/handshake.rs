@@ -10,6 +10,7 @@ use rfb_crypto::{
     Credentials, HostFingerprint, Ra2Variant, SecTypeArd, SecTypeNone, SecTypeVncAuth,
     SecurityType, complete_security_result, negotiate_ra2, negotiate_vencrypt,
 };
+use rfb_decode::offer_video;
 use rfb_framebuffer::FullFramePixelBuffer;
 use rfb_transport::{BufferedStream, parse_target};
 
@@ -74,7 +75,11 @@ pub(super) async fn perform_handshake(
     };
     let mut setup_buf = BytesMut::with_capacity(128);
     ClientMessage::SetPixelFormat(target_pf).encode(&mut setup_buf)?;
-    ClientMessage::SetEncodings(config.encodings.clone()).encode(&mut setup_buf)?;
+    let mut encodings = config.encodings.clone();
+    if config.video_decoder.is_some() {
+        offer_video(&mut encodings);
+    }
+    ClientMessage::SetEncodings(encodings).encode(&mut setup_buf)?;
     ClientMessage::FramebufferUpdateRequest {
         incremental: false,
         rect: Rect::new(

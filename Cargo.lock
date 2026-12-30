@@ -4365,7 +4365,7 @@ dependencies = [
 
 [[package]]
 name = "rfb-app"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "clap",
@@ -4374,6 +4374,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "futures-util",
  "hex",
  "jpeg-encoder",
  "reqwest",
@@ -4401,12 +4402,13 @@ dependencies = [
  "wgpu",
  "winit",
  "x11rb",
+ "zbus 6.11.0",
  "zeroize",
 ]
 
 [[package]]
 name = "rfb-client"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "rand 0.10.5",
@@ -4415,6 +4417,7 @@ dependencies = [
  "rfb-crypto",
  "rfb-decode",
  "rfb-framebuffer",
+ "rfb-platform",
  "rfb-transport",
  "rsa",
  "thiserror 2.0.21",
@@ -4426,7 +4429,7 @@ dependencies = [
 
 [[package]]
 name = "rfb-config"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -4454,7 +4457,7 @@ dependencies = [
 
 [[package]]
 name = "rfb-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "flate2",
@@ -4464,7 +4467,7 @@ dependencies = [
 
 [[package]]
 name = "rfb-crypto"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "aes",
  "des",
@@ -4488,7 +4491,7 @@ dependencies = [
 
 [[package]]
 name = "rfb-decode"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "criterion",
  "flate2",
@@ -4500,7 +4503,7 @@ dependencies = [
 
 [[package]]
 name = "rfb-framebuffer"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "criterion",
  "rfb-core",
@@ -4508,7 +4511,7 @@ dependencies = [
 
 [[package]]
 name = "rfb-hardening"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "libc",
  "serde",
@@ -4519,7 +4522,7 @@ dependencies = [
 
 [[package]]
 name = "rfb-ipc"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "hex",
  "rand 0.10.5",
@@ -4534,19 +4537,20 @@ dependencies = [
 
 [[package]]
 name = "rfb-platform"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "raw-window-handle",
  "thiserror 2.0.21",
  "wayland-client",
  "wayland-protocols",
+ "windows 0.101.0",
  "windows-sys 0.101.0",
  "x11-dl",
 ]
 
 [[package]]
 name = "rfb-server"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "argon2",
@@ -4569,6 +4573,7 @@ dependencies = [
  "rfb-framebuffer",
  "rfb-hardening",
  "rfb-ipc",
+ "rfb-platform",
  "rfb-transport",
  "rsa",
  "rustls",
@@ -4589,7 +4594,7 @@ dependencies = [
 
 [[package]]
 name = "rfb-transport"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "base64",
  "bytes",
@@ -5814,6 +5819,7 @@ version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
+ "getrandom 0.4.4",
  "js-sys",
  "serde_core",
  "wasm-bindgen",

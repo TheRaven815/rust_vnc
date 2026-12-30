@@ -15,7 +15,7 @@ use bytes::BytesMut;
 use handshake::perform_handshake;
 use input::{
     RELEASE_TIMEOUT, apply_quality_profile, coalesce_pointer_moves, flush_deferred_pointer,
-    process_input_with_interval, send_queued_releases,
+    process_input_with_interval, send_queued_releases, stop_video,
 };
 use messages::handle_server_message;
 use rfb_core::{
@@ -24,7 +24,7 @@ use rfb_core::{
     XvpCode, branding, fence_flags,
 };
 use rfb_crypto::{HostFingerprint, SecVerifier, SecurityPolicy};
-use rfb_decode::{QualSelector, QualityMode, QualityProfile, QualityTier};
+use rfb_decode::{OpenVideoDecoder, QualSelector, QualityMode, QualityProfile, QualityTier};
 use rfb_framebuffer::{ColourMap, OutputPixelOrder};
 use rfb_transport::{
     BoxedStream, BufferedStream, ProxyConfig, TcpConfig, connect_via_proxy, parse_target,
@@ -105,6 +105,9 @@ pub struct SessionConfig {
     pub tcp: TcpConfig,
     /// Maximum duration allowed for the initial handshake.
     pub handshake_timeout: Duration,
+    /// Opens decoders for H.264, which is offered to the server if this is set. Servers with
+    /// hardware for it use it for videos and other moving pictures.
+    pub video_decoder: Option<OpenVideoDecoder>,
     /// Called with each step while the connection is being opened.
     pub on_stage: Option<Arc<dyn Fn(ConnectStage) + Send + Sync>>,
 }
@@ -126,6 +129,7 @@ impl std::fmt::Debug for SessionConfig {
             .field("clipboard", &self.clipboard)
             .field("accept_bell", &self.accept_bell)
             .field("output_order", &self.output_order)
+            .field("video_decoder", &self.video_decoder.is_some())
             .field("max_version", &self.max_version)
             .field("tcp", &self.tcp)
             .field("handshake_timeout", &self.handshake_timeout)
@@ -160,6 +164,7 @@ impl SessionConfig {
             max_version: RfbVersion::V3_8,
             tcp: TcpConfig::default(),
             handshake_timeout: Duration::from_secs(30),
+            video_decoder: None,
             on_stage: None,
         }
     }
@@ -509,7 +514,12 @@ pub async fn connect_with_stream(
 
     let _ = event_tx.send(SessionEvent::Connected(info.clone()));
 
-    let pipeline = DecoderPipeline::spawn(local_fb, Arc::clone(&shared_fb), event_tx.clone())?;
+    let pipeline = DecoderPipeline::spawn(
+        local_fb,
+        Arc::clone(&shared_fb),
+        event_tx.clone(),
+        config.video_decoder.clone(),
+    )?;
 
     let task = tokio::spawn(run_session_loop(
         buffered,
@@ -551,6 +561,7 @@ struct ServerCapabilities {
 }
 
 /// Mutable state owned exclusively by the async session network loop.
+#[allow(clippy::struct_excessive_bools)]
 struct SessionRuntimeState {
     fb_width: u16,
     fb_height: u16,
@@ -568,6 +579,8 @@ struct SessionRuntimeState {
     clipboard: ClipboardManager,
     qual_selector: QualSelector,
     last_encoding: Option<Encoding>,
+    /// H.264 is offered to the server.
+    video: bool,
     fence_seq: u64,
     in_flight_fence: Option<(u64, Instant)>,
     last_pointer_move_sent: Option<Instant>,
@@ -646,6 +659,7 @@ impl SessionRuntimeState {
             clipboard: ClipboardManager::new(config.clipboard.clone()),
             qual_selector: QualSelector::new(config.quality_mode),
             last_encoding: None,
+            video: config.video_decoder.is_some(),
             fence_seq: 0,
             in_flight_fence: None,
             last_pointer_move_sent: None,
@@ -784,6 +798,12 @@ async fn run_session_loop(
                 }
             }
             _ = telemetry_tick.tick() => {
+                if pipeline.take_video_failure()
+                    && let Err(err) = stop_video(&mut state, &mut out_buf, &mut stream).await
+                {
+                    let reason = err.close_reason();
+                    break (reason, Some(err.to_string()));
+                }
                 if let Err(err) = handle_telemetry_tick(&mut state, &mut out_buf, &mut stream, &event_tx).await {
                     let reason = err.close_reason();
                     break (reason, Some(err.to_string()));

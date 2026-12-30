@@ -287,7 +287,7 @@ pub fn render_session_view(
 
     // 8. Dual-Pane File Manager Window
     if session.file_manager.open {
-        render_file_manager_window(ctx, session, viewport, locale, palette, &mut actions);
+        render_file_manager_window(ctx, session, viewport, locale, palette);
     }
 
     // 9. XVP Remote Power Confirmation Modal

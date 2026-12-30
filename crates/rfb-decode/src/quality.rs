@@ -144,6 +144,15 @@ impl QualityProfile {
     }
 }
 
+/// Adds `Open H.264` to a `SetEncodings` list as the second choice, for servers that use it for
+/// moving pictures only.
+pub fn offer_video(encodings: &mut Vec<EncodingId>) {
+    let video = EncodingId::Encoding(Encoding::OpenH264);
+    if !encodings.contains(&video) {
+        encodings.insert(encodings.len().min(1), video);
+    }
+}
+
 /// Sliding-window network telemetry and adaptive quality state machine.
 #[derive(Debug)]
 pub struct QualSelector {

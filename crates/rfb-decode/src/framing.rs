@@ -69,6 +69,12 @@ pub async fn read_rect_payload<R: AsyncRead + Unpin + Send>(
         EncodingId::Encoding(Encoding::Zlib | Encoding::Zrle | Encoding::Jpeg) => {
             read_u32_length_prefixed(reader).await
         }
+        EncodingId::Encoding(Encoding::OpenH264) => {
+            let len =
+                read_u32_limited(reader, "OpenH264.length", MAX_COMPRESSED_RECT_BYTES).await?;
+            // The flags follow the length.
+            read_counted(reader, len, 4 + len).await
+        }
         EncodingId::Encoding(Encoding::Trle) => {
             let mut out = Vec::new();
             if !rect.is_empty() {

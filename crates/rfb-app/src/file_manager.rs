@@ -1,125 +1,26 @@
-//! Dual-pane local <-> remote File Manager state & transfer queue speaking the standard
-//! `UltraVNC` `rfbFileTransfer (7)` wire protocol.
+//! Dual-pane local <-> remote File Manager state speaking the standard `UltraVNC`
+//! `rfbFileTransfer (7)` wire protocol.
 
-use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
-use std::io::ErrorKind;
+mod paths;
+mod transfers;
+
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use rfb_client::{QueueSender, SessionInput};
-use rfb_core::file_transfer::{
-    decode_drives_list, decode_file_packet_data, decode_win32_find_data, decode_wire_string,
-};
+use rfb_core::file_transfer::{decode_drives_list, decode_win32_find_data, decode_wire_string};
 use rfb_core::{FT_ERROR_SIZE, FileTransferOp, RemoteFileEntry, ft_param};
 
+use self::paths::{is_plain_file_name, is_windows_drive_path};
+pub use self::paths::{join_remote, parent_remote};
+#[cfg(test)]
+pub use self::transfers::FolderProgress;
+use self::transfers::{Asker, TransferRequest, Transfers};
+pub use self::transfers::{TransferDirection, TransferItem, TransferStatus};
 pub use crate::disk::LocalFileEntry;
-use crate::disk::{DownloadWriter, UploadReader, UploadStep, list_directory};
-
-/// Uploads stop queueing while this many session inputs are waiting, so that they neither fill
-/// the memory nor delay keyboard and pointer input.
-const MAX_QUEUED_INPUTS: usize = 4;
-
-/// Direction of an active or completed file transfer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransferDirection {
-    /// Local -> Remote upload.
-    Upload,
-    /// Remote -> Local download.
-    Download,
-}
-
-/// Current lifecycle status of a queued transfer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TransferStatus {
-    /// Actively transferring chunks (or waiting for wire turn / server accept).
-    Active,
-    /// Temporarily paused by user.
-    Paused,
-    /// Every byte was sent; waiting for the server to confirm that the file is stored.
-    AwaitingConfirmation,
-    /// Finished successfully.
-    Completed,
-    /// Cancelled by user.
-    Cancelled,
-    /// Failed with an error message.
-    Failed(String),
-}
-
-/// One entry in the File Manager transfer progress queue.
-#[derive(Debug, Clone)]
-pub struct TransferItem {
-    /// Unique transfer ID.
-    pub id: u32,
-    /// Filename being transferred.
-    pub name: String,
-    /// Local filesystem path.
-    pub local_path: PathBuf,
-    /// Remote path.
-    pub remote_path: String,
-    /// Direction (`Upload` / `Download`).
-    pub direction: TransferDirection,
-    /// Bytes transferred so far.
-    pub bytes_done: u64,
-    /// Total file size in bytes (`0` if unknown until server replies).
-    pub total_bytes: u64,
-    /// Current status.
-    pub status: TransferStatus,
-}
-
-/// An upload that still has packets to send.
-#[derive(Debug)]
-enum UploadSource {
-    /// Waiting to send `rfbFileTransferOffer`.
-    PendingOffer(File),
-    /// `rfbFileTransferOffer` sent; waiting for `rfbFileAcceptHeader`.
-    AwaitingAccept(File),
-    /// Accepted by server; streaming `rfbFilePacket` chunks.
-    Streaming(UploadReader),
-}
-
-impl TransferItem {
-    /// Whether the transfer has not reached a final status yet.
-    #[must_use]
-    pub const fn is_unfinished(&self) -> bool {
-        matches!(
-            self.status,
-            TransferStatus::Active | TransferStatus::Paused | TransferStatus::AwaitingConfirmation
-        )
-    }
-
-    /// Fractional progress in `0.0..=1.0`.
-    #[must_use]
-    pub fn progress(&self) -> f32 {
-        if self.total_bytes == 0 {
-            return if matches!(
-                self.status,
-                TransferStatus::AwaitingConfirmation | TransferStatus::Completed
-            ) {
-                1.0
-            } else {
-                0.0
-            };
-        }
-        #[allow(clippy::cast_precision_loss)]
-        let ratio = (self.bytes_done as f64 / self.total_bytes as f64).clamp(0.0, 1.0);
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            ratio as f32
-        }
-    }
-}
-
-/// A download that has been resolved to fixed remote and local paths but not started yet.
-#[derive(Debug, Clone)]
-pub struct PendingDownload {
-    /// Filename to download.
-    pub name: String,
-    /// Destination on the local disk.
-    pub local_path: PathBuf,
-    remote_path: String,
-    size: u64,
-}
+use crate::disk::list_directory;
+use crate::i18n::t;
 
 /// Dual-pane File Manager state attached to an active VNC session.
 #[derive(Debug)]
@@ -148,17 +49,14 @@ pub struct FileManagerState {
     /// Status banner message.
     pub status_message: Option<String>,
     /// Transfer progress queue.
-    pub transfers: Vec<TransferItem>,
-    /// Download waiting for the user to confirm replacing an existing local file.
-    pub pending_overwrite: Option<PendingDownload>,
-    next_transfer_id: u32,
-    active_upload_id: Option<u32>,
-    active_download_id: Option<u32>,
-    download_files: HashMap<u32, DownloadWriter>,
-    upload_sources: HashMap<u32, UploadSource>,
+    pub transfers: Transfers,
+    /// Transfers waiting for the user to confirm replacing existing files.
+    pub pending_overwrites: VecDeque<TransferRequest>,
+    /// `remote_entries` shows `remote_dir`.
+    remote_listed: bool,
+    /// Uploads that wait for `remote_entries`, to know whether they replace something.
+    waiting_uploads: Vec<PathBuf>,
     listing_buffer: Vec<RemoteFileEntry>,
-    listing_in_progress: bool,
-    needs_remote_refresh: bool,
     local_listing: Option<Receiver<Vec<LocalFileEntry>>>,
 }
 
@@ -177,16 +75,11 @@ impl Default for FileManagerState {
             selected_remote: None,
             new_folder_name: String::new(),
             status_message: None,
-            transfers: Vec::new(),
-            pending_overwrite: None,
-            next_transfer_id: 1,
-            active_upload_id: None,
-            active_download_id: None,
-            download_files: HashMap::new(),
-            upload_sources: HashMap::new(),
+            transfers: Transfers::default(),
+            pending_overwrites: VecDeque::new(),
+            remote_listed: false,
+            waiting_uploads: Vec::new(),
             listing_buffer: Vec::new(),
-            listing_in_progress: false,
-            needs_remote_refresh: false,
             local_listing: None,
         }
     }
@@ -200,18 +93,18 @@ impl FileManagerState {
         self.remote_entries.clear();
         self.selected_remote = None;
         self.status_message = None;
-        self.pending_overwrite = None;
-        self.active_upload_id = None;
-        self.active_download_id = None;
-        self.download_files.clear();
-        self.upload_sources.clear();
-        self.listing_buffer.clear();
-        self.listing_in_progress = false;
-        self.needs_remote_refresh = false;
+        self.forget_connection();
+        self.transfers.forget_connection();
     }
 
-    /// Reloads the local filesystem pane from `self.local_dir`. [`Self::poll_disk`] shows the
-    /// result.
+    fn forget_connection(&mut self) {
+        self.pending_overwrites.clear();
+        self.waiting_uploads.clear();
+        self.listing_buffer.clear();
+        self.remote_listed = false;
+    }
+
+    /// Reloads the local filesystem pane from `self.local_dir`. [`Self::poll`] shows the result.
     pub fn refresh_local(&mut self) {
         match list_directory(self.local_dir.clone()) {
             Ok(listing) => self.local_listing = Some(listing),
@@ -219,14 +112,15 @@ impl FileManagerState {
         }
     }
 
-    /// Whether a result of the local disk is about to arrive.
+    /// Whether [`Self::poll`] has something to do soon.
     #[must_use]
-    pub fn is_waiting_for_disk(&self) -> bool {
-        self.local_listing.is_some() || !self.download_files.is_empty()
+    pub fn is_busy(&self) -> bool {
+        self.local_listing.is_some() || self.transfers.is_busy()
     }
 
-    /// Takes over finished work of the local disk. Returns `true` if something changed.
-    pub fn poll_disk(&mut self) -> bool {
+    /// Takes over finished work of the local disk and continues the transfers. Returns `true` if
+    /// something changed.
+    pub fn poll(&mut self, tx: &QueueSender<SessionInput>) -> bool {
         let mut changed = false;
         if let Some(listing) = &self.local_listing {
             match listing.try_recv() {
@@ -239,492 +133,203 @@ impl FileManagerState {
                 Err(TryRecvError::Disconnected) => self.local_listing = None,
             }
         }
-        if let Some(id) = self.active_download_id
-            && let Some(result) = self
-                .download_files
-                .get(&id)
-                .and_then(DownloadWriter::result)
-        {
-            changed = true;
-            match result {
-                Ok(()) => self.complete_download(id),
-                Err(err) => self.fail_download(id, err),
-            }
+        changed |= self.transfers.pump(tx);
+        if let Some(message) = self.transfers.message.take() {
+            self.status_message = Some(message);
+        }
+        if std::mem::take(&mut self.transfers.local_changed) {
+            self.refresh_local();
+        }
+        if std::mem::take(&mut self.transfers.remote_changed) && self.remote_supported {
+            self.refresh_remote();
         }
         changed
     }
 
-    /// Builds an `UltraVNC` `rfbDirContentRequest` (`rfbRDirContent`) packet for `self.remote_dir`.
-    #[must_use]
-    pub fn build_list_remote(&mut self) -> SessionInput {
-        self.listing_buffer.clear();
-        self.listing_in_progress = true;
-        SessionInput::SendFileTransfer {
-            op: FileTransferOp::DirContentRequest,
-            param: ft_param::R_DIR_CONTENT,
-            size: 0,
-            payload: self.remote_dir.as_bytes().to_vec(),
-        }
+    /// Asks the server for the content of `self.remote_dir`.
+    pub fn refresh_remote(&mut self) {
+        self.transfers.listings.push_back(Asker::Pane);
+        self.transfers.outbox.push_back(packet(
+            FileTransferOp::DirContentRequest,
+            ft_param::R_DIR_CONTENT,
+            0,
+            self.remote_dir.as_bytes().to_vec(),
+        ));
     }
 
-    /// Builds an `UltraVNC` `rfbCommand` (`rfbCDirCreate`) packet for creating a folder.
-    #[must_use]
-    pub fn build_mkdir(&self, folder_name: &str) -> SessionInput {
-        let target = join_remote(&self.remote_dir, folder_name);
-        SessionInput::SendFileTransfer {
-            op: FileTransferOp::Command,
-            param: ft_param::C_DIR_CREATE,
-            size: 0,
-            payload: target.into_bytes(),
-        }
+    /// Shows the remote folder `dir`.
+    pub fn open_remote(&mut self, dir: String) {
+        self.remote_dir = dir;
+        self.remote_listed = false;
+        self.refresh_remote();
     }
 
-    /// Builds an `UltraVNC` `rfbCommand` (`rfbCFileDelete` / `rfbCDirDelete`) packet.
-    #[must_use]
-    pub fn build_delete(&self, entry: &RemoteFileEntry) -> SessionInput {
-        let target = join_remote(&self.remote_dir, &entry.name);
+    fn command(&mut self, param: u8, name: &str) {
+        let path = join_remote(&self.remote_dir, name);
+        self.transfers.commands.push_back(Asker::Pane);
+        self.transfers.outbox.push_back(packet(
+            FileTransferOp::Command,
+            param,
+            0,
+            path.into_bytes(),
+        ));
+    }
+
+    /// Creates a folder in the open remote folder.
+    pub fn create_remote_folder(&mut self, name: &str) {
+        self.command(ft_param::C_DIR_CREATE, name);
+    }
+
+    /// Deletes a file or an empty folder in the open remote folder.
+    pub fn delete_remote(&mut self, entry: &RemoteFileEntry) {
         let param = if entry.is_dir {
             ft_param::C_DIR_DELETE
         } else {
             ft_param::C_FILE_DELETE
         };
-        SessionInput::SendFileTransfer {
-            op: FileTransferOp::Command,
-            param,
-            size: 0,
-            payload: target.into_bytes(),
-        }
+        self.command(param, &entry.name);
     }
 
-    /// Returns a follow-up `DirContentRequest` if a remote mutation (mkdir/delete/upload) just
-    /// completed and the UI pane should reload.
-    pub fn take_pending_refresh(&mut self) -> Option<SessionInput> {
-        if self.needs_remote_refresh && self.remote_supported {
-            self.needs_remote_refresh = false;
-            return Some(self.build_list_remote());
-        }
-        self.needs_remote_refresh = false;
-        None
-    }
-
-    /// Enqueues uploading a local file (also used by OS drag-and-drop).
-    /// [`Self::pump_uploads`] drives the `UltraVNC` offer -> accept -> chunks -> EOF handshake.
-    pub fn enqueue_upload(&mut self, local_path: &Path) -> Result<(), String> {
+    fn check_allowed(&self) -> Result<(), String> {
+        let locale = self.transfers.locale;
         if !self.remote_supported {
-            return Err("Remote VNC server does not support RFB File Transfer".to_owned());
+            return Err(t(
+                locale,
+                "Sunucu dosya aktarımını desteklemiyor.",
+                "The server does not support file transfer.",
+            )
+            .to_owned());
         }
         if !self.enabled {
-            return Err("File transfer is disabled by session policy".to_owned());
+            return Err(t(
+                locale,
+                "Bu oturumda dosya aktarımı kapalı.",
+                "File transfer is turned off in this session.",
+            )
+            .to_owned());
         }
-        // Checked before opening because Windows cannot open a directory as a file.
-        if local_path.is_dir() {
-            return Err("Only regular files can be uploaded".to_owned());
-        }
-        let file = File::open(local_path).map_err(|e| e.to_string())?;
-        let total_bytes = file.metadata().map_err(|e| e.to_string())?.len();
-        if total_bytes >= u64::from(FT_ERROR_SIZE) {
-            return Err("File exceeds 4 GiB UltraVNC v1 transfer limit".to_owned());
-        }
-        let name = local_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .ok_or_else(|| "invalid filename".to_owned())?;
-        let remote_path = join_remote(&self.remote_dir, &name);
-        let id = self.next_transfer_id;
-        self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
-
-        self.upload_sources
-            .insert(id, UploadSource::PendingOffer(file));
-        self.transfers.push(TransferItem {
-            id,
-            name,
-            local_path: local_path.to_path_buf(),
-            remote_path,
-            direction: TransferDirection::Upload,
-            bytes_done: 0,
-            total_bytes,
-            status: TransferStatus::Active,
-        });
         Ok(())
     }
 
-    /// Whether an upload currently has packets ready to transmit.
-    #[must_use]
-    pub fn has_active_uploads(&self) -> bool {
-        if let Some(id) = self.active_upload_id {
-            let active = self
-                .transfers
-                .iter()
-                .any(|t| t.id == id && t.status == TransferStatus::Active);
-            let streaming = self
-                .upload_sources
-                .get(&id)
-                .is_some_and(|s| matches!(s, UploadSource::Streaming(_)));
-            return active && streaming;
+    /// Uploads a local file or folder into the open remote folder (also used by OS
+    /// drag-and-drop). Asks first if the name exists there.
+    pub fn enqueue_upload(&mut self, local_path: &Path) -> Result<(), String> {
+        self.check_allowed()?;
+        if !self.remote_listed {
+            if !self.transfers.listings.contains(&Asker::Pane) {
+                self.refresh_remote();
+            }
+            self.waiting_uploads.push(local_path.to_path_buf());
+            return Ok(());
         }
-        self.transfers
-            .iter()
-            .any(|t| t.direction == TransferDirection::Upload && t.status == TransferStatus::Active)
-    }
-
-    /// Queues packets of the active upload on `tx` while the queue has room.
-    ///
-    /// `UltraVNC` `rfbFileTransfer` runs one upload on the wire at a time: we send
-    /// `FileTransferOffer`, wait for `FileAcceptHeader`, stream `FilePacket` chunks, send
-    /// `EndOfFile`, and wait for server `EndOfFile` confirmation before starting the next file.
-    pub fn pump_uploads(&mut self, tx: &QueueSender<SessionInput>) {
-        loop {
-            if tx.is_closed() || tx.waiting() >= MAX_QUEUED_INPUTS {
-                return;
-            }
-            if self.active_upload_id.is_none() {
-                self.active_upload_id = self
-                    .transfers
-                    .iter()
-                    .find(|t| {
-                        t.direction == TransferDirection::Upload
-                            && t.status == TransferStatus::Active
-                            && self.upload_sources.contains_key(&t.id)
-                    })
-                    .map(|t| t.id);
-            }
-            let Some(id) = self.active_upload_id else {
-                return;
-            };
-            let Some(packet) = self.next_upload_packet(id) else {
-                return;
-            };
-            let _ = tx.send(packet);
+        let locale = self.transfers.locale;
+        let meta = std::fs::metadata(local_path).map_err(|e| e.to_string())?;
+        if !meta.is_dir() && meta.len() >= u64::from(FT_ERROR_SIZE) {
+            return Err(t(
+                locale,
+                "4 GB'tan büyük dosyalar aktarılamaz.",
+                "Files larger than 4 GB cannot be transferred.",
+            )
+            .to_owned());
         }
-    }
-
-    fn next_upload_packet(&mut self, id: u32) -> Option<SessionInput> {
-        let item = self.transfers.iter_mut().find(|t| t.id == id)?;
-        if item.status != TransferStatus::Active {
-            return None;
-        }
-        let step = match self.upload_sources.remove(&id)? {
-            UploadSource::PendingOffer(file) => {
-                self.upload_sources
-                    .insert(id, UploadSource::AwaitingAccept(file));
-                return Some(SessionInput::SendFileTransfer {
-                    op: FileTransferOp::FileTransferOffer,
-                    param: 0,
-                    size: u32::try_from(item.total_bytes).unwrap_or(0),
-                    payload: item.remote_path.as_bytes().to_vec(),
-                });
-            }
-            waiting @ UploadSource::AwaitingAccept(_) => {
-                self.upload_sources.insert(id, waiting);
-                return None;
-            }
-            UploadSource::Streaming(reader) => {
-                let step = reader.next();
-                if matches!(step, UploadStep::Wait | UploadStep::Chunk(_)) {
-                    self.upload_sources
-                        .insert(id, UploadSource::Streaming(reader));
-                }
-                step
-            }
+        let Some(name) = local_path.file_name() else {
+            return Err(t(
+                locale,
+                "Bütün bir sürücü aktarılamaz.",
+                "A whole drive cannot be transferred.",
+            )
+            .to_owned());
         };
-        match step {
-            UploadStep::Wait => None,
-            UploadStep::Chunk(payload) => {
-                item.bytes_done = item.bytes_done.saturating_add(payload.len() as u64);
-                Some(SessionInput::SendFileTransfer {
-                    op: FileTransferOp::FilePacket,
-                    param: 0,
-                    size: 0,
-                    payload,
-                })
+        let name = name.to_string_lossy().into_owned();
+        let request = TransferRequest {
+            direction: TransferDirection::Upload,
+            local_path: local_path.to_path_buf(),
+            remote_path: join_remote(&self.remote_dir, &name),
+            is_dir: meta.is_dir(),
+            size: if meta.is_dir() { 0 } else { meta.len() },
+            name,
+        };
+        let ignore_case = is_windows_drive_path(&self.remote_dir);
+        let exists = self.remote_entries.iter().any(|entry| {
+            entry.name == request.name
+                || (ignore_case && entry.name.to_lowercase() == request.name.to_lowercase())
+        });
+        self.start_or_ask(request, exists)
+    }
+
+    /// Downloads a remote file or folder into `self.local_dir`. Asks first if the name exists
+    /// there.
+    pub fn enqueue_download(&mut self, entry: &RemoteFileEntry) -> Result<(), String> {
+        self.check_allowed()?;
+        // The name comes from the server; it must not be able to leave `local_dir`.
+        if !is_plain_file_name(&entry.name, cfg!(windows)) {
+            let text = t(
+                self.transfers.locale,
+                "Bu ad bu bilgisayarda kullanılamaz",
+                "This name cannot be used on this computer",
+            );
+            return Err(format!("{text}: {:?}", entry.name));
+        }
+        let request = TransferRequest {
+            name: entry.name.clone(),
+            direction: TransferDirection::Download,
+            local_path: self.local_dir.join(&entry.name),
+            remote_path: join_remote(&self.remote_dir, &entry.name),
+            is_dir: entry.is_dir,
+            size: entry.size,
+        };
+        // Also finds links that lead nowhere.
+        let exists = request.local_path.symlink_metadata().is_ok();
+        self.start_or_ask(request, exists)
+    }
+
+    fn start_or_ask(&mut self, request: TransferRequest, exists: bool) -> Result<(), String> {
+        if exists {
+            self.pending_overwrites.push_back(request);
+            return Ok(());
+        }
+        self.transfers.start(request)
+    }
+
+    /// Answers the question about the first of `self.pending_overwrites`.
+    pub fn answer_overwrite(&mut self, replace: bool) -> Result<(), String> {
+        match self.pending_overwrites.pop_front() {
+            Some(request) if replace => {
+                self.check_allowed()?;
+                self.transfers.start(request)
             }
-            UploadStep::End => {
-                item.status = TransferStatus::AwaitingConfirmation;
-                Some(SessionInput::SendFileTransfer {
-                    op: FileTransferOp::EndOfFile,
-                    param: 0,
-                    size: 0,
-                    payload: Vec::new(),
-                })
-            }
-            UploadStep::Failed(reason) => {
-                item.status = TransferStatus::Failed(reason);
-                self.active_upload_id = None;
-                Some(abort_packet("local file read failed"))
-            }
+            _ => Ok(()),
         }
     }
 
     /// Marks every unfinished transfer as failed, e.g. because the session closed.
     pub fn fail_unfinished(&mut self, reason: &str) {
-        for item in self.transfers.iter_mut().filter(|t| t.is_unfinished()) {
-            item.status = TransferStatus::Failed(reason.to_owned());
-        }
-        self.active_upload_id = None;
-        self.active_download_id = None;
-        self.upload_sources.clear();
-        self.download_files.clear();
-        self.listing_buffer.clear();
-        self.listing_in_progress = false;
-    }
-
-    /// Enqueues downloading a remote file into `self.local_dir` and returns the
-    /// `FileTransferRequest`. Returns `None` and sets `self.pending_overwrite` when a local file
-    /// with the same name already exists.
-    pub fn enqueue_download(
-        &mut self,
-        entry: &RemoteFileEntry,
-    ) -> Result<Option<SessionInput>, String> {
-        self.pending_overwrite = None;
-        if entry.is_dir {
-            return Err("Cannot download a directory directly".to_owned());
-        }
-        // The name comes from the server; it must not be able to leave `local_dir`.
-        if !is_plain_file_name(&entry.name, cfg!(windows)) {
-            return Err(format!(
-                "Refusing to download: unsafe file name {:?}",
-                entry.name
-            ));
-        }
-        self.start_download(
-            PendingDownload {
-                name: entry.name.clone(),
-                local_path: self.local_dir.join(&entry.name),
-                remote_path: join_remote(&self.remote_dir, &entry.name),
-                size: entry.size,
-            },
-            false,
-        )
-    }
-
-    /// Starts the download in `self.pending_overwrite`, replacing the existing local file.
-    pub fn confirm_overwrite(&mut self) -> Result<Option<SessionInput>, String> {
-        match self.pending_overwrite.take() {
-            Some(download) => self.start_download(download, true),
-            None => Ok(None),
-        }
-    }
-
-    fn start_download(
-        &mut self,
-        download: PendingDownload,
-        overwrite: bool,
-    ) -> Result<Option<SessionInput>, String> {
-        if !self.remote_supported {
-            return Err("Remote VNC server does not support RFB File Transfer".to_owned());
-        }
-        if !self.enabled {
-            return Err("File transfer is disabled by session policy".to_owned());
-        }
-        if self.active_download_id.is_some() {
-            return Err("Wait for the current download to finish".to_owned());
-        }
-        let mut options = OpenOptions::new();
-        options.write(true);
-        if overwrite {
-            options.create(true).truncate(true);
-        } else {
-            options.create_new(true);
-        }
-        let file = match options.open(&download.local_path) {
-            Ok(file) => file,
-            Err(e) if !overwrite && e.kind() == ErrorKind::AlreadyExists => {
-                self.pending_overwrite = Some(download);
-                return Ok(None);
-            }
-            Err(e) => return Err(format!("failed to open local file: {e}")),
-        };
-        let file = DownloadWriter::start(file).map_err(|e| e.to_string())?;
-        let PendingDownload {
-            name,
-            local_path,
-            remote_path,
-            size,
-        } = download;
-        let id = self.next_transfer_id;
-        self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
-        self.download_files.insert(id, file);
-        self.active_download_id = Some(id);
-
-        self.transfers.push(TransferItem {
-            id,
-            name,
-            local_path,
-            remote_path: remote_path.clone(),
-            direction: TransferDirection::Download,
-            bytes_done: 0,
-            total_bytes: size,
-            status: TransferStatus::Active,
-        });
-
-        Ok(Some(SessionInput::SendFileTransfer {
-            op: FileTransferOp::FileTransferRequest,
-            param: 0,
-            size: 0,
-            payload: remote_path.into_bytes(),
-        }))
-    }
-
-    /// Cancels an active or paused transfer and returns an `AbortFileTransfer` packet if it is
-    /// currently on the wire.
-    pub fn cancel_transfer(&mut self, id: u32) -> SessionInput {
-        if let Some(item) = self.transfers.iter_mut().find(|t| t.id == id) {
-            item.status = TransferStatus::Cancelled;
-        }
-        if self.active_upload_id == Some(id) {
-            self.active_upload_id = None;
-        }
-        if self.active_download_id == Some(id) {
-            self.active_download_id = None;
-        }
-        self.download_files.remove(&id);
-        self.upload_sources.remove(&id);
-        abort_packet("cancelled by user")
+        self.transfers.fail_unfinished(reason);
+        self.forget_connection();
     }
 
     /// Processes an incoming server `UltraVNC` `rfbFileTransfer (7)` packet.
-    #[allow(clippy::too_many_lines)]
     pub fn on_server_packet(&mut self, op: FileTransferOp, param: u8, size: u32, payload: &[u8]) {
         match op {
-            FileTransferOp::FileTransferAccess => {
-                self.remote_supported = param != 0;
-            }
-            FileTransferOp::DirPacket => {
-                if param == ft_param::A_DRIVES_LIST {
-                    self.remote_entries = decode_drives_list(payload);
-                    self.listing_buffer.clear();
-                    self.listing_in_progress = false;
-                    self.status_message = None;
-                    return;
-                }
-                if payload.is_empty() {
-                    let mut list = std::mem::take(&mut self.listing_buffer);
-                    sort_remote_entries(&mut list);
-                    self.remote_entries = list;
-                    self.listing_in_progress = false;
-                    self.status_message = None;
-                    return;
-                }
-                if let Some(entry) = decode_win32_find_data(payload) {
-                    if !self.listing_in_progress {
-                        self.listing_buffer.clear();
-                        self.listing_in_progress = true;
-                    }
-                    self.listing_buffer.push(entry);
-                }
-            }
-            FileTransferOp::FileHeader => {
-                let Some(id) = self.active_download_id else {
-                    return;
-                };
-                if size == FT_ERROR_SIZE {
-                    let msg = decode_error_or(payload, "Remote server refused file download");
-                    self.fail_download(id, msg);
-                    return;
-                }
-                if let Some(item) = self.transfers.iter_mut().find(|t| t.id == id) {
-                    item.total_bytes = u64::from(size);
-                }
-            }
-            FileTransferOp::FilePacket => {
-                let Some(id) = self.active_download_id else {
-                    return;
-                };
-                let decoded = match decode_file_packet_data(size, payload) {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        self.fail_download(id, err.to_string());
-                        return;
-                    }
-                };
-                if let Some(file) = self.download_files.get(&id) {
-                    let len = decoded.len() as u64;
-                    file.write(decoded.into_owned());
-                    if let Some(item) = self.transfers.iter_mut().find(|t| t.id == id) {
-                        item.bytes_done = item.bytes_done.saturating_add(len);
+            FileTransferOp::FileTransferAccess => self.remote_supported = param != 0,
+            FileTransferOp::DirPacket => self.on_dir_packet(param, size, payload),
+            FileTransferOp::FileHeader => self.transfers.on_file_header(size, payload),
+            FileTransferOp::FilePacket => self.transfers.on_file_packet(size, payload),
+            FileTransferOp::FileAcceptHeader => self.transfers.on_accept_header(size, payload),
+            FileTransferOp::EndOfFile => self.transfers.on_end_of_file(),
+            FileTransferOp::AbortFileTransfer => self.transfers.on_abort(payload),
+            FileTransferOp::CommandReturn => match self.transfers.commands.pop_front() {
+                Some(Asker::Transfer(id)) => self.transfers.on_command_done(id),
+                Some(Asker::Pane) | None => {
+                    if size == 0 {
+                        self.status_message = None;
+                        self.refresh_remote();
+                    } else {
+                        let msg = decode_error_or(payload, "Remote filesystem command failed");
+                        self.status_message = Some(msg);
                     }
                 }
-            }
-            FileTransferOp::FileAcceptHeader => {
-                let Some(id) = self.active_upload_id else {
-                    return;
-                };
-                if size == FT_ERROR_SIZE {
-                    let msg = decode_error_or(payload, "Remote server rejected file upload");
-                    if let Some(item) = self.transfers.iter_mut().find(|t| t.id == id) {
-                        item.status = TransferStatus::Failed(msg.clone());
-                    }
-                    self.upload_sources.remove(&id);
-                    self.active_upload_id = None;
-                    self.status_message = Some(msg);
-                    return;
-                }
-                let resume_offset = u64::from(size);
-                let Some(item) = self.transfers.iter_mut().find(|t| t.id == id) else {
-                    return;
-                };
-                match self.upload_sources.remove(&id) {
-                    Some(UploadSource::PendingOffer(file) | UploadSource::AwaitingAccept(file)) => {
-                        match UploadReader::start(file, resume_offset, item.total_bytes) {
-                            Ok(reader) => {
-                                item.bytes_done = resume_offset.min(item.total_bytes);
-                                self.upload_sources
-                                    .insert(id, UploadSource::Streaming(reader));
-                            }
-                            Err(err) => {
-                                item.status = TransferStatus::Failed(err.to_string());
-                                self.active_upload_id = None;
-                            }
-                        }
-                    }
-                    // Accepted already.
-                    Some(streaming) => {
-                        self.upload_sources.insert(id, streaming);
-                    }
-                    None => {}
-                }
-            }
-            FileTransferOp::EndOfFile => {
-                if let Some(dl_id) = self.active_download_id {
-                    // `poll_disk` completes the transfer once everything is stored.
-                    if let Some(file) = self.download_files.get_mut(&dl_id) {
-                        file.finish();
-                    }
-                } else if let Some(up_id) = self.active_upload_id
-                    && let Some(item) = self.transfers.iter_mut().find(|t| t.id == up_id)
-                    && item.status == TransferStatus::AwaitingConfirmation
-                {
-                    item.status = TransferStatus::Completed;
-                    self.active_upload_id = None;
-                    self.needs_remote_refresh = true;
-                }
-            }
-            FileTransferOp::AbortFileTransfer => {
-                let msg = decode_error_or(payload, "Transfer aborted by remote server");
-                if let Some(dl_id) = self.active_download_id {
-                    self.fail_download(dl_id, msg.clone());
-                }
-                if let Some(up_id) = self.active_upload_id.take() {
-                    self.upload_sources.remove(&up_id);
-                    if let Some(item) = self
-                        .transfers
-                        .iter_mut()
-                        .find(|t| t.id == up_id && t.is_unfinished())
-                    {
-                        item.status = TransferStatus::Failed(msg.clone());
-                    }
-                }
-                self.status_message = Some(msg);
-            }
-            FileTransferOp::CommandReturn => {
-                if size == 0 {
-                    self.status_message = None;
-                    self.needs_remote_refresh = true;
-                } else {
-                    let msg = decode_error_or(payload, "Remote filesystem command failed");
-                    self.status_message = Some(msg);
-                }
-            }
+            },
             FileTransferOp::DirContentRequest
             | FileTransferOp::FileTransferRequest
             | FileTransferOp::FileTransferOffer
@@ -737,31 +342,50 @@ impl FileManagerState {
         }
     }
 
-    /// Everything that was received for download `id` is stored.
-    fn complete_download(&mut self, id: u32) {
-        self.active_download_id = None;
-        self.download_files.remove(&id);
-        if let Some(item) = self.transfers.iter_mut().find(|t| t.id == id) {
-            if item.bytes_done == item.total_bytes {
-                item.status = TransferStatus::Completed;
-                self.refresh_local();
-            } else {
-                item.status = TransferStatus::Failed(format!(
-                    "incomplete download ({} of {} bytes)",
-                    item.bytes_done, item.total_bytes
-                ));
+    fn on_dir_packet(&mut self, param: u8, size: u32, payload: &[u8]) {
+        let drives = param == ft_param::A_DRIVES_LIST;
+        if !drives && !payload.is_empty() {
+            if let Some(entry) = decode_win32_find_data(payload) {
+                match self.transfers.listings.front() {
+                    Some(&Asker::Transfer(id)) => self.transfers.on_listed(id, entry),
+                    Some(Asker::Pane) | None => self.listing_buffer.push(entry),
+                }
+            }
+            return;
+        }
+        // Only our server sets `size` here: it could not read the whole folder.
+        let complete = size != FT_ERROR_SIZE;
+        if let Some(Asker::Transfer(id)) = self.transfers.listings.pop_front() {
+            self.transfers.on_listing_end(id, complete);
+            return;
+        }
+        let mut entries = std::mem::take(&mut self.listing_buffer);
+        if self.transfers.listings.contains(&Asker::Pane) {
+            // The user has moved on to another folder.
+            return;
+        }
+        if drives {
+            entries = decode_drives_list(payload);
+        } else {
+            sort_remote_entries(&mut entries);
+        }
+        self.remote_entries = entries;
+        self.remote_listed = true;
+        if !complete {
+            self.status_message = Some(
+                t(
+                    self.transfers.locale,
+                    "Klasörün tamamı okunamadı.",
+                    "The folder could not be read completely.",
+                )
+                .to_owned(),
+            );
+        }
+        for path in std::mem::take(&mut self.waiting_uploads) {
+            if let Err(error) = self.enqueue_upload(&path) {
+                self.status_message = Some(error);
             }
         }
-    }
-
-    fn fail_download(&mut self, id: u32, reason: String) {
-        self.active_download_id = None;
-        self.download_files.remove(&id);
-        if let Some(item) = self.transfers.iter_mut().find(|t| t.id == id) {
-            item.status = TransferStatus::Failed(reason.clone());
-            let _ = std::fs::remove_file(&item.local_path);
-        }
-        self.status_message = Some(reason);
     }
 }
 
@@ -785,423 +409,14 @@ fn decode_error_or(payload: &[u8], fallback: &str) -> String {
     }
 }
 
-fn abort_packet(reason: &str) -> SessionInput {
+fn packet(op: FileTransferOp, param: u8, size: u32, payload: Vec<u8>) -> SessionInput {
     SessionInput::SendFileTransfer {
-        op: FileTransferOp::AbortFileTransfer,
-        param: 0,
-        size: 0,
-        payload: reason.as_bytes().to_vec(),
-    }
-}
-
-/// Returns `true` when `name` is a single file name that stays inside the directory it is joined to.
-/// `windows` also rejects drive prefixes, alternate data streams and reserved device names.
-fn is_plain_file_name(name: &str, windows: bool) -> bool {
-    if matches!(name, "" | "." | "..") || name.contains(|c: char| c == '/' || c.is_control()) {
-        return false;
-    }
-    if !windows {
-        return true;
-    }
-    if name.contains(['\\', ':', '<', '>', '"', '|', '?', '*']) || name.ends_with(['.', ' ']) {
-        return false;
-    }
-    let stem = name.split('.').next().unwrap_or(name).trim_end();
-    let stem = stem.to_ascii_uppercase();
-    let numbered_device = stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"))
-        .is_some_and(|n| {
-            let mut chars = n.chars();
-            matches!(chars.next(), Some('0'..='9' | '¹' | '²' | '³')) && chars.next().is_none()
-        });
-    !numbered_device
-        && !matches!(
-            stem.as_str(),
-            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-        )
-}
-
-fn is_windows_drive_path(path: &str) -> bool {
-    let b = path.as_bytes();
-    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
-}
-
-/// Joins a remote directory path and entry name cleanly (supports both POSIX `/` and Windows
-/// `C:\...` remote paths returned by `UltraVNC` Windows servers).
-#[must_use]
-pub fn join_remote(dir: &str, name: &str) -> String {
-    if is_windows_drive_path(name) {
-        return name.to_owned();
-    }
-    if is_windows_drive_path(dir) {
-        let trimmed = dir.trim_end_matches(['\\', '/']);
-        return format!("{trimmed}\\{name}");
-    }
-    let trimmed = dir.trim_end_matches('/');
-    if trimmed.is_empty() {
-        format!("/{name}")
-    } else {
-        format!("{trimmed}/{name}")
-    }
-}
-
-/// Computes parent directory for a remote path (supports both POSIX and Windows paths).
-#[must_use]
-pub fn parent_remote(dir: &str) -> String {
-    if is_windows_drive_path(dir) {
-        let trimmed = dir.trim_end_matches(['\\', '/']);
-        // At drive root (`C:`), navigating up returns to `/` (drives list).
-        if trimmed.len() <= 2 {
-            return "/".to_owned();
-        }
-        return match trimmed.rfind(['\\', '/']) {
-            Some(idx) if idx <= 2 => format!("{}\\", &trimmed[..2]),
-            Some(idx) => trimmed[..idx].to_owned(),
-            None => "/".to_owned(),
-        };
-    }
-    let trimmed = dir.trim_end_matches('/');
-    match trimmed.rfind('/') {
-        Some(0) | None => "/".to_owned(),
-        Some(idx) => trimmed[..idx].to_owned(),
+        op,
+        param,
+        size,
+        payload,
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::time::{Duration, Instant};
-
-    use rfb_core::file_transfer::encode_win32_find_data;
-
-    use super::*;
-    use crate::disk::UPLOAD_CHUNK_BYTES;
-
-    /// Repeats `step` until it returns a value, as the window does while the disk works.
-    fn wait_for<T>(mut step: impl FnMut() -> Option<T>) -> T {
-        let limit = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(value) = step() {
-                return value;
-            }
-            assert!(Instant::now() < limit, "the disk thread did not answer");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-
-    fn entry(name: &str) -> RemoteFileEntry {
-        RemoteFileEntry {
-            name: name.to_owned(),
-            is_dir: false,
-            size: 3,
-            modified_unix: 0,
-        }
-    }
-
-    #[test]
-    fn only_plain_file_names_are_accepted() {
-        for windows in [false, true] {
-            for bad in ["", ".", "..", "../x", "/etc/passwd", "a/b", "a\0b", "a\nb"] {
-                assert!(!is_plain_file_name(bad, windows), "{bad:?}");
-            }
-            for good in ["report.pdf", ".bashrc", "özet ğüş.txt", "a..b", "COM.txt"] {
-                assert!(is_plain_file_name(good, windows), "{good:?}");
-            }
-        }
-        for bad in [
-            r"..\..\x",
-            r"C:\x",
-            "C:x",
-            r"\\srv\share",
-            "a.txt:ads",
-            "x.",
-            "x ",
-            "nul",
-            "NUL.txt",
-            "com1.log",
-            "COM¹",
-            "lpt9",
-            "CON .txt",
-        ] {
-            assert!(!is_plain_file_name(bad, true), "{bad:?}");
-        }
-        assert!(is_plain_file_name("a:b", false));
-    }
-
-    #[test]
-    fn remote_path_helpers_handle_posix_and_windows_drives() {
-        assert_eq!(join_remote("/", "C:\\"), "C:\\");
-        assert_eq!(join_remote("C:\\", "Users"), "C:\\Users");
-        assert_eq!(
-            join_remote("C:\\Users", "alice.txt"),
-            "C:\\Users\\alice.txt"
-        );
-        assert_eq!(parent_remote("C:\\Users\\alice"), "C:\\Users");
-        assert_eq!(parent_remote("C:\\Users"), "C:\\");
-        assert_eq!(parent_remote("C:\\"), "/");
-        assert_eq!(join_remote("/dst", "a.txt"), "/dst/a.txt");
-        assert_eq!(parent_remote("/dst/sub"), "/dst");
-        assert_eq!(parent_remote("/dst"), "/");
-    }
-
-    #[test]
-    fn dir_packets_accumulate_until_empty_marker() {
-        let mut fm = FileManagerState {
-            remote_supported: true,
-            ..FileManagerState::default()
-        };
-        let _ = fm.build_list_remote();
-        let e1 = RemoteFileEntry {
-            name: "z.txt".to_owned(),
-            is_dir: false,
-            size: 10,
-            modified_unix: 0,
-        };
-        let e2 = RemoteFileEntry {
-            name: "docs".to_owned(),
-            is_dir: true,
-            size: 0,
-            modified_unix: 0,
-        };
-        fm.on_server_packet(
-            FileTransferOp::DirPacket,
-            ft_param::A_DIRECTORY,
-            0,
-            &encode_win32_find_data(&e1),
-        );
-        fm.on_server_packet(
-            FileTransferOp::DirPacket,
-            ft_param::A_DIRECTORY,
-            0,
-            &encode_win32_find_data(&e2),
-        );
-        assert!(fm.remote_entries.is_empty(), "wait for end-of-dir marker");
-        fm.on_server_packet(FileTransferOp::DirPacket, ft_param::A_DIRECTORY, 0, &[]);
-        assert_eq!(fm.remote_entries.len(), 2);
-        assert_eq!(fm.remote_entries[0].name, "docs");
-        assert_eq!(fm.remote_entries[1].name, "z.txt");
-    }
-
-    fn upload_manager(name: &str, content: &[u8]) -> std::io::Result<(FileManagerState, PathBuf)> {
-        let path = std::env::temp_dir().join(format!("rustvnc-up-{}-{name}", std::process::id()));
-        std::fs::write(&path, content)?;
-        let fm = FileManagerState {
-            remote_supported: true,
-            remote_dir: "/dst".to_owned(),
-            ..FileManagerState::default()
-        };
-        Ok((fm, path))
-    }
-
-    #[test]
-    fn uploads_survive_a_full_queue_and_wait_for_confirmation() -> std::io::Result<()> {
-        // More chunks than the upload may queue at once.
-        let content: Vec<u8> = (0..UPLOAD_CHUNK_BYTES * (MAX_QUEUED_INPUTS + 2) + 77)
-            .map(|i| u8::try_from(i % 251).unwrap_or(0))
-            .collect();
-        let (mut fm, path) = upload_manager("queue.bin", &content)?;
-        assert_eq!(fm.enqueue_upload(&path), Ok(()));
-        assert!(fm.has_active_uploads());
-
-        // The queue already holds user input.
-        let (tx, mut rx) = rfb_client::queue();
-        assert!(tx.send(SessionInput::RequestFullRefresh).is_ok());
-
-        // First pump sends only the offer and waits for server FileAcceptHeader.
-        fm.pump_uploads(&tx);
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(SessionInput::RequestFullRefresh)
-        ));
-        match rx.try_recv() {
-            Ok(SessionInput::SendFileTransfer {
-                op: FileTransferOp::FileTransferOffer,
-                size,
-                payload,
-                ..
-            }) => {
-                assert_eq!(size, u32::try_from(content.len()).unwrap_or(0));
-                assert_eq!(payload, format!("/dst/{}", fm.transfers[0].name).as_bytes());
-            }
-            other => panic!("expected FileTransferOffer, got {other:?}"),
-        }
-        assert!(rx.try_recv().is_err());
-
-        // Server accepts the upload.
-        fm.on_server_packet(FileTransferOp::FileAcceptHeader, 0, 0, &[]);
-
-        let mut received = Vec::new();
-        wait_for(|| {
-            fm.pump_uploads(&tx);
-            assert!(tx.waiting() <= MAX_QUEUED_INPUTS);
-            match rx.try_recv() {
-                Ok(SessionInput::SendFileTransfer {
-                    op: FileTransferOp::FilePacket,
-                    size,
-                    payload,
-                    ..
-                }) => {
-                    assert_eq!(size, 0);
-                    received.extend_from_slice(&payload);
-                    None
-                }
-                Ok(SessionInput::SendFileTransfer {
-                    op: FileTransferOp::EndOfFile,
-                    ..
-                }) => Some(()),
-                Ok(other) => panic!("unexpected packet: {other:?}"),
-                Err(_) => None,
-            }
-        });
-        assert_eq!(received, content, "the upload must arrive complete");
-        assert_eq!(fm.transfers[0].status, TransferStatus::AwaitingConfirmation);
-        assert!(!fm.has_active_uploads());
-
-        // Server confirms completion with EndOfFile.
-        fm.on_server_packet(FileTransferOp::EndOfFile, 0, 0, &[]);
-        assert_eq!(fm.transfers[0].status, TransferStatus::Completed);
-        // A closing session does not touch finished transfers.
-        fm.fail_unfinished("closed");
-        assert_eq!(fm.transfers[0].status, TransferStatus::Completed);
-        std::fs::remove_file(path)
-    }
-
-    #[test]
-    fn uploads_leave_queue_room_for_user_input() -> std::io::Result<()> {
-        let (mut fm, path) = upload_manager("room.bin", &vec![1; UPLOAD_CHUNK_BYTES * 20])?;
-        assert_eq!(fm.enqueue_upload(&path), Ok(()));
-        let (tx, mut rx) = rfb_client::queue();
-        fm.pump_uploads(&tx);
-        let _ = rx.try_recv(); // drain FileTransferOffer
-        fm.on_server_packet(FileTransferOp::FileAcceptHeader, 0, 0, &[]);
-
-        wait_for(|| {
-            fm.pump_uploads(&tx);
-            (tx.waiting() >= MAX_QUEUED_INPUTS).then_some(())
-        });
-        for _ in 0..10 {
-            fm.pump_uploads(&tx);
-        }
-        assert_eq!(tx.waiting(), MAX_QUEUED_INPUTS);
-        assert!(fm.has_active_uploads());
-
-        fm.fail_unfinished("closed");
-        assert_eq!(
-            fm.transfers[0].status,
-            TransferStatus::Failed("closed".to_owned())
-        );
-        std::fs::remove_file(path)
-    }
-
-    #[test]
-    fn changed_or_rejected_uploads_are_not_reported_as_done() -> std::io::Result<()> {
-        // The file shrinks (0 bytes) or grows (more than announced) after it was queued.
-        for new_len in [0, UPLOAD_CHUNK_BYTES + 5] {
-            let (mut fm, path) = upload_manager("changed.bin", &[1; 100])?;
-            assert_eq!(fm.enqueue_upload(&path), Ok(()));
-            let (tx, mut rx) = rfb_client::queue();
-            fm.pump_uploads(&tx);
-            let _ = rx.try_recv(); // offer
-            std::fs::write(&path, vec![2; new_len])?;
-            fm.on_server_packet(FileTransferOp::FileAcceptHeader, 0, 0, &[]);
-            wait_for(|| {
-                fm.pump_uploads(&tx);
-                matches!(fm.transfers[0].status, TransferStatus::Failed(_)).then_some(())
-            });
-            let mut saw_abort = false;
-            while let Ok(SessionInput::SendFileTransfer { op, .. }) = rx.try_recv() {
-                if op == FileTransferOp::AbortFileTransfer {
-                    saw_abort = true;
-                }
-            }
-            assert!(saw_abort);
-            std::fs::remove_file(path)?;
-        }
-
-        // An empty file is a valid upload, and the server may still refuse it.
-        let (mut fm, path) = upload_manager("empty.bin", &[])?;
-        assert_eq!(fm.enqueue_upload(&path), Ok(()));
-        let (tx, mut rx) = rfb_client::queue();
-        fm.pump_uploads(&tx);
-        let _ = rx.try_recv();
-        fm.on_server_packet(
-            FileTransferOp::FileAcceptHeader,
-            0,
-            FT_ERROR_SIZE,
-            b"denied",
-        );
-        assert_eq!(
-            fm.transfers[0].status,
-            TransferStatus::Failed("denied".to_owned())
-        );
-        std::fs::remove_file(path)
-    }
-
-    #[test]
-    fn download_stays_in_local_dir_and_asks_before_overwriting() {
-        let root = std::env::temp_dir().join(format!("rustvnc-fm-{}", std::process::id()));
-        let dir = root.join("downloads");
-        assert!(std::fs::create_dir_all(&dir).is_ok());
-        assert!(std::fs::write(root.join("outside.txt"), "keep").is_ok());
-        assert!(std::fs::write(dir.join("a.txt"), "old").is_ok());
-        let mut fm = FileManagerState {
-            remote_supported: true,
-            local_dir: dir.clone(),
-            ..FileManagerState::default()
-        };
-
-        assert!(fm.enqueue_download(&entry("../outside.txt")).is_err());
-        assert!(fm.transfers.is_empty());
-        assert_eq!(
-            std::fs::read_to_string(root.join("outside.txt")).ok(),
-            Some("keep".to_owned())
-        );
-
-        assert!(matches!(fm.enqueue_download(&entry("a.txt")), Ok(None)));
-        assert!(fm.pending_overwrite.is_some() && fm.transfers.is_empty());
-        assert_eq!(
-            std::fs::read_to_string(dir.join("a.txt")).ok(),
-            Some("old".to_owned())
-        );
-
-        // Navigating away must not redirect the confirmed download.
-        fm.local_dir.clone_from(&root);
-        fm.remote_dir = "/elsewhere".to_owned();
-        assert!(matches!(fm.confirm_overwrite(), Ok(Some(_))));
-        assert_eq!(fm.transfers[0].local_path, dir.join("a.txt"));
-        assert_eq!(fm.transfers[0].remote_path, "/a.txt");
-        assert_eq!(
-            std::fs::read_to_string(dir.join("a.txt")).ok(),
-            Some(String::new())
-        );
-        assert!(matches!(fm.confirm_overwrite(), Ok(None)));
-
-        // Finish first download before starting the next.
-        fm.on_server_packet(FileTransferOp::FileHeader, 0, 3, b"/a.txt");
-        fm.on_server_packet(FileTransferOp::FilePacket, 0, 0, b"new");
-        fm.on_server_packet(FileTransferOp::EndOfFile, 0, 0, &[]);
-        assert!(fm.is_waiting_for_disk());
-        wait_for(|| {
-            fm.poll_disk();
-            (!fm.is_waiting_for_disk()).then_some(())
-        });
-        assert_eq!(fm.transfers[0].status, TransferStatus::Completed);
-        assert_eq!(
-            std::fs::read_to_string(dir.join("a.txt")).ok(),
-            Some("new".to_owned())
-        );
-        // The local pane was read again (`local_dir` is `root` now).
-        let names: Vec<_> = fm.local_entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["downloads", "outside.txt"]);
-
-        fm.local_dir.clone_from(&dir);
-        assert!(matches!(
-            fm.enqueue_download(&entry("new.txt")),
-            Ok(Some(_))
-        ));
-        assert!(dir.join("new.txt").is_file());
-
-        drop(fm);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
+mod tests;

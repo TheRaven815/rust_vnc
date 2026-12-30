@@ -1,8 +1,12 @@
 //! `QEMU Audio (-259)` PCM normalization, volume/mute control, peak metering,
-//! jitter-buffered playback state, and live cross-platform OS speaker output via `cpal`
-//! (WASAPI on Windows, `CoreAudio` on macOS, ALSA on Linux — `#![forbid(unsafe_code)]`).
+//! jitter-buffered playback state, and live OS speaker output: `cpal` on Windows (WASAPI) and
+//! macOS (`CoreAudio`), the player programs of the sound system on Linux.
 
 use std::collections::VecDeque;
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+use std::process::{Child, Command, Stdio};
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -161,14 +165,14 @@ struct OsAudioOutput {
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 struct OsAudioOutput {
     device_name: String,
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 impl Drop for OsAudioOutput {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -463,103 +467,127 @@ fn open_default_os_output(ring: Arc<Mutex<SharedAudioRing>>) -> Result<OsAudioOu
     })
 }
 
+/// A program that plays raw audio from its standard input, and its arguments.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+type Player = (&'static str, &'static [&'static str]);
+
+/// `PipeWire`, `PulseAudio` and ALSA.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const PLAYERS: &[Player] = &[
+    (
+        "pw-cat",
+        &[
+            "--playback",
+            "--raw",
+            "--rate=48000",
+            "--channels=2",
+            "--format=s16",
+            "-",
+        ],
+    ),
+    (
+        "paplay",
+        &["--raw", "--rate=48000", "--channels=2", "--format=s16le"],
+    ),
+    (
+        "aplay",
+        &["-q", "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2"],
+    ),
+];
+
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn open_default_os_output(ring: Arc<Mutex<SharedAudioRing>>) -> Result<OsAudioOutput, String> {
-    use std::io::Write as _;
-    use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
+    open_player(PLAYERS, ring)
+}
 
-    const OUT_RATE: u32 = 48_000;
-    const OUT_CHANNELS: usize = 2;
-    const CHUNK_FRAMES: usize = 960; // 20 ms at 48 kHz
+/// Starts the first of `players` that is installed.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn start_player(players: &mut std::slice::Iter<'_, Player>) -> Option<(&'static str, Child)> {
+    players.find_map(|&(name, args)| {
+        let child = Command::new(name)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        Some((name, child))
+    })
+}
 
-    // Try PipeWire (`pw-cat`), PulseAudio (`paplay`), then ALSA (`aplay`) with zero C FFI.
-    let candidates: &[(&str, &[&str])] = &[
-        (
-            "pw-cat",
-            &[
-                "--playback",
-                "--raw",
-                "--rate=48000",
-                "--channels=2",
-                "--format=s16",
-                "-",
-            ],
-        ),
-        (
-            "paplay",
-            &["--raw", "--rate=48000", "--channels=2", "--format=s16le"],
-        ),
-        (
-            "aplay",
-            &["-q", "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2"],
-        ),
-    ];
-
-    let (chosen_name, mut child) = candidates
-        .iter()
-        .find_map(|&(bin, args)| {
-            let child = Command::new(bin)
-                .args(args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()?;
-            Some((bin.to_owned(), child))
-        })
-        .ok_or_else(|| {
-            "no Linux audio playback command found (tried pw-cat, paplay, aplay)".to_owned()
-        })?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "failed to open Linux audio player stdin".to_owned())?;
-
+/// Plays the sound with the first of `players` that works: an installed one may still fail, e.g.
+/// because its sound server is not running.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn open_player(
+    players: &'static [Player],
+    ring: Arc<Mutex<SharedAudioRing>>,
+) -> Result<OsAudioOutput, String> {
+    let mut players = players.iter();
+    let Some((device_name, child)) = start_player(&mut players) else {
+        return Err("no Linux audio playback command found (tried pw-cat, paplay, aplay)".into());
+    };
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
     let worker = std::thread::Builder::new()
         .name("rfb-linux-audio".to_owned())
         .spawn(move || {
-            let mut pcm_bytes = vec![0u8; CHUNK_FRAMES * OUT_CHANNELS * 2];
-            while !stop_bg.load(Ordering::Relaxed) {
-                let mut has_audio = false;
-                if let Ok(mut guard) = ring.lock() {
-                    for frame in 0..CHUNK_FRAMES {
-                        let [l, r] = guard.next_resampled_stereo(OUT_RATE);
-                        if l != 0.0 || r != 0.0 {
-                            has_audio = true;
-                        }
-                        #[allow(clippy::cast_possible_truncation)]
-                        let li = (l.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
-                        #[allow(clippy::cast_possible_truncation)]
-                        let ri = (r.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
-                        let off = frame * 4;
-                        pcm_bytes[off..off + 2].copy_from_slice(&li.to_le_bytes());
-                        pcm_bytes[off + 2..off + 4].copy_from_slice(&ri.to_le_bytes());
-                    }
-                } else {
-                    pcm_bytes.fill(0);
+            let mut current = Some((device_name, child));
+            while let Some((name, mut child)) = current {
+                feed_player(&mut child, &ring, &stop_bg);
+                let _ = child.kill();
+                let _ = child.wait();
+                if stop_bg.load(Ordering::Relaxed) {
+                    return;
                 }
-                if stdin.write_all(&pcm_bytes).is_err() {
-                    break;
-                }
-                if !has_audio {
-                    std::thread::sleep(Duration::from_millis(15));
-                }
+                current = start_player(&mut players);
+                let next = current.as_ref().map(|(name, _)| *name);
+                tracing::warn!(target: "Audio", name, next, "The audio player stopped");
             }
-            drop(stdin);
-            let _ = child.kill();
-            let _ = child.wait();
         })
         .map_err(|e| format!("failed to spawn Linux audio playback thread: {e}"))?;
 
     Ok(OsAudioOutput {
-        device_name: chosen_name,
+        device_name: device_name.to_owned(),
         stop,
         worker: Some(worker),
     })
+}
+
+/// Sends the sound to `player` until it ends or `stop` is set.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn feed_player(player: &mut Child, ring: &Mutex<SharedAudioRing>, stop: &AtomicBool) {
+    use std::io::Write as _;
+
+    const OUT_RATE: u32 = 48_000;
+    const FRAME_BYTES: usize = 4;
+    const CHUNK_FRAMES: usize = 960; // 20 ms at 48 kHz
+
+    let Some(mut stdin) = player.stdin.take() else {
+        return;
+    };
+    let mut pcm = vec![0u8; CHUNK_FRAMES * FRAME_BYTES];
+    while !stop.load(Ordering::Relaxed) {
+        let mut has_audio = false;
+        if let Ok(mut guard) = ring.lock() {
+            for frame in pcm.as_chunks_mut::<FRAME_BYTES>().0 {
+                let [l, r] = guard.next_resampled_stereo(OUT_RATE).map(|sample| {
+                    has_audio |= sample != 0.0;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let sample = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
+                    sample.to_le_bytes()
+                });
+                *frame = [l[0], l[1], r[0], r[1]];
+            }
+        } else {
+            pcm.fill(0);
+        }
+        if stdin.write_all(&pcm).is_err() {
+            return;
+        }
+        if !has_audio {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -629,5 +657,35 @@ mod tests {
         assert!(f0[0].abs() < 0.01);
         assert!(f1[0] >= 0.0 && f1[0] <= 1.0);
         assert!(f2[0] > 0.45);
+    }
+
+    /// An installed player that fails must not leave the session silent.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_next_player_takes_over() -> Result<(), String> {
+        const FILE: &str = "/tmp/rustvnc-audio-test";
+        let players: &[Player] = &[
+            ("rustvnc-missing-player", &[]),
+            ("false", &[]),
+            ("dd", &["of=/tmp/rustvnc-audio-test", "bs=3840"]),
+        ];
+        let ring = Arc::new(Mutex::new(SharedAudioRing::default()));
+        let output = open_player(players, Arc::clone(&ring))?;
+        assert_eq!(output.device_name, "false");
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let played = loop {
+            if let Ok(mut ring) = ring.lock() {
+                ring.samples.resize(2_000, 0.5);
+            }
+            let bytes = std::fs::read(FILE).unwrap_or_default();
+            if bytes.iter().any(|&byte| byte != 0) || std::time::Instant::now() > limit {
+                break bytes;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        drop(output);
+        let _ = std::fs::remove_file(FILE);
+        assert!(played.iter().any(|&byte| byte != 0));
+        Ok(())
     }
 }

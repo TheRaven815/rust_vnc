@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use rfb_core::{ClientMessage, QemuAudioSampleFormat, RfbError, Screen, text_to_keystrokes};
-use rfb_decode::QualityProfile;
+use rfb_decode::{QualityProfile, offer_video};
 use rfb_transport::BufferedStream;
 
 use super::{SessionInput, SessionRuntimeState, default_pseudo_encodings};
@@ -443,19 +443,38 @@ async fn handle_non_pointer_input(
             .encode(out_buf)?;
             stream.write_and_flush(out_buf).await
         }
-        SessionInput::RequestFullRefresh => {
-            // Sent once the current updates have arrived.
-            state.pending_full_refresh = true;
-            if state.caps.continuous_updates_active && !state.caps.continuous_updates_pausing {
-                state.pause_streaming(out_buf)?;
-                stream.write_and_flush(out_buf).await?;
-            }
-            Ok(())
-        }
+        SessionInput::RequestFullRefresh => request_full_refresh(state, out_buf, stream).await,
         SessionInput::PointerEvent { .. }
         | SessionInput::ExtendedPointerEvent { .. }
         | SessionInput::Disconnect => Ok(()),
     }
+}
+
+/// Asks for the whole screen once the current updates have arrived.
+async fn request_full_refresh(
+    state: &mut SessionRuntimeState,
+    out_buf: &mut BytesMut,
+    stream: &mut BufferedStream,
+) -> Result<(), RfbError> {
+    state.pending_full_refresh = true;
+    if state.caps.continuous_updates_active && !state.caps.continuous_updates_pausing {
+        out_buf.clear();
+        state.pause_streaming(out_buf)?;
+        stream.write_and_flush(out_buf).await?;
+    }
+    Ok(())
+}
+
+/// Tells the server to stop using H.264, and to send again what could not be shown.
+pub(super) async fn stop_video(
+    state: &mut SessionRuntimeState,
+    out_buf: &mut BytesMut,
+    stream: &mut BufferedStream,
+) -> Result<(), RfbError> {
+    state.video = false;
+    let profile = state.qual_selector.current_profile().clone();
+    apply_quality_profile(&profile, state, out_buf, stream).await?;
+    request_full_refresh(state, out_buf, stream).await
 }
 
 pub(super) async fn apply_quality_profile(
@@ -465,7 +484,10 @@ pub(super) async fn apply_quality_profile(
     stream: &mut BufferedStream,
 ) -> Result<(), RfbError> {
     out_buf.clear();
-    let encodings = profile.to_set_encodings(&default_pseudo_encodings());
+    let mut encodings = profile.to_set_encodings(&default_pseudo_encodings());
+    if state.video {
+        offer_video(&mut encodings);
+    }
     ClientMessage::SetEncodings(encodings).encode(out_buf)?;
 
     // Schedule pixel format change safely through the stream barrier.

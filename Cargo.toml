@@ -17,7 +17,7 @@ exclude = ["fuzz"]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -108,6 +108,8 @@ webpki-roots = "1"
 # Match egui-wgpu's wgpu major so the renderer can share our device and textures.
 wgpu = "30"
 winit = "0.30"
+# The same version as in `ashpd`.
+zbus = { version = "6", default-features = false, features = ["proxy", "service", "tokio"] }
 zeroize = { version = "1", features = ["derive"] }
 zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
 zune-jpeg = "0.5"
@@ -177,6 +179,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.zune-jpeg]
+opt-level = 3
+
+[profile.dev.package.jpeg-encoder]
 opt-level = 3
 
 [profile.dev.package.rfb-crypto]

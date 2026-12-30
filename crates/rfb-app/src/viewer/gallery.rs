@@ -24,9 +24,11 @@ use crate::dialogs::{
     render_auth_dialog, render_connecting_modal, render_security_prompt_modal,
     render_update_dialog, render_vault_unlock_dialog,
 };
-use crate::file_manager::{LocalFileEntry, TransferDirection, TransferItem, TransferStatus};
+use crate::file_manager::{
+    FolderProgress, LocalFileEntry, TransferDirection, TransferItem, TransferStatus,
+};
 use crate::i18n::Locale;
-use crate::inbound_ui::{ConnectedViewerEntry, InboundServerState};
+use crate::inbound_ui::{ConnectedViewerEntry, FileSharing, InboundServerState};
 use crate::launch::LaunchOptions;
 use crate::session_state::ChatMessage;
 use crate::session_state::SessionTab;
@@ -432,18 +434,23 @@ fn fill_file_manager(tab: &mut SessionTab) {
         });
     }
     files.selected_local = Some("rapor-2026.pdf".into());
-    for (id, name, done, status) in [
-        (1, "rapor-2026.pdf", 1_240_000, TransferStatus::Active),
-        (2, "notlar.txt", 2_481_220, TransferStatus::Completed),
+    let folder = FolderProgress {
+        scanned: true,
+        files_done: 12,
+        files_total: 48,
+    };
+    for (id, name, done, folder, status) in [
+        (1, "notlar.txt", 2_481_220, None, TransferStatus::Completed),
+        (2, "Projeler", 620_000, Some(folder), TransferStatus::Active),
+        (3, "rapor-2026.pdf", 1_240_000, None, TransferStatus::Active),
     ] {
-        files.transfers.push(TransferItem {
+        files.transfers.items.push(TransferItem {
             id,
             name: name.into(),
-            local_path: name.into(),
-            remote_path: name.into(),
             direction: TransferDirection::Upload,
             bytes_done: done,
             total_bytes: 2_481_220,
+            folder,
             status,
         });
     }
@@ -548,6 +555,8 @@ fn draw_running_server(gallery: &Gallery) {
     host.remember_password = true;
     host.saved_password = Some(Password::Hash(String::new()));
     host.idle_timeout_secs = 1800;
+    host.files = FileSharing::Folder;
+    host.shared_folder = "D:\\Paylaşılan".into();
     host.screens = SharedScreens::All;
     host.monitors = [(1, 2560, 1440), (2, 1920, 1080)]
         .map(|(id, width, height)| MonitorInfo {

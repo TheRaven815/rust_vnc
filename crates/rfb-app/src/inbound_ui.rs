@@ -12,7 +12,7 @@ use rfb_config::{AppStore, HistoryEntry};
 use rfb_server::{
     ApprovalDecision, AuthConfig, ChannelApprover, ConnectionApprover, MonitorInfo, Password,
     PendingApproval, PrivacyConfig, RfbServer, Role, ServerConfig, ServerError, ServerEvent,
-    ServerHandle, SharedScreens, StaticApprover, list_monitors,
+    ServerHandle, SharedFiles, SharedScreens, StaticApprover, list_monitors,
 };
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle as RuntimeHandle;
@@ -100,6 +100,10 @@ pub struct InboundServerState {
     pub curtain_jpeg_path: String,
     /// What viewers see.
     pub screens: SharedScreens,
+    /// Which files viewers can transfer.
+    pub files: FileSharing,
+    /// Folder for [`FileSharing::Folder`].
+    pub shared_folder: String,
     /// Seconds without activity before a viewer is disconnected (`0` = never).
     pub idle_timeout_secs: u64,
     /// Address of a waiting viewer to connect to.
@@ -156,6 +160,8 @@ impl Default for InboundServerState {
             lock_local_input: false,
             curtain_jpeg_path: String::new(),
             screens: SharedScreens::Default,
+            files: FileSharing::All,
+            shared_folder: String::new(),
             idle_timeout_secs: 0,
             reverse_target: String::new(),
             monitors: Vec::new(),
@@ -170,6 +176,18 @@ impl Default for InboundServerState {
             last_error: None,
         }
     }
+}
+
+/// Which files viewers of this computer can transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FileSharing {
+    /// Every file that the user can open.
+    #[default]
+    All,
+    /// One folder.
+    Folder,
+    /// None.
+    Off,
 }
 
 /// Key in SQLite `app_settings` storing non-secret inbound VNC server preferences.
@@ -198,6 +216,10 @@ struct PersistedInboundConfig {
     password_hash: Option<String>,
     #[serde(default)]
     screens: SharedScreens,
+    #[serde(default)]
+    files: FileSharing,
+    #[serde(default)]
+    shared_folder: String,
     #[serde(default)]
     idle_timeout_secs: u64,
     #[serde(default)]
@@ -234,6 +256,8 @@ impl InboundServerState {
                 .and_then(|hash| Password::from_stored(Zeroizing::new(hash)).ok())
                 .filter(|password| matches!(password, Password::Hash(_)));
             state.screens = cfg.screens;
+            state.files = cfg.files;
+            state.shared_folder = cfg.shared_folder;
             state.idle_timeout_secs = cfg.idle_timeout_secs.min(24 * 60 * 60);
             state.reverse_target = cfg.reverse_target;
         }
@@ -262,6 +286,8 @@ impl InboundServerState {
                 _ => None,
             },
             screens: self.screens,
+            files: self.files,
+            shared_folder: self.shared_folder.trim().to_owned(),
             idle_timeout_secs: self.idle_timeout_secs,
             reverse_target: self.reverse_target.trim().to_owned(),
         };
@@ -403,6 +429,23 @@ impl InboundServerState {
         Ok(Some(hash))
     }
 
+    fn shared_files(&self, locale: Locale) -> Result<SharedFiles, String> {
+        let folder = PathBuf::from(self.shared_folder.trim());
+        match self.files {
+            FileSharing::All => Ok(SharedFiles::All),
+            FileSharing::Off => Ok(SharedFiles::Off),
+            FileSharing::Folder if folder.is_absolute() && folder.is_dir() => {
+                Ok(SharedFiles::Folder(folder))
+            }
+            FileSharing::Folder => Err(t(
+                locale,
+                "Paylaşılan klasör bulunamadı.",
+                "The shared folder does not exist.",
+            )
+            .to_owned()),
+        }
+    }
+
     /// Starts the embedded `rfb-server` instance on `rt_handle`.
     pub fn start(&mut self, rt_handle: &RuntimeHandle, locale: Locale) {
         if self.is_running() || self.is_starting() {
@@ -424,6 +467,13 @@ impl InboundServerState {
             }
         };
 
+        let files = match self.shared_files(locale) {
+            Ok(files) => files,
+            Err(err) => {
+                self.last_error = Some(err);
+                return;
+            }
+        };
         let password = match self.login_password(locale) {
             Ok(password) => password,
             Err(err) => {
@@ -441,6 +491,7 @@ impl InboundServerState {
             disconnect_others_on_non_shared: true,
             capture_interval: Duration::from_millis(25),
             screens: self.screens,
+            files,
             idle_timeout: (self.idle_timeout_secs > 0)
                 .then(|| Duration::from_secs(self.idle_timeout_secs)),
             auth: AuthConfig {
@@ -911,6 +962,51 @@ fn render_screen_row(
 }
 
 /// Returns whether a stored setting changed.
+fn render_files_rows(
+    ui: &mut egui::Ui,
+    state: &mut InboundServerState,
+    locale: Locale,
+    pal: &AppPalette,
+) -> bool {
+    let label = t(locale, "Dosya aktarımı", "File transfer");
+    let mut changed = setting_row(ui, pal, label, None, |ui, width| {
+        drop_down(
+            ui,
+            pal,
+            "inbound_files",
+            width,
+            &mut state.files,
+            &[FileSharing::All, FileSharing::Folder, FileSharing::Off],
+            |choice| match choice {
+                FileSharing::All => t(locale, "Bütün dosyalar", "All files").to_owned(),
+                FileSharing::Folder => {
+                    t(locale, "Yalnızca bir klasör", "Only one folder").to_owned()
+                }
+                FileSharing::Off => t(locale, "Kapalı", "Off").to_owned(),
+            },
+        )
+    })
+    .changed();
+    if state.files == FileSharing::Folder {
+        let label = t(locale, "Paylaşılan klasör", "Shared folder");
+        let example = if cfg!(windows) {
+            "C:\\..."
+        } else {
+            "/home/..."
+        };
+        changed |= setting_row(ui, pal, label, None, |ui, width| {
+            text_field(
+                ui,
+                width,
+                egui::TextEdit::singleline(&mut state.shared_folder).hint_text(example),
+            )
+        })
+        .changed();
+    }
+    changed
+}
+
+/// Returns whether a stored setting changed.
 fn render_password_rows(
     ui: &mut egui::Ui,
     state: &mut InboundServerState,
@@ -1010,6 +1106,7 @@ fn render_access_form(
     })
     .changed();
     changed |= render_screen_row(ui, state, locale, pal);
+    changed |= render_files_rows(ui, state, locale, pal);
     changed |= timeout_row(
         ui,
         pal,
@@ -1306,6 +1403,24 @@ mod tests {
             let mut loaded = InboundServerState::load_from_store(&store);
             assert!(loaded.login_password(LOCALE).is_err(), "{damaged:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_files_are_remembered_and_a_missing_folder_stops_the_start() -> Result<(), String> {
+        let store = AppStore::open_in_memory().map_err(|err| err.to_string())?;
+        let mut state = InboundServerState::default();
+        assert_eq!(state.files, FileSharing::All);
+        state.files = FileSharing::Folder;
+        state.shared_folder = " missing ".to_owned();
+        state.save_settings()(&store)?;
+        let mut loaded = InboundServerState::load_from_store(&store);
+        assert_eq!(loaded.files, FileSharing::Folder);
+        assert_eq!(loaded.shared_folder, "missing");
+
+        let runtime = tokio::runtime::Runtime::new().map_err(|err| err.to_string())?;
+        loaded.start(runtime.handle(), LOCALE);
+        assert!(loaded.last_error.is_some() && !loaded.is_starting());
         Ok(())
     }
 

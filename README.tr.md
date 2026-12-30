@@ -54,13 +54,13 @@ Linux’ta her iki çalıştırılabilir dosya da X11 dâhil tüm oturumlarda `l
 
 ### Masaüstü İstemcisi (`rustvnc`)
 - **Modern Çoklu Oturum Arayüzü:** Favoriler, etiketler, arama, yerel ağda mDNS/Bonjour keşfi ve isteğe bağlı sunucu duyurusu (`_rfb._tcp.local.`), SQLite önbellekli masaüstü önizlemeleri, hibrit sekme çubuğu + ayrılabilir OS pencereleri (`MultiSurface`), tam **Türkçe / İngilizce** dil desteği ve koyu/açık tema.
-- **Piksel kodlamaları:** `Tight` + JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`, `CopyRect` ve `Raw`.
+- **Piksel kodlamaları:** `Tight` + JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`, `CopyRect` ve `Raw`. Windows'ta ayrıca ekran kartının çözdüğü `Open H.264`.
 - **Düşük Gecikmeli Kare Akışı:** Adanmış CPU decode iş parçacığı, `Fence` RTT ölçümü, `ContinuousUpdates`, `ExtendedDesktopSize`, `ClientRedirect (-311)` yönlendirme onayı ve hızlı `BGRA`/`RGBA`/`RGB565` piksel dönüşümü.
 - **Zengin Üretkenlik Araçları:**
   - **Pano Senkronizasyonu:** Çift yönlü `ExtendedClipboard` + yankı engellemeli klasik Latin-1/UTF-8 pano aktarımı.
-  - **Canlı Ses Çıkışı:** QEMU Audio (`-259`), kilit-güvenli halka tampon, doğrusal yeniden örnekleyici ve Windows/macOS üzerinde canlı `cpal` hoparlör çıkışı.
+  - **Canlı Ses Çıkışı:** QEMU Audio (`-259`), kilit-güvenli halka tampon, doğrusal yeniden örnekleyici ve canlı hoparlör çıkışı: Windows ve macOS'ta `cpal`, Linux'ta `pw-cat`, `paplay` veya `aplay`.
   - **Ekran Kaydı:** Uyarlanabilir bitrate kalite kontrollü **MJPEG** ve **Raw BGR24** RIFF/AVI video kaydedici.
-  - **İş Birliği ve Araçlar:** Dosya Yöneticisi, canlı Sohbet paneli, ekran üzeri Çizim/İşaretleme, XVP güç kontrolü, Sistem Tepsisi (System Tray) ve tek örnekli `rustvnc://` URI / `.vnc` dosya açma.
+  - **İş Birliği ve Araçlar:** İki yönde dosya ve klasör aktaran Dosya Yöneticisi, canlı Sohbet paneli, ekran üzeri Çizim/İşaretleme, XVP güç kontrolü, Windows ve Linux'ta sistem tepsisi ve tek örnekli `rustvnc://` URI / `.vnc` dosya açma.
 - **Esnek Ağ ve Proxy Desteği:** Doğrudan TCP, HTTP `CONNECT`, SOCKS5, **Windows WinHTTP** otomatik sistem proxy çözümlemesi (WPAD/PAC ve IE ayarları) ve iki yönüyle Reverse VNC: istemci bekler (`rustvnc listen`), sunucu ona bağlanır.
 
 ### VNC sunucusu (yerleşik veya bağımsız)
@@ -74,6 +74,8 @@ Linux’ta her iki çalıştırılabilir dosya da X11 dâhil tüm oturumlarda `l
 - **Boşta Kapatma ve Geçmiş:** Seçtiğiniz süre boyunca işlem yapmayan izleyicilerin bağlantısı kapatılabilir. Uygulama, iki yöndeki biten bağlantıların geçmişini yalnızca bu bilgisayarda tutar; geçmişi silebilir veya kapatabilirsiniz.
 - **Kayıtlı Parola:** Sunucu parolası yalnızca siz isterseniz ve yalnızca Argon2id özeti olarak saklanır. `VncAuth` ve `X509Vnc` parolanın kendisine ihtiyaç duyduğu için özetle birlikte kullanılamaz.
 - **Pano:** Bir izleyici bağlıyken sunucu bilgisayarda kopyalanan metin izleyicilere iletilir, onların gönderdiği metin de sunucu bilgisayarın panosuna yazılır. Bunun için izleyicinin rolünün panoya izin vermesi gerekir.
+- **Donanımla H.264 (Windows):** Ekranın video gösteren bölümü, destekleyen izleyicilere H.264 olarak gönderilir; sıkıştırmayı ekran kartı yapar. Görüntü durunca o bölüm keskin haliyle yeniden gönderilir. Uygun donanım yoksa ve Linux'ta öbür kodlamalar kullanılır.
+- **Paylaşılan Dosyalar:** Rolü izin veren izleyiciler dosya aktarabilir. Onları tek bir klasörle sınırlayabilir veya dosya aktarımını kapatabilirsiniz (`--files`).
 - **Bağımsız kullanım:** `rustvnc-server run` sunucuyu kullanıcı modunda başlatır. Parola verilmezse ve `--allow-none` seçilmezse sunucu başlamaz. Windows hizmeti parolasını `--password-file` ile verilen dosyadan okur; kurulum komutlarını `rustvnc-server info` gösterir. Windows hizmeti **deneyseldir**: Hizmet, kullanıcının masaüstü oturumunun dışında çalıştığı için o masaüstünü henüz paylaşamaz. Bunun yerine `rustvnc-server run` komutunu veya yerleşik sunucuyu kullanın. MSI kurulumu hizmeti kurmaz ve başlatmaz.
 
 #### Wayland masaüstünü paylaşma
@@ -128,14 +130,14 @@ Sunucu, paylaşımı onaylayıp ilk görüntü karesi alındıktan sonra bağlan
 | `rfb-core` | `forbid` | RFB 3.3–3.8 protokol tipleri, güvenlik/encoding kimlikleri, `PixelFormat`, hata modeli |
 | `rfb-transport` | `forbid` | Asenkron TCP, HTTP `CONNECT` & SOCKS5 proxy, Reverse VNC dinleyici, mDNS keşfi ve duyurusu |
 | `rfb-crypto` | `forbid` | `VeNCrypt` TLS/X.509 (`rustls`), `RA2`/`RA256` (RSA + AES-EAX), Apple `ARD`, `VncAuth`, `SecVerifier` |
-| `rfb-decode` | `forbid` | Piksel çözücüleri (`Tight`/JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`) ve veri çerçevelerinin okunması |
+| `rfb-decode` | `forbid` | Piksel çözücüleri (`Tight`/JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`, sistemin çözücüsüyle `Open H.264`) ve veri çerçevelerinin okunması |
 | `rfb-framebuffer` | `forbid` | Kirli bölge destekli RGBA tamponu, hızlı piksel dönüşümü, güvenli `CopyRect` |
 | `rfb-config` | `forbid` | Öncelikli ayar kayıt defteri, SQLite deposu, `.vnc` ayrıştırıcı, OS Keyring, Argon2id kasası, Ed25519 güncelleyici |
 | `rfb-ipc` | `forbid` | Tek örnekli yerel IPC, `rustvnc://` URI ayrıştırıcı, halka tamponlu yapısal loglama ve boyuta göre dönen günlük dosyaları |
 | `rfb-client` | `forbid` | Asenkron oturum durum makinesi, akış kontrolü (`Fence`, `ContinuousUpdates`), imleç ve pano yöneticileri |
 | `rfb-app` | `forbid` | Masaüstü arayüz (`winit` + `wgpu` + `egui`), CLI, canlı ses, MJPEG kaydedici, sistem tepsisi, sunucu paneli |
 | `rfb-hardening` | `deny` *(izole FFI)* | Windows Süreç Sertleştirmesi, Linux Landlock/seccomp-bpf, Windows WinHTTP proxy çözümleyici |
-| `rfb-platform` | `deny` *(izole FFI)* | Klavye kısayollarını yakalama (Windows, Wayland, X11), bağlantı ve `.vnc` dosyası ilişkilendirme ve Windows arayüz programının terminal çıktısı |
+| `rfb-platform` | `deny` *(izole FFI)* | Klavye kısayollarını yakalama (Windows, Wayland, X11), bağlantı ve `.vnc` dosyası ilişkilendirme, Windows arayüz programının terminal çıktısı ve Media Foundation ile H.264 |
 | `rfb-server` | `deny` *(izole FFI)* | Yerleşik VNC sunucusu (`rustvnc-server`), ekran yakalama ve girdi enjeksiyonu, RBAC, Gizlilik Modu, deneysel Win32 Servisi |
 
 </details>

@@ -1,7 +1,7 @@
 //! Deterministic in-workspace adversarial fuzzing harness for `rfb-decode`.
 //!
 //! Mirrors `fuzz/fuzz_targets/fuzz_rfb_decode.rs` and verifies that every RFB decoder
-//! (`Raw`, `CopyRect`, `RRE`, `Hextile`, `Zlib`, `TRLE`, `ZRLE`, `Tight`, `JPEG`)
+//! (`Raw`, `CopyRect`, `RRE`, `Hextile`, `Zlib`, `TRLE`, `ZRLE`, `Tight`, `JPEG`, `Open H.264`)
 //! and `read_rect_payload` reject corrupted, truncated, and bomb inputs safely without panicking.
 
 #![forbid(unsafe_code)]
@@ -44,6 +44,7 @@ async fn fuzz_all_rfb_decoders_never_panic_on_corrupt_inputs() {
         Encoding::Zrle,
         Encoding::Tight,
         Encoding::Jpeg,
+        Encoding::OpenH264,
     ];
     let formats = [
         PixelFormat::rgba8888(),

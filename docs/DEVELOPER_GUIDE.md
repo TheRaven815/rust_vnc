@@ -13,7 +13,7 @@
 | `rfb-decode` | `Raw`, `CopyRect`, `RRE`, `Hextile`, `Zlib`, `TRLE`, `ZRLE`, `Tight` + JPEG, `QualSelector`, wire framing | `#![forbid(unsafe_code)]` |
 | `rfb-config` | Priority `ConfigRegistry`, TOML + SQLite `AppStore`, `.vnc` parser, OS Keyring + Master Vault, Ed25519 updater, redacted diagnostics ZIP | `#![forbid(unsafe_code)]` |
 | `rfb-hardening` | Isolated OS process mitigation wrappers (`SetProcessMitigationPolicy`, Linux `prctl`/Landlock/seccomp-bpf) | `#![deny(unsafe_code)]` (audited syscall FFI only) |
-| `rfb-platform` | System shortcut grab (`WH_KEYBOARD_LL`, Wayland `keyboard-shortcuts-inhibit`, `XGrabKeyboard`), link and `.vnc` file association, and terminal output of the Windows GUI program | `#![deny(unsafe_code)]` (audited FFI only) |
+| `rfb-platform` | System shortcut grab (`WH_KEYBOARD_LL`, Wayland `keyboard-shortcuts-inhibit`, `XGrabKeyboard`), link and `.vnc` file association, terminal output of the Windows GUI program, and the H.264 encoder and decoder of Media Foundation | `#![deny(unsafe_code)]` (audited FFI only) |
 | `rfb-ipc` | Single-instance loopback wakeup, `rustvnc://` URI parser, `MemoryLogBuffer`, rotating log files | `#![forbid(unsafe_code)]` |
 | `rfb-client` | Headless async VNC session engine + dedicated `"rfb-decoder"` CPU thread pipeline | `#![forbid(unsafe_code)]` |
 | `rfb-app` | Desktop GUI (`winit` + `wgpu` + `egui`), multi-session tabs/detach/`MultiSurface`, CLI entrypoint | `#![forbid(unsafe_code)]` |
@@ -25,6 +25,8 @@
 - `LaunchOptions` in `crates/rfb-app/src/launch.rs` describes a connection. Address book entries, `vnc://` addresses, `.vnc` files, reconnects and redirects are converted there and nowhere else.
 - Limits for data from a server are in `rfb-decode`; the framing layer and the decoders share them through `wire.rs` and `rre.rs`.
 - A server password is a `rfb_server::Password`, either the text or an Argon2id hash. Security types that need the text ask with `Password::text` and are not offered without it.
+- H.264 is optional everywhere. `rfb-platform::video` loads `mfplat.dll` while running, because Windows N does not have it. An encoder that fails is not used again for that viewer; a viewer whose decoder fails asks the server for the other encodings.
+- The tray icon on Linux is a `StatusNotifierItem` on D-Bus (`tray/linux.rs`) and needs no GTK. Desktops without support for it, such as GNOME without an extension, do not show it.
 - [DESIGN.md](DESIGN.md) describes the interface.
 
 ## Build & Quality Gates

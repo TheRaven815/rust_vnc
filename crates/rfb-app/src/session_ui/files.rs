@@ -1,10 +1,9 @@
 //! File transfer window.
 
-use super::SessionUiActions;
 use super::tools::ToolWindow;
 use crate::dialogs::progress_bar;
 use crate::file_manager::{
-    FileManagerState, TransferDirection, TransferStatus, join_remote, parent_remote,
+    FileManagerState, TransferDirection, TransferItem, TransferStatus, join_remote, parent_remote,
 };
 use crate::i18n::{Locale, t};
 use crate::session_state::SessionTab;
@@ -20,8 +19,8 @@ pub(super) fn render_file_manager_window(
     viewport: egui::Rect,
     locale: Locale,
     palette: &AppPalette,
-    actions: &mut SessionUiActions,
 ) {
+    session.file_manager.transfers.locale = locale;
     let mut open = session.file_manager.open;
     let window = ToolWindow {
         id: egui::Id::unique(("session_files_win", session.id)),
@@ -33,9 +32,9 @@ pub(super) fn render_file_manager_window(
     };
     window.show(ctx, &mut open, locale, palette, |ui| {
         let files = &mut session.file_manager;
-        render_file_notices(ui, files, locale, palette, actions);
+        render_file_notices(ui, files, locale, palette);
         // On short windows only the two lists shrink, then the whole window scrolls.
-        let queue = match u8::try_from(files.transfers.len().min(4)).unwrap_or(4) {
+        let queue = match u8::try_from(files.transfers.items.len().min(4)).unwrap_or(4) {
             0 => 0.0,
             count => f32::from(count + 1) * 38.0,
         };
@@ -53,10 +52,10 @@ pub(super) fn render_file_manager_window(
                         render_local_files(ui, files, list_height, locale, palette);
                     });
                     remote.with_layout(layout, |ui| {
-                        render_remote_files(ui, files, list_height, locale, palette, actions);
+                        render_remote_files(ui, files, list_height, locale, palette);
                     });
                 });
-                render_transfers(ui, files, locale, palette, actions);
+                render_transfers(ui, files, locale, palette);
                 ui.horizontal_wrapped(|ui| {
                     let label = t(locale, "Dosya aktarımına izin ver", "Allow file transfer");
                     check(ui, palette, &mut files.enabled, label);
@@ -71,7 +70,6 @@ fn render_file_notices(
     files: &mut FileManagerState,
     locale: Locale,
     palette: &AppPalette,
-    actions: &mut SessionUiActions,
 ) {
     if !files.remote_supported {
         let text = t(
@@ -91,14 +89,24 @@ fn render_file_notices(
             files.status_message = None;
         }
     }
-    let Some(pending) = &files.pending_overwrite else {
+    let Some(pending) = files.pending_overwrites.front() else {
         return;
     };
-    let text = match locale {
-        Locale::Tr => format!("{} zaten var. Üzerine yazılsın mı?", pending.name),
-        Locale::En => format!("{} already exists. Replace it?", pending.name),
+    let name = &pending.name;
+    let text = match (locale, pending.is_dir) {
+        (Locale::Tr, false) => format!("{name} zaten var. Üzerine yazılsın mı?"),
+        (Locale::En, false) => format!("{name} already exists. Replace it?"),
+        (Locale::Tr, true) => {
+            format!("{name} klasörü zaten var. İçindeki aynı adlı dosyaların üzerine yazılsın mı?")
+        }
+        (Locale::En, true) => {
+            format!("The folder {name} already exists. Replace files with the same name in it?")
+        }
     };
-    let path = pending.local_path.display().to_string();
+    let path = match pending.direction {
+        TransferDirection::Upload => pending.remote_path.clone(),
+        TransferDirection::Download => pending.local_path.display().to_string(),
+    };
     let mut confirm = None;
     ui.scope(|ui| {
         notice(ui, palette, Notice::Warning, &text, |ui| {
@@ -114,13 +122,10 @@ fn render_file_notices(
     })
     .response
     .on_hover_text(path);
-    match confirm {
-        Some(true) => match files.confirm_overwrite() {
-            Ok(packet) => actions.extra_inputs.extend(packet),
-            Err(error) => files.status_message = Some(error),
-        },
-        Some(false) => files.pending_overwrite = None,
-        None => {}
+    if let Some(replace) = confirm
+        && let Err(error) = files.answer_overwrite(replace)
+    {
+        files.status_message = Some(error);
     }
 }
 
@@ -295,8 +300,8 @@ fn render_local_files(
         palette,
         t(
             locale,
-            "Dosyaları pencereye sürükleyerek de yükleyebilirsiniz.",
-            "You can also drop files on the window to upload them.",
+            "Dosya ve klasörleri pencereye sürükleyerek de yükleyebilirsiniz.",
+            "You can also drop files and folders on the window to upload them.",
         ),
     );
     if let Some(folder) = open_folder {
@@ -318,7 +323,6 @@ fn render_remote_files(
     height: f32,
     locale: Locale,
     palette: &AppPalette,
-    actions: &mut SessionUiActions,
 ) {
     let can_transfer = files.remote_supported && files.enabled;
     let selected = files
@@ -344,7 +348,7 @@ fn render_remote_files(
         if ui.add_enabled(enabled, button).clicked()
             && let Some(entry) = &selected
         {
-            actions.extra_inputs.push(files.build_delete(entry));
+            files.delete_remote(entry);
         }
     });
     let remote_dir = files.remote_dir.clone();
@@ -399,21 +403,29 @@ fn render_remote_files(
             let name = files.new_folder_name.trim().to_owned();
             if (create || enter) && !name.is_empty() {
                 files.new_folder_name.clear();
-                actions.extra_inputs.push(files.build_mkdir(&name));
+                files.create_remote_folder(&name);
             }
         });
     });
     if let Some(folder) = open_folder {
-        files.remote_dir = folder;
-        actions.extra_inputs.push(files.build_list_remote());
+        files.open_remote(folder);
     } else if refresh {
-        actions.extra_inputs.push(files.build_list_remote());
+        files.refresh_remote();
     }
-    if let Some(entry) = download {
-        match files.enqueue_download(&entry) {
-            Ok(packet) => actions.extra_inputs.extend(packet),
-            Err(error) => files.status_message = Some(error),
+    if let Some(entry) = download
+        && let Err(error) = files.enqueue_download(&entry)
+    {
+        files.status_message = Some(error);
+    }
+}
+
+fn progress_text(item: &TransferItem, locale: Locale) -> String {
+    match item.folder {
+        Some(folder) if !folder.scanned => {
+            t(locale, "Klasör okunuyor", "Reading the folder").to_owned()
         }
+        Some(folder) => format!("{} / {}", folder.files_done, folder.files_total),
+        None => format!("{:.0}%", item.progress() * 100.0),
     }
 }
 
@@ -422,15 +434,14 @@ fn render_transfers(
     files: &mut FileManagerState,
     locale: Locale,
     palette: &AppPalette,
-    actions: &mut SessionUiActions,
 ) {
-    if files.transfers.is_empty() {
+    if files.transfers.items.is_empty() {
         return;
     }
     ui.add_space(6.0);
     ui.label(strong(t(locale, "Aktarımlar", "Transfers")));
     let mut cancel = None;
-    for item in &mut files.transfers {
+    for item in &mut files.transfers.items {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -447,6 +458,8 @@ fn render_transfers(
                     }
                 }
                 match &item.status {
+                    // The protocol cannot pause a download.
+                    TransferStatus::Active if item.direction == TransferDirection::Download => {}
                     TransferStatus::Active => {
                         let label = t(locale, "Duraklat", "Pause");
                         if ui.add(ghost_button(palette, label)).clicked() {
@@ -476,7 +489,7 @@ fn render_transfers(
                     }
                 }
                 if running {
-                    ui.label(caption(palette, format!("{:.0}%", item.progress() * 100.0)));
+                    ui.label(caption(palette, progress_text(item, locale)));
                     let width = (ui.available_width() * 0.4).min(200.0);
                     ui.allocate_ui(egui::vec2(width, 4.0), |ui| {
                         progress_bar(ui, palette, item.progress());
@@ -494,6 +507,6 @@ fn render_transfers(
         });
     }
     if let Some(id) = cancel {
-        actions.extra_inputs.push(files.cancel_transfer(id));
+        files.transfers.cancel(id);
     }
 }

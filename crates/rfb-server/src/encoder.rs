@@ -1,4 +1,5 @@
-//! Pure-Rust RFB server encoders (`CopyRect`, `Raw`, `Hextile`, `ZRLE`, `Tight`) and
+//! Pure-Rust RFB server encoders (`CopyRect`, `Raw`, `Hextile`, `ZRLE`, `Tight`), `Open H.264`
+//! with an encoder of the system for moving pictures, and
 //! 64x64 tile-based frame diffing.
 //!
 //! Every client owns an independent [`ClientEncoderState`] tracking its negotiated `PixelFormat`,
@@ -9,7 +10,10 @@ mod hextile;
 mod palette;
 mod pixels;
 mod tight;
+mod video;
 mod zrle;
+
+use std::time::Instant;
 
 use bytes::BufMut;
 use flate2::{Compress, Compression, FlushCompress};
@@ -20,10 +24,14 @@ use rfb_core::{
 use rfb_framebuffer::OutputPixelOrder;
 
 use crate::capture::{CapturedCursor, CapturedFrame};
+use crate::geometry::intersect;
 use palette::Palette;
 use pixels::{FrameView, Layout, Packer};
 pub use tight::JpegTiles;
 use tight::TightEncoder;
+pub(crate) use video::Motion;
+use video::Video;
+pub use video::VideoEncoding;
 
 /// Hardware/OS screen region move reported by DXGI Desktop Duplication (maps to RFB `CopyRect`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +201,7 @@ pub struct ClientEncoderState {
     /// `DesktopName` pseudo-rectangle already sent.
     desktop_name_announced: bool,
     pixels: PixelEncoder,
+    video: Video,
 }
 
 impl std::fmt::Debug for ClientEncoderState {
@@ -236,7 +245,33 @@ impl ClientEncoderState {
             extended_mouse_buttons_announced: false,
             desktop_name_announced: false,
             pixels: PixelEncoder::new(initial_pf, Compression::new(2)),
+            video: Video::new(VideoEncoding::Off),
         }
+    }
+
+    /// Sends moving pictures as H.264 to viewers that support it.
+    #[must_use]
+    pub fn with_video(mut self, encoding: VideoEncoding) -> Self {
+        self.video = Video::new(encoding);
+        self
+    }
+
+    /// Prepares the next update: whether the viewer wants the `whole_screen`, and which part of it
+    /// shows a video.
+    pub(crate) const fn set_video_area(&mut self, whole_screen: bool, moving: Option<Rect>) {
+        self.video.whole_screen = whole_screen;
+        self.video.moving = moving;
+    }
+
+    /// When [`Self::sharpen`] has to be called, unless there is another update before.
+    pub(crate) fn sharpen_at(&self) -> Option<Instant> {
+        self.video.sharpen_at()
+    }
+
+    /// Ends a video that does not move any more. Returns the area whose pixels have to be sent
+    /// again, because videos are blurred.
+    pub(crate) fn sharpen(&mut self) -> Option<Rect> {
+        self.video.sharpen()
     }
 
     /// Applies a viewer's `SetEncodings` list, updating preferred codecs, compression levels,
@@ -245,12 +280,14 @@ impl ClientEncoderState {
         self.preferred_encodings.clear();
         self.supports_copyrect = false;
         self.jpeg_quality = None;
+        self.video.offered = false;
 
         for &id in list {
             match id {
                 EncodingId::Encoding(Encoding::CopyRect) => {
                     self.supports_copyrect = true;
                 }
+                EncodingId::Encoding(Encoding::OpenH264) => self.video.offered = true,
                 EncodingId::Encoding(enc) => {
                     if matches!(
                         enc,
@@ -498,6 +535,7 @@ impl ClientEncoderState {
 
         // Moves build on each other, so a single invalid one means all are sent as pixels.
         let use_copyrect = self.supports_copyrect
+            && !self.video.has_blurred()
             && moves.iter().all(|mv| {
                 let src = Rect::new(mv.src_x, mv.src_y, mv.dst.width, mv.dst.height);
                 mv.dst.validate_bounds(width, height).is_ok()
@@ -512,17 +550,22 @@ impl ClientEncoderState {
             }
         }
 
+        let moved_pixels = if use_copyrect { &[] } else { moves };
+        let screen = Rect::new(0, 0, width, height);
+        let areas = moved_pixels
+            .iter()
+            .map(|mv| mv.dst)
+            .chain(dirty.iter().copied());
+        let mut areas: Vec<Rect> = areas.filter_map(|r| intersect(r, screen)).collect();
+        let video = &mut self.video;
+        count += usize::from(video.append(frame, &mut areas, self.jpeg_quality, out));
+
         let encoding = self.primary_encoding();
         let tile = match encoding {
             Encoding::Tight => tight::TILE,
             _ => (u16::MAX, u16::MAX),
         };
-        let moved_pixels = if use_copyrect { &[] } else { moves };
-        let areas = moved_pixels.iter().map(|mv| mv.dst);
-        for area in areas.chain(dirty.iter().copied()) {
-            let Some(area) = clamp_rect(area, width, height) else {
-                continue;
-            };
+        for area in areas {
             for rect in tiles(area, tile) {
                 write_header(rect, encoding, out);
                 self.pixels.encode(
@@ -679,15 +722,6 @@ fn write_pseudo_header(rect: Rect, pseudo: PseudoEncoding, out: &mut Vec<u8>) {
         encoding: EncodingId::Pseudo(pseudo),
     }
     .encode(out);
-}
-
-fn clamp_rect(rect: Rect, width: u16, height: u16) -> Option<Rect> {
-    if rect.is_empty() || rect.x >= width || rect.y >= height {
-        return None;
-    }
-    let w = rect.width.min(width - rect.x);
-    let h = rect.height.min(height - rect.y);
-    Some(Rect::new(rect.x, rect.y, w, h))
 }
 
 /// Splits `rect` into pieces of at most `width x height`, row by row.

@@ -525,9 +525,6 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                                 s.file_manager.remote_supported = true;
                             }
                             s.file_manager.on_server_packet(op, param, size, &payload);
-                            if let Some(refresh) = s.file_manager.take_pending_refresh() {
-                                let _ = s.input_tx.send(refresh);
-                            }
                         }
                         SessionEvent::Closed { reason, detail } => {
                             s.closed_reason = Some(reason);
@@ -651,8 +648,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                     || s.recorder.is_some()
                     || s.bell_flash_active()
                     || s.annotation.is_active()
-                    || s.file_manager.has_active_uploads()
-                    || s.file_manager.is_waiting_for_disk()
+                    || s.file_manager.is_busy()
                     || (s.fullscreen && s.toolbar_revealed_until.is_some())
             });
         let now = Instant::now();
@@ -729,6 +725,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
                     if s.file_manager.remote_supported {
                         s.file_manager.open = true;
+                        s.file_manager.transfers.locale = self.locale;
                         s.file_manager.refresh_local();
                         if let Err(err) = s.file_manager.enqueue_upload(path) {
                             s.file_manager.status_message = Some(err);
@@ -971,8 +968,7 @@ impl ViewerApp {
                 s.status_note = Some(reason);
             }
 
-            local_files_changed |= s.file_manager.poll_disk();
-            s.file_manager.pump_uploads(&s.input_tx);
+            local_files_changed |= s.file_manager.poll(&s.input_tx);
 
             // Check auto-reconnect backoff deadline
             if let Some(ref mut recon) = s.reconnect

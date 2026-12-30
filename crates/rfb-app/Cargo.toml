@@ -52,6 +52,10 @@ zeroize.workspace = true
 cpal.workspace = true
 tray-icon.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+futures-util.workspace = true
+zbus.workspace = true
+
 [package.metadata.deb]
 name = "rustvnc"
 maintainer = "RustVNC Contributors <maintainers@example.com>"
@@ -80,3 +84,4 @@ assets = [
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 tempfile.workspace = true
 x11rb = { version = "0.13.2", features = ["xtest"] }
+zbus = { workspace = true, features = ["p2p"] }

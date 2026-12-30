@@ -84,6 +84,18 @@ impl FakeScreen {
         pixels
     }
 
+    /// Changes the pixels of an area, which are given by their position in it.
+    pub fn paint(&self, rect: Rect, pixel: impl Fn(u16, u16) -> [u8; 4]) {
+        let mut content = self.content();
+        let width = usize::from(content.width);
+        for y in 0..rect.height {
+            for x in 0..rect.width {
+                let at = usize::from(rect.y + y) * width + usize::from(rect.x + x);
+                content.pixels[at * 4..][..4].copy_from_slice(&pixel(x, y));
+            }
+        }
+    }
+
     #[must_use]
     pub fn capturer(&self) -> Box<dyn ScreenCapturer> {
         Box::new(FakeCapturer {
