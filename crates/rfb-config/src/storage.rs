@@ -64,6 +64,14 @@ impl AppPaths {
     pub fn vault_path(&self) -> PathBuf {
         self.data_dir.join("vault.json")
     }
+
+    /// Path to the current log file. Older ones are next to it.
+    #[must_use]
+    pub fn log_path(&self) -> PathBuf {
+        self.data_dir
+            .join("logs")
+            .join(format!("{}.log", branding::APP_NAME))
+    }
 }
 
 /// Saved VNC server entry in the address book.

@@ -55,7 +55,7 @@ async fn first_start_with_and_without_the_sandbox() {
             (colours.len() > 20).then_some(())
         })
         .await;
-        // The first start creates the database.
+        // The first start creates the database and the log file.
         let data = home.join(".local/share/rustvnc");
         eventually("the database", || {
             let mut files = std::fs::read_dir(&data).ok()?.flatten();
@@ -64,6 +64,8 @@ async fn first_start_with_and_without_the_sandbox() {
                 .then_some(())
         })
         .await;
+        let log = std::fs::read_to_string(data.join("logs/rustvnc.log")).expect("log file");
+        assert!(log.contains("initialized"), "{log}");
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         assert!(window.is_running(), "sandbox {sandbox}: the program ended");
     }

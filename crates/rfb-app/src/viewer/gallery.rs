@@ -40,6 +40,7 @@ use rfb_client::ConnectStage;
 use rfb_config::{RecentEntry, TofuIdentityRecord, UnencryptedApprovalRecord};
 use rfb_core::RemoteFileEntry;
 use rfb_crypto::{HostFingerprint, HostIdentityKind};
+use rfb_platform::AssociationStatus;
 
 struct Gallery {
     device: wgpu::Device,
@@ -492,6 +493,7 @@ fn shoot_settings(
                 startup_update_check: true,
                 save_thumbnails: true,
                 update_checking: false,
+                association: Some(AssociationStatus::User),
                 update_available_version: None,
                 known_identities: &identities,
                 unencrypted_approvals: &[UnencryptedApprovalRecord {

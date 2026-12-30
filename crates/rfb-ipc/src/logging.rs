@@ -6,6 +6,7 @@
 use std::collections::VecDeque;
 use std::fmt::{self, Write as _};
 use std::io;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use rfb_core::branding;
@@ -16,6 +17,8 @@ use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
+
+use crate::log_file::FileLogLayer;
 
 /// A single captured tracing event held inside [`MemoryLogBuffer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +31,22 @@ pub struct LogEntry {
     pub target: String,
     /// Primary formatted message plus any structured key-value fields.
     pub message: String,
+}
+
+impl LogEntry {
+    /// Captures `event` with the current time.
+    #[must_use]
+    pub fn from_event(event: &Event<'_>) -> Self {
+        let meta = event.metadata();
+        let mut visitor = MessageVisitor::default();
+        event.record(&mut visitor);
+        Self {
+            timestamp: OffsetDateTime::now_utc(),
+            level: *meta.level(),
+            target: meta.target().to_owned(),
+            message: visitor.finish(),
+        }
+    }
 }
 
 /// Maps a [`tracing::Level`] to an RFC 5424 user-level (`facility = 1`) syslog priority code,
@@ -189,17 +208,7 @@ pub struct MemoryLogLayer {
 
 impl<S: Subscriber> Layer<S> for MemoryLogLayer {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-        let meta = event.metadata();
-        let mut visitor = MessageVisitor::default();
-        event.record(&mut visitor);
-
-        let entry = LogEntry {
-            timestamp: OffsetDateTime::now_utc(),
-            level: *meta.level(),
-            target: meta.target().to_owned(),
-            message: visitor.finish(),
-        };
-        self.buffer.push(entry);
+        self.buffer.push(LogEntry::from_event(event));
     }
 }
 
@@ -242,25 +251,40 @@ impl Visit for MessageVisitor {
     }
 }
 
-/// Returns the local machine host name from OS environment variables, falling back to `"localhost"`.
+/// Returns the name of this computer, or `"localhost"` if it is unknown.
 #[must_use]
 pub fn current_hostname() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "localhost".to_owned())
+    let name = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME"));
+    // Shells on Linux rarely pass `HOSTNAME` on to programs.
+    #[cfg(target_os = "linux")]
+    let name = name.or_else(|_| std::fs::read_to_string("/proc/sys/kernel/hostname"));
+    name.ok()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "localhost".to_owned())
 }
 
 /// Initializes the global `tracing` subscriber with an `EnvFilter`, console stderr output,
-/// and an in-memory [`MemoryLogBuffer`] for startup replay.
+/// an in-memory [`MemoryLogBuffer`] for startup replay and, with `log_file`, a log file.
 #[must_use]
-pub fn init_logging(default_filter: &str, memory_capacity: usize) -> MemoryLogBuffer {
+pub fn init_logging(
+    default_filter: &str,
+    memory_capacity: usize,
+    log_file: Option<&Path>,
+) -> MemoryLogBuffer {
     let buffer = MemoryLogBuffer::new(memory_capacity);
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
 
+    let (file_layer, file_error) = match log_file.map(FileLogLayer::open).transpose() {
+        Ok(layer) => (layer, None),
+        Err(err) => (None, Some(err)),
+    };
+
     let _ = tracing_subscriber::registry()
         .with(filter)
         .with(buffer.layer())
+        .with(file_layer)
         .with(
             tracing_subscriber::fmt::layer()
                 .with_writer(io::stderr)
@@ -274,6 +298,9 @@ pub fn init_logging(default_filter: &str, memory_capacity: usize) -> MemoryLogBu
         "{} initialized",
         branding::APP_DISPLAY_NAME
     );
+    if let Some(err) = file_error {
+        tracing::warn!(target: "AppInit", %err, "Could not open the log file");
+    }
 
     buffer
 }

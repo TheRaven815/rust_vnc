@@ -44,6 +44,7 @@ use rfb_core::branding;
 use rfb_crypto::EncryptionLevel;
 use rfb_hardening::{HardeningConfig, HardeningReport, apply_process_hardening};
 use rfb_ipc::logging::{MemoryLogBuffer, current_hostname, init_logging};
+use rfb_ipc::read_recent_log;
 use rfb_ipc::{parse_file_uri, parse_vnc_uri, try_forward_to_primary};
 use rfb_platform::ParentConsole;
 use zeroize::Zeroizing;
@@ -402,14 +403,13 @@ fn main() -> ExitCode {
         .subcommand_name()
         .is_some_and(|name| name != "gui")
         .then(ParentConsole::attach);
-    let log_buf = init_logging(&cli.log_level, 256);
-
     let is_gui_cmd = matches!(
         cli.command,
         None | Some(
             Command::Gui | Command::Open { .. } | Command::Connect { .. } | Command::Listen { .. }
         )
     );
+    let log_buf = start_logging(&cli.log_level, is_gui_cmd);
     let hardening_report = init_process_hardening(cli.no_mitigations, is_gui_cmd);
 
     match cli.command.unwrap_or(Command::Gui) {
@@ -637,6 +637,12 @@ fn run_info(log_buf: &MemoryLogBuffer, hardening_report: &HardeningReport) -> Ex
     ExitCode::SUCCESS
 }
 
+/// Only the program with windows writes a log file. Commands print to the terminal.
+fn start_logging(level: &str, is_gui: bool) -> MemoryLogBuffer {
+    let path = AppPaths::resolve_default().map(|paths| paths.log_path());
+    init_logging(level, 256, path.ok().filter(|_| is_gui).as_deref())
+}
+
 fn init_process_hardening(
     cli_no_mitigations: bool,
     allow_dynamic_code_for_gpu: bool,
@@ -687,7 +693,8 @@ fn run_diagnostics(
     }
     let config_summary = reg.export_user_toml().unwrap_or_default();
 
-    let mut log_bytes = Vec::new();
+    let mut log_bytes =
+        read_recent_log(&paths.log_path(), viewer::MAX_EXPORTED_LOG_BYTES).into_bytes();
     let _ = log_buf.snapshot_into(
         &mut log_bytes,
         &current_hostname(),

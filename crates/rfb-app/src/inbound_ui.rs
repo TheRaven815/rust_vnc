@@ -59,6 +59,8 @@ pub struct InboundServerState {
     pub bind_addr: String,
     /// Advertised remote desktop name.
     pub desktop_name: String,
+    /// Lets programs that search the local network find this computer.
+    pub announce: bool,
     /// Maximum concurrent viewers (`ConcurrentSessions` cap).
     pub max_viewers: usize,
     /// Shared VNC / RA256 / `VeNCrypt` password (zeroized on drop; redacted in `Debug`).
@@ -113,6 +115,7 @@ impl Default for InboundServerState {
         Self {
             bind_addr: "0.0.0.0:5900".to_owned(),
             desktop_name: format!("{host} (RustVNC)"),
+            announce: false,
             max_viewers: 4,
             password: Zeroizing::new(String::new()),
             show_password: false,
@@ -143,6 +146,8 @@ const INBOUND_SETTINGS_KEY: &str = "inbound_server_config";
 struct PersistedInboundConfig {
     bind_addr: String,
     desktop_name: String,
+    #[serde(default)]
+    announce: bool,
     max_viewers: usize,
     enable_vencrypt_tls: bool,
     enable_ra256: bool,
@@ -166,6 +171,7 @@ impl InboundServerState {
         if let Ok(cfg) = serde_json::from_str::<PersistedInboundConfig>(&raw) {
             state.bind_addr = cfg.bind_addr;
             state.desktop_name = cfg.desktop_name;
+            state.announce = cfg.announce;
             state.max_viewers = cfg.max_viewers.clamp(1, 32);
             state.enable_vencrypt_tls = cfg.enable_vencrypt_tls;
             state.enable_ra256 = cfg.enable_ra256;
@@ -185,6 +191,7 @@ impl InboundServerState {
         let cfg = PersistedInboundConfig {
             bind_addr: self.bind_addr.clone(),
             desktop_name: self.desktop_name.clone(),
+            announce: self.announce,
             max_viewers: self.max_viewers.clamp(1, 32),
             enable_vencrypt_tls: self.enable_vencrypt_tls,
             enable_ra256: self.enable_ra256,
@@ -286,6 +293,7 @@ impl InboundServerState {
         let cfg = ServerConfig {
             bind_addr: self.bind_addr.trim().to_owned(),
             desktop_name: self.desktop_name.trim().to_owned(),
+            announce: self.announce,
             max_viewers: self.max_viewers.clamp(1, 32),
             disconnect_others_on_non_shared: true,
             capture_interval: Duration::from_millis(25),
@@ -708,6 +716,15 @@ fn render_access_form(
                 "Ask me before each connection",
             ),
             None,
+        ),
+        (
+            &mut state.announce,
+            t(locale, "Yerel ağda görünsün", "Show on the local network"),
+            Some(t(
+                locale,
+                "Ağı tarayanlar bu bilgisayarı adıyla görür.",
+                "Anyone who scans the network sees this computer by name.",
+            )),
         ),
         (
             &mut state.enable_vencrypt_tls,

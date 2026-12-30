@@ -10,7 +10,7 @@ use rfb_config::{ConfigError, ConnectCredentialLookup, MigrationReport, SecretBa
 use rfb_core::{CloseReason, pointer_buttons};
 use rfb_crypto::{EncryptionLevel, TrustDecision};
 use rfb_framebuffer::OutputPixelOrder;
-use rfb_platform::GrabbedKey;
+use rfb_platform::{AssociationStatus, GrabbedKey};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
@@ -561,6 +561,7 @@ fn local_headless_address_book_and_settings_check() {
                             startup_update_check: true,
                             save_thumbnails: true,
                             update_checking: false,
+                            association: Some(AssociationStatus::User),
                             update_available_version: None,
                             known_identities: &[],
                             unencrypted_approvals: &[],

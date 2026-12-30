@@ -42,6 +42,12 @@ rustvnc discover --timeout-secs 3
 ```
 Or open **Local network** in the sidebar and choose **Scan network** to list `_rfb._tcp.local.` servers.
 
+The built-in server does not announce itself until you turn on **Show on the local network** under **This device**. For the standalone server use `rustvnc-server run --announce`. A server that listens only on `127.0.0.1` is never announced.
+
+### Links and `.vnc` Files
+
+Turn on **Settings -> System -> Open links and .vnc files with RustVNC** to open `rustvnc://` links and `.vnc` files with this program. It applies to your user account and needs no administrator rights; turning it off removes the entries again. The Windows installer already sets this up for all users. If you move a portable copy, turn the switch on again.
+
 On Windows, RustVNC is a desktop program, so the terminal does not wait for its commands and shows the next prompt before their output. In scripts, use `start /wait rustvnc ...` or pipe the output, e.g. `rustvnc info | more`.
 
 ## Session Controls & Shortcuts
@@ -102,6 +108,10 @@ By default the operating system keeps saved passwords, and you never type a mast
 - The vault locks when RustVNC closes, with **Lock now**, and after the time in **Lock when idle** (15 minutes, or **Never**).
 - You can change the master password while the vault is unlocked. **It cannot be recovered.** If you forget it, delete the vault and enter the passwords of your servers again.
 
+## Log Files
+
+RustVNC writes its log to `logs/rustvnc.log` in the data directory shown under **Settings -> System**; `rustvnc-server run` uses `logs/rustvnc-server.log` there, and the Windows service writes `rustvnc-server.log` next to its password file. When a file reaches 2 MB it becomes `rustvnc.1.log` and a new one starts; three older files are kept. `--log-level` sets how much is written. The log contains addresses of computers and user names, but no passwords.
+
 ## Diagnostics Bundle
 
 To share troubleshooting logs safely without leaking passwords or tokens:
@@ -110,7 +120,7 @@ To share troubleshooting logs safely without leaking passwords or tokens:
   ```bash
   rustvnc diagnostics --output rustvnc-diag.zip
   ```
-The archive contains `system_info.json`, `config_summary.toml`, `bookmarks_redacted.json`, and `logs.txt`, with passwords, bearer tokens, API keys, and proxy URL credentials automatically replaced by `[REDACTED]`.
+The archive contains `system_info.json`, `config_summary.toml`, `bookmarks_redacted.json`, and `logs.txt` (up to 1 MB of the newest log entries), with passwords, bearer tokens, API keys, and proxy URL credentials automatically replaced by `[REDACTED]`.
 
 ## Process Hardening Opt-Out
 

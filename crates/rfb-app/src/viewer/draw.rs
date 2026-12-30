@@ -269,6 +269,7 @@ impl ViewerApp {
                         startup_update_check: self.startup_update_check,
                         save_thumbnails: self.save_thumbnails,
                         update_checking: self.update_checking,
+                        association: self.association,
                         update_available_version: self
                             .available_update
                             .as_ref()

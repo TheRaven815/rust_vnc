@@ -343,8 +343,8 @@ impl ViewerApp {
             self.persist_connection_defaults();
             self.request_redraw_all();
         }
-        if actions.export_uri_registration {
-            self.export_uri_registration();
+        if let Some(enabled) = actions.set_association {
+            self.set_association(enabled);
         }
         if actions.export_diagnostics_zip {
             self.export_diagnostics_bundle();

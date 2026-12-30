@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
-use rfb_transport::{BoxedStream, TcpConfig, configure_socket};
+use rfb_transport::{BoxedStream, ServerAnnouncement, TcpConfig, configure_socket};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -37,6 +37,9 @@ pub struct ServerConfig {
     pub bind_addr: String,
     /// Desktop title advertised in `ServerInit`.
     pub desktop_name: String,
+    /// Lets programs that search the local network find this server (mDNS / Bonjour; default
+    /// `false`).
+    pub announce: bool,
     /// Maximum concurrent connected viewers (`ConcurrentSessions` cap).
     pub max_viewers: usize,
     /// Allow `ClientInit.shared == false` to disconnect existing viewers.
@@ -85,6 +88,7 @@ impl Default for ServerConfig {
         Self {
             bind_addr: "127.0.0.1:5900".to_owned(),
             desktop_name: "RustVNC Host".to_owned(),
+            announce: false,
             max_viewers: 4,
             disconnect_others_on_non_shared: true,
             capture_interval: Duration::from_millis(25),
@@ -186,10 +190,13 @@ impl ServerRuntime {
         if self.active_viewers.load(Ordering::SeqCst) >= self.config.max_viewers {
             drop(pending_guard);
             drop(stream);
-            let _ = self.events_tx.try_send(ServerEvent::ViewerRejected {
-                peer: peer_label,
-                reason: format!("maximum viewer limit ({}) reached", self.config.max_viewers),
-            });
+            report(
+                &self.events_tx,
+                ServerEvent::ViewerRejected {
+                    peer: peer_label,
+                    reason: format!("maximum viewer limit ({}) reached", self.config.max_viewers),
+                },
+            );
             return;
         }
 
@@ -234,15 +241,18 @@ impl ServerRuntime {
                 };
                 viewer_guard = Some(guard);
                 privacy_lease = Some(privacy.viewer_connected(principal.permissions));
-                let _ = events_tx.try_send(ServerEvent::ViewerConnected {
-                    connection_id: conn_id,
-                    peer: peer_for_cb,
-                    username: principal.username.clone(),
-                    role: principal.role,
-                    security_detail: sec_detail.to_owned(),
-                });
+                report(
+                    &events_tx,
+                    ServerEvent::ViewerConnected {
+                        connection_id: conn_id,
+                        peer: peer_for_cb,
+                        username: principal.username.clone(),
+                        role: principal.role,
+                        security_detail: sec_detail.to_owned(),
+                    },
+                );
                 if let Some(reason) = privacy.shortfall() {
-                    let _ = events_tx.try_send(ServerEvent::PrivacyIncomplete { reason });
+                    report(&events_tx, ServerEvent::PrivacyIncomplete { reason });
                 }
                 Ok(())
             });
@@ -258,23 +268,50 @@ impl ServerRuntime {
             // or panic.
             drop(privacy_lease);
             drop(viewer_guard);
-            if was_admitted {
-                let reason = match res {
-                    Ok(()) => "clean disconnect".to_owned(),
-                    Err(err) => err.to_string(),
-                };
-                let _ = rt.events_tx.try_send(ServerEvent::ViewerDisconnected {
+            let event = if was_admitted {
+                ServerEvent::ViewerDisconnected {
                     connection_id: conn_id,
-                    reason,
-                });
+                    reason: res.map_or_else(|err| err.to_string(), |()| "clean disconnect".into()),
+                }
             } else if let Err(err) = res {
-                let _ = rt.events_tx.try_send(ServerEvent::ViewerRejected {
+                ServerEvent::ViewerRejected {
                     peer: peer_label,
                     reason: err.to_string(),
-                });
-            }
+                }
+            } else {
+                return;
+            };
+            report(&rt.events_tx, event);
         });
     }
+}
+
+/// Logs `event` and passes it to the owner of the server.
+fn report(events_tx: &mpsc::Sender<ServerEvent>, event: ServerEvent) {
+    match &event {
+        ServerEvent::ViewerConnected {
+            connection_id,
+            peer,
+            username,
+            role,
+            security_detail,
+        } => {
+            tracing::info!(target: "RfbServer", conn_id = connection_id, %peer, ?username, ?role, security = %security_detail, "Viewer connected");
+        }
+        ServerEvent::ViewerDisconnected {
+            connection_id,
+            reason,
+        } => {
+            tracing::info!(target: "RfbServer", conn_id = connection_id, %reason, "Viewer disconnected");
+        }
+        ServerEvent::ViewerRejected { peer, reason } => {
+            tracing::warn!(target: "RfbServer", %peer, %reason, "Viewer rejected");
+        }
+        ServerEvent::PrivacyIncomplete { reason } => {
+            tracing::warn!(target: "RfbServer", %reason, "Privacy Mode is incomplete");
+        }
+    }
+    let _ = events_tx.try_send(event);
 }
 
 /// Logs a lasting capture failure once in a while instead of on every attempt.
@@ -538,7 +575,8 @@ impl RfbServer {
             cancel: cancel.clone(),
         });
 
-        let task = spawn_accept_loop(listener, runtime, cancel.clone());
+        let announcement = announce(&runtime.config, local_addr);
+        let task = spawn_accept_loop(listener, runtime, announcement, cancel.clone());
 
         tracing::info!(
             target: "RfbServer",
@@ -559,9 +597,29 @@ impl RfbServer {
     }
 }
 
+/// Viewers can still connect by address if this fails.
+fn announce(config: &ServerConfig, local_addr: SocketAddr) -> Option<ServerAnnouncement> {
+    if !config.announce {
+        return None;
+    }
+    let hostname = rfb_ipc::logging::current_hostname();
+    match ServerAnnouncement::start(&config.desktop_name, &hostname, local_addr) {
+        Ok(Some(announcement)) => Some(announcement),
+        Ok(None) => {
+            tracing::info!(target: "RfbServer", "Not announced: only this computer can connect");
+            None
+        }
+        Err(err) => {
+            tracing::warn!(target: "RfbServer", %err, "Could not announce the server");
+            None
+        }
+    }
+}
+
 fn spawn_accept_loop(
     listener: TcpListener,
     runtime: Arc<ServerRuntime>,
+    announcement: Option<ServerAnnouncement>,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -589,6 +647,9 @@ fn spawn_accept_loop(
                     }
                 }
             }
+        }
+        if let Some(announcement) = announcement {
+            announcement.stop().await;
         }
     })
 }

@@ -9,6 +9,7 @@ use rfb_config::{
 use rfb_core::branding;
 use rfb_crypto::EncryptionLevel;
 use rfb_decode::QualityMode;
+use rfb_platform::AssociationStatus;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::dialogs::{clear_password_edit_state, secret_backend_label};
@@ -328,8 +329,8 @@ pub struct SettingsActions {
     pub check_updates: bool,
     /// Open the project page in the default browser.
     pub open_github: bool,
-    /// Export Windows `rustvnc://` & `.vnc` `.reg` registration file.
-    pub export_uri_registration: bool,
+    /// Open `rustvnc://` links and `.vnc` files with this program, or stop doing so.
+    pub set_association: Option<bool>,
     /// Export redacted diagnostics `.zip` archive.
     pub export_diagnostics_zip: bool,
     /// Clear cached desktop preview thumbnails from SQLite.
@@ -354,6 +355,8 @@ pub struct SettingsView<'a> {
     pub save_thumbnails: bool,
     /// Whether a GitHub Releases update check is currently in flight.
     pub update_checking: bool,
+    /// Whether `rustvnc://` links and `.vnc` files open with this program, once known.
+    pub association: Option<AssociationStatus>,
     /// Latest available version string (without leading `v`), if discovered.
     pub update_available_version: Option<&'a str>,
     /// Cached TOFU cryptographic host identities (loaded outside the render loop).
@@ -1528,37 +1531,17 @@ fn render_system_tab(ui: &mut egui::Ui, view: &SettingsView<'_>, actions: &mut S
 
     form_group(ui, t(loc, "Bakım", "Maintenance"));
     card(ui, pal, |ui| {
-        for (label, description, button, action) in [
-            (
-                t(
-                    loc,
-                    "Bağlantı ve dosya ilişkilendirme",
-                    "Link and file association",
-                ),
-                t(
-                    loc,
-                    "rustvnc:// bağlantılarını ve .vnc dosyalarını bu uygulamayla açan .reg dosyası",
-                    "A .reg file that opens rustvnc:// links and .vnc files with this app",
-                ),
-                t(loc, "Dosya oluştur", "Create file"),
-                &mut actions.export_uri_registration,
-            ),
-            (
-                t(loc, "Tanılama paketi", "Diagnostics package"),
-                t(
-                    loc,
-                    "Günlükler, yapılandırma ve sistem bilgisi; parola içermez",
-                    "Logs, configuration and system information, without passwords",
-                ),
-                t(loc, "Dışa aktar", "Export"),
-                &mut actions.export_diagnostics_zip,
-            ),
-        ] {
-            *action = setting_row(ui, pal, label, Some(description), |ui, _| {
-                ui.add(secondary_button(pal, button))
-            })
-            .clicked();
-        }
+        render_association(ui, view, actions);
+        let label = t(loc, "Tanılama paketi", "Diagnostics package");
+        let description = t(
+            loc,
+            "Günlükler, yapılandırma ve sistem bilgisi; parola içermez",
+            "Logs, configuration and system information, without passwords",
+        );
+        actions.export_diagnostics_zip = setting_row(ui, pal, label, Some(description), |ui, _| {
+            ui.add(secondary_button(pal, t(loc, "Dışa aktar", "Export")))
+        })
+        .clicked();
         if let Ok(paths) = AppPaths::resolve_default() {
             block_row(ui, pal, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
@@ -1569,6 +1552,36 @@ fn render_system_tab(ui: &mut egui::Ui, view: &SettingsView<'_>, actions: &mut S
                         .selectable(true),
                 );
             });
+        }
+    });
+}
+
+fn render_association(ui: &mut egui::Ui, view: &SettingsView<'_>, actions: &mut SettingsActions) {
+    let loc = view.locale;
+    let installed = view.association == Some(AssociationStatus::Installation);
+    let mut on = installed || view.association == Some(AssociationStatus::User);
+    let label = t(
+        loc,
+        "Bağlantıları ve .vnc dosyalarını RustVNC ile aç",
+        "Open links and .vnc files with RustVNC",
+    );
+    let description = if installed {
+        t(
+            loc,
+            "Kurulum tarafından ayarlandı.",
+            "Set by the installation.",
+        )
+    } else {
+        t(
+            loc,
+            "rustvnc:// bağlantıları ve bağlantı dosyaları",
+            "rustvnc:// links and connection files",
+        )
+    };
+    let changeable = view.association.is_some() && !installed;
+    ui.add_enabled_ui(changeable, |ui| {
+        if switch_row(ui, view.palette, &mut on, label, Some(description)).changed() {
+            actions.set_association = Some(on);
         }
     });
 }
@@ -1720,6 +1733,7 @@ mod tests {
                             startup_update_check: true,
                             save_thumbnails: true,
                             update_checking: false,
+                            association: Some(AssociationStatus::User),
                             update_available_version: None,
                             known_identities: &[],
                             unencrypted_approvals: &[],
@@ -1798,6 +1812,7 @@ mod tests {
                         startup_update_check: true,
                         save_thumbnails: true,
                         update_checking: false,
+                        association: Some(AssociationStatus::User),
                         update_available_version: None,
                         known_identities: &identities,
                         unencrypted_approvals: &approvals,
@@ -1872,6 +1887,7 @@ mod tests {
                         startup_update_check: true,
                         save_thumbnails: true,
                         update_checking: false,
+                        association: Some(AssociationStatus::User),
                         update_available_version: None,
                         known_identities: &[],
                         unencrypted_approvals: &[],

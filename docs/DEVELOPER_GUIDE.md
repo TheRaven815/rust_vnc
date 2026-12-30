@@ -7,14 +7,14 @@
 | Crate | Responsibility | `unsafe` Policy |
 |---|---|---|
 | `rfb-core` | Pure RFB 3.3–3.8 constants, wire codecs, handshake `RfbState` machine, X11 `KeySym` (incl. Turkish Unicode), branding | `#![forbid(unsafe_code)]` |
-| `rfb-transport` | Async TCP/TLS/Proxy (`HTTP CONNECT`, `SOCKS5`, system proxy), Reverse VNC listener, mDNS discovery | `#![forbid(unsafe_code)]` |
+| `rfb-transport` | Async TCP/TLS/Proxy (`HTTP CONNECT`, `SOCKS5`, system proxy), Reverse VNC listener, mDNS discovery and announcement | `#![forbid(unsafe_code)]` |
 | `rfb-crypto` | `VncAuth`, `VeNCrypt` (`rustls`), `RA2/RA256` (`AesEaxStream`), Apple `ARD`, `SecVerifier` TOFU | `#![forbid(unsafe_code)]` |
 | `rfb-framebuffer` | `FullFramePixelBuffer`, fast-path `ColorConverter` (`BGRA`/`RGBA`/`RGB565`/`Indexed8`), `Region` damage tracking | `#![forbid(unsafe_code)]` |
 | `rfb-decode` | `Raw`, `CopyRect`, `RRE`, `Hextile`, `Zlib`, `TRLE`, `ZRLE`, `Tight` + JPEG, `QualSelector`, wire framing | `#![forbid(unsafe_code)]` |
 | `rfb-config` | Priority `ConfigRegistry`, TOML + SQLite `AppStore`, `.vnc` parser, OS Keyring + Master Vault, Ed25519 updater, redacted diagnostics ZIP | `#![forbid(unsafe_code)]` |
 | `rfb-hardening` | Isolated OS process mitigation wrappers (`SetProcessMitigationPolicy`, Linux `prctl`/Landlock/seccomp-bpf) | `#![deny(unsafe_code)]` (audited syscall FFI only) |
-| `rfb-platform` | System shortcut grab (`WH_KEYBOARD_LL`, Wayland `keyboard-shortcuts-inhibit`, `XGrabKeyboard`) and terminal output of the Windows GUI program | `#![deny(unsafe_code)]` (audited FFI only) |
-| `rfb-ipc` | Single-instance loopback wakeup, `rustvnc://` URI parser, `MemoryLogBuffer` | `#![forbid(unsafe_code)]` |
+| `rfb-platform` | System shortcut grab (`WH_KEYBOARD_LL`, Wayland `keyboard-shortcuts-inhibit`, `XGrabKeyboard`), link and `.vnc` file association, and terminal output of the Windows GUI program | `#![deny(unsafe_code)]` (audited FFI only) |
+| `rfb-ipc` | Single-instance loopback wakeup, `rustvnc://` URI parser, `MemoryLogBuffer`, rotating log files | `#![forbid(unsafe_code)]` |
 | `rfb-client` | Headless async VNC session engine + dedicated `"rfb-decoder"` CPU thread pipeline | `#![forbid(unsafe_code)]` |
 | `rfb-app` | Desktop GUI (`winit` + `wgpu` + `egui`), multi-session tabs/detach/`MultiSurface`, CLI entrypoint | `#![forbid(unsafe_code)]` |
 | `rfb-server` | VNC server, built into `rfb-app` and as the program `rustvnc-server`: screen capture, encoders, input injection, roles, privacy mode, experimental Windows service | `#![deny(unsafe_code)]` (audited FFI only) |

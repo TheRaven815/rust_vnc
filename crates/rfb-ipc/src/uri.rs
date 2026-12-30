@@ -142,28 +142,6 @@ fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
         .then(|| &s[prefix.len()..])
 }
 
-/// Generates a Windows HKCU `.reg` registration script for `rustvnc://` URLs and `.vnc` files.
-#[must_use]
-pub fn generate_windows_registration_reg(exe_path: &str) -> String {
-    let escaped = exe_path.replace('\\', "\\\\");
-    let scheme = branding::URI_SCHEME;
-    let display = branding::APP_DISPLAY_NAME;
-    format!(
-        "Windows Registry Editor Version 5.00\r\n\r\n\
-[HKEY_CURRENT_USER\\Software\\Classes\\{scheme}]\r\n\
-@=\"URL:{display} Protocol\"\r\n\
-\"URL Protocol\"=\"\"\r\n\r\n\
-[HKEY_CURRENT_USER\\Software\\Classes\\{scheme}\\shell\\open\\command]\r\n\
-@=\"\\\"{escaped}\\\" open \\\"%1\\\"\"\r\n\r\n\
-[HKEY_CURRENT_USER\\Software\\Classes\\.vnc]\r\n\
-@=\"RustVNC.Profile\"\r\n\r\n\
-[HKEY_CURRENT_USER\\Software\\Classes\\RustVNC.Profile]\r\n\
-@=\"{display} Connection Profile\"\r\n\r\n\
-[HKEY_CURRENT_USER\\Software\\Classes\\RustVNC.Profile\\shell\\open\\command]\r\n\
-@=\"\\\"{escaped}\\\" open \\\"%1\\\"\"\r\n"
-    )
-}
-
 fn split_host_port(hp: &str) -> Option<(String, u16)> {
     if let Some(after_open) = hp.strip_prefix('[') {
         let (addr, remainder) = after_open.split_once(']')?;
@@ -260,13 +238,5 @@ mod tests {
         assert_eq!(host("vnc://şube.example").as_deref(), Some("şube.example"));
         assert_eq!(host("RustVNC://ğ:5901").as_deref(), Some("ğ"));
         assert_eq!(host("vnc://%ş@ü").as_deref(), Some("ü"));
-    }
-
-    #[test]
-    fn generates_windows_registration_script() {
-        let reg = generate_windows_registration_reg(r"C:\Program Files\RustVNC\rustvnc.exe");
-        assert!(reg.contains("Software\\Classes\\rustvnc"));
-        assert!(reg.contains("Software\\Classes\\.vnc"));
-        assert!(reg.contains("C:\\\\Program Files\\\\RustVNC\\\\rustvnc.exe"));
     }
 }

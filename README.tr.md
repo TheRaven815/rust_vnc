@@ -53,7 +53,7 @@ Linux’ta her iki çalıştırılabilir dosya da X11 dâhil tüm oturumlarda `l
 ## Öne Çıkan Özellikler
 
 ### Masaüstü İstemcisi (`rustvnc`)
-- **Modern Çoklu Oturum Arayüzü:** Favoriler, etiketler, arama, yerel ağda mDNS/Bonjour keşfi (`_rfb._tcp.local.`), SQLite önbellekli masaüstü önizlemeleri, hibrit sekme çubuğu + ayrılabilir OS pencereleri (`MultiSurface`), tam **Türkçe / İngilizce** dil desteği ve koyu/açık tema.
+- **Modern Çoklu Oturum Arayüzü:** Favoriler, etiketler, arama, yerel ağda mDNS/Bonjour keşfi ve isteğe bağlı sunucu duyurusu (`_rfb._tcp.local.`), SQLite önbellekli masaüstü önizlemeleri, hibrit sekme çubuğu + ayrılabilir OS pencereleri (`MultiSurface`), tam **Türkçe / İngilizce** dil desteği ve koyu/açık tema.
 - **Piksel kodlamaları:** `Tight` + JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`, `CopyRect` ve `Raw`.
 - **Düşük Gecikmeli Kare Akışı:** Adanmış CPU decode iş parçacığı, `Fence` RTT ölçümü, `ContinuousUpdates`, `ExtendedDesktopSize`, `ClientRedirect (-311)` yönlendirme onayı ve hızlı `BGRA`/`RGBA`/`RGB565` piksel dönüşümü.
 - **Zengin Üretkenlik Araçları:**
@@ -124,16 +124,16 @@ Sunucu, paylaşımı onaylayıp ilk görüntü karesi alındıktan sonra bağlan
 | Crate | Unsafe Politikası | Sorumluluk Alanı |
 | :--- | :---: | :--- |
 | `rfb-core` | `forbid` | RFB 3.3–3.8 protokol tipleri, güvenlik/encoding kimlikleri, `PixelFormat`, hata modeli |
-| `rfb-transport` | `forbid` | Asenkron TCP, HTTP `CONNECT` & SOCKS5 proxy, Reverse VNC dinleyici, mDNS keşfi |
+| `rfb-transport` | `forbid` | Asenkron TCP, HTTP `CONNECT` & SOCKS5 proxy, Reverse VNC dinleyici, mDNS keşfi ve duyurusu |
 | `rfb-crypto` | `forbid` | `VeNCrypt` TLS/X.509 (`rustls`), `RA2`/`RA256` (RSA + AES-EAX), Apple `ARD`, `VncAuth`, `SecVerifier` |
 | `rfb-decode` | `forbid` | Piksel çözücüleri (`Tight`/JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`) ve veri çerçevelerinin okunması |
 | `rfb-framebuffer` | `forbid` | Kirli bölge destekli RGBA tamponu, hızlı piksel dönüşümü, güvenli `CopyRect` |
 | `rfb-config` | `forbid` | Öncelikli ayar kayıt defteri, SQLite deposu, `.vnc` ayrıştırıcı, OS Keyring, Argon2id kasası, Ed25519 güncelleyici |
-| `rfb-ipc` | `forbid` | Tek örnekli yerel IPC, `rustvnc://` URI ayrıştırıcı, halka tamponlu yapısal loglama |
+| `rfb-ipc` | `forbid` | Tek örnekli yerel IPC, `rustvnc://` URI ayrıştırıcı, halka tamponlu yapısal loglama ve boyuta göre dönen günlük dosyaları |
 | `rfb-client` | `forbid` | Asenkron oturum durum makinesi, akış kontrolü (`Fence`, `ContinuousUpdates`), imleç ve pano yöneticileri |
 | `rfb-app` | `forbid` | Masaüstü arayüz (`winit` + `wgpu` + `egui`), CLI, canlı ses, MJPEG kaydedici, sistem tepsisi, sunucu paneli |
 | `rfb-hardening` | `deny` *(izole FFI)* | Windows Süreç Sertleştirmesi, Linux Landlock/seccomp-bpf, Windows WinHTTP proxy çözümleyici |
-| `rfb-platform` | `deny` *(izole FFI)* | Klavye kısayollarını yakalama (Windows, Wayland, X11) ve Windows arayüz programının terminal çıktısı |
+| `rfb-platform` | `deny` *(izole FFI)* | Klavye kısayollarını yakalama (Windows, Wayland, X11), bağlantı ve `.vnc` dosyası ilişkilendirme ve Windows arayüz programının terminal çıktısı |
 | `rfb-server` | `deny` *(izole FFI)* | Yerleşik VNC sunucusu (`rustvnc-server`), ekran yakalama ve girdi enjeksiyonu, RBAC, Gizlilik Modu, deneysel Win32 Servisi |
 
 </details>

@@ -9,12 +9,16 @@ use rfb_config::{
     encode_rgba_thumbnail_png, format_vnc_file, write_redacted_diagnostics_zip,
 };
 use rfb_core::branding;
-use rfb_ipc::generate_windows_registration_reg;
 use rfb_ipc::logging::current_hostname;
+use rfb_ipc::read_recent_log;
+use rfb_platform::{associate, association_status, dissociate};
 
 use super::{ViewerApp, send_apply};
 use crate::i18n::{Locale, t};
 use crate::launch::quality_name;
+
+/// Most of the log file that goes into a diagnostics package.
+pub(crate) const MAX_EXPORTED_LOG_BYTES: u64 = 1024 * 1024;
 
 /// Produces a safe Unicode filename stem for exporting a `.vnc` profile without turning all
 /// non-ASCII letters into `_` (which would cause names like "Şube" and "Çube" to collide).
@@ -253,7 +257,8 @@ impl ViewerApp {
             }
             let config_summary = reg.export_user_toml().unwrap_or_default();
 
-            let mut log_bytes = Vec::new();
+            let mut log_bytes =
+                read_recent_log(&paths.log_path(), MAX_EXPORTED_LOG_BYTES).into_bytes();
             let _ = log_buf.snapshot_into(
                 &mut log_bytes,
                 &current_hostname(),
@@ -336,38 +341,40 @@ impl ViewerApp {
         ]);
     }
 
-    pub(super) fn export_uri_registration(&self) {
-        let locale = self.locale;
-        self.export_in_background(move || {
-            let exe = std::env::current_exe()
-                .map_err(|err| format!("Failed to locate executable: {err}"))?;
-            let paths = AppPaths::resolve_default()
-                .map_err(|err| format!("Failed to resolve config directory: {err}"))?;
-            paths
-                .ensure_dirs()
-                .map_err(|err| format!("Failed to create config directory: {err}"))?;
-            let reg = generate_windows_registration_reg(&exe.display().to_string());
-            let reg_path = paths.config_dir.join("register_rustvnc.reg");
-            match std::fs::write(&reg_path, reg) {
-                Ok(()) => Ok(format!(
-                    "{}: {}",
-                    t(
-                        locale,
-                        "Kayıt dosyası oluşturuldu",
-                        "Registration file written"
-                    ),
-                    reg_path.display()
-                )),
-                Err(err) => Err(format!(
-                    "{}: {err}",
-                    t(
-                        locale,
-                        "Kayıt dosyası yazılamadı",
-                        "Failed to write registration file"
-                    )
-                )),
-            }
-        });
+    /// Finds out whether links and `.vnc` files open with this program.
+    pub(super) fn load_association(&self) {
+        self.background_job(
+            || std::env::current_exe().map(|exe| association_status(&exe)),
+            |app, status| app.association = status.ok(),
+        );
+    }
+
+    pub(super) fn set_association(&mut self, enabled: bool) {
+        // The switch waits for the result.
+        self.association = None;
+        self.background_job(
+            move || {
+                let exe = std::env::current_exe()?;
+                if enabled {
+                    associate(&exe)
+                } else {
+                    dissociate()
+                }
+            },
+            |app, result| {
+                if let Err(err) = result {
+                    app.last_error = Some(format!(
+                        "{}: {err}",
+                        t(
+                            app.locale,
+                            "Bağlantı ve dosya ayarı değiştirilemedi",
+                            "Could not change how links and files open"
+                        )
+                    ));
+                }
+                app.load_association();
+            },
+        );
     }
 
     /// Reads the address book again.

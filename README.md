@@ -53,7 +53,7 @@ Both Linux executables link to `libpipewire-0.3.so.0`, including when running on
 ## Key Features
 
 ### Desktop Viewer (`rustvnc`)
-- **Modern Multi-Session UI:** Address Book with favorites, tags, search, live mDNS/Bonjour LAN discovery (`_rfb._tcp.local.`), cached SQLite desktop thumbnails, hybrid tab bar + detachable OS windows (`MultiSurface`), and full **English / Turkish** localization with dark & light themes.
+- **Modern Multi-Session UI:** Address Book with favorites, tags, search, live mDNS/Bonjour LAN discovery and optional server announcement (`_rfb._tcp.local.`), cached SQLite desktop thumbnails, hybrid tab bar + detachable OS windows (`MultiSurface`), and full **English / Turkish** localization with dark & light themes.
 - **Pixel encodings:** `Tight` + JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`, `CopyRect`, and `Raw`.
 - **Low-Latency Frame Pacing:** Dedicated CPU decode worker thread, `Fence` RTT estimation, `ContinuousUpdates`, `ExtendedDesktopSize`, `ClientRedirect (-311)` confirmation, and fast-path `BGRA`/`RGBA`/`RGB565` pixel blitting.
 - **Rich Remote Productivity:**
@@ -124,16 +124,16 @@ The server starts listening only after approval and the first video frame. Denyi
 | Crate | Unsafe Policy | Responsibility |
 | :--- | :---: | :--- |
 | `rfb-core` | `forbid` | RFB 3.3–3.8 wire types, security/encoding IDs, `PixelFormat`, errors, branding |
-| `rfb-transport` | `forbid` | Async TCP framing, HTTP `CONNECT` & SOCKS5 proxies, Reverse VNC listener, mDNS discovery |
+| `rfb-transport` | `forbid` | Async TCP framing, HTTP `CONNECT` & SOCKS5 proxies, Reverse VNC listener, mDNS discovery and announcement |
 | `rfb-crypto` | `forbid` | `VeNCrypt` TLS/X.509 (`rustls`), `RA2`/`RA256` (RSA + AES-EAX), Apple `ARD`, `VncAuth`, `SecVerifier` |
 | `rfb-decode` | `forbid` | Pixel decoders (`Tight`/JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`) and the framing of their data |
 | `rfb-framebuffer` | `forbid` | Dirty-region RGBA framebuffer, fast pixel format conversion, overlap-safe `CopyRect` |
 | `rfb-config` | `forbid` | Priority config registry, SQLite store, `.vnc` parser, OS Keyring, Argon2id vault, Ed25519 updater, diagnostics ZIP |
-| `rfb-ipc` | `forbid` | Single-instance loopback IPC, `rustvnc://` URI parser, ring-buffer structured logging |
+| `rfb-ipc` | `forbid` | Single-instance loopback IPC, `rustvnc://` URI parser, ring-buffer structured logging and rotating log files |
 | `rfb-client` | `forbid` | Async session runner, flow control (`Fence`, `ContinuousUpdates`), cursor & clipboard managers |
 | `rfb-app` | `forbid` | Desktop GUI (`winit` + `wgpu` + `egui`), CLI, audio, MJPEG recorder, tray, inbound UI |
 | `rfb-hardening` | `deny` *(isolated FFI)* | Windows Process Mitigations, Linux Landlock/seccomp-bpf, Windows WinHTTP proxy resolver |
-| `rfb-platform` | `deny` *(isolated FFI)* | Keyboard shortcut grab (Windows, Wayland, X11) and terminal output of the Windows GUI program |
+| `rfb-platform` | `deny` *(isolated FFI)* | Keyboard shortcut grab (Windows, Wayland, X11), link and `.vnc` file association, and terminal output of the Windows GUI program |
 | `rfb-server` | `deny` *(isolated FFI)* | Inbound VNC host (`rustvnc-server`), OS screen capture & input injection, RBAC, Privacy Mode, experimental Win32 Service |
 
 </details>

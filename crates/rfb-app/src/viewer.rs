@@ -38,8 +38,9 @@ use rfb_crypto::{EncryptionLevel, TrustDecision, VerificationPrompt};
 use rfb_hardening::HardeningReport;
 use rfb_ipc::logging::MemoryLogBuffer;
 use rfb_ipc::{SingleInstanceGuard, start_primary_instance};
-use rfb_platform::GrabbedKey;
+use rfb_platform::{AssociationStatus, GrabbedKey};
 use rfb_transport::DiscoveredServer;
+pub(crate) use storage::MAX_EXPORTED_LOG_BYTES;
 use storage::{KnownServers, open_persistent_store};
 use surface::{GpuShared, WindowSurface};
 use tokio::runtime::Handle as RuntimeHandle;
@@ -372,6 +373,7 @@ pub fn run_app_window(
         discovered: Vec::new(),
         mdns_scanning: false,
         update_checking: false,
+        association: None,
         available_update: None,
         staged_update: None,
         update_dialog: None,
@@ -473,6 +475,7 @@ struct ViewerApp {
     discovered: Vec<DiscoveredServer>,
     mdns_scanning: bool,
     update_checking: bool,
+    association: Option<AssociationStatus>,
     available_update: Option<AvailableUpdate>,
     staged_update: Option<StagedUpdate>,
     update_dialog: Option<UpdateDialogState>,

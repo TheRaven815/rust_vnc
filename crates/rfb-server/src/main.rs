@@ -14,11 +14,11 @@ use rfb_core::branding;
 use rfb_hardening::{HardeningConfig, apply_process_hardening};
 use rfb_ipc::logging::init_logging;
 use rfb_server::capture::{SyntheticCapturer, create_default_capturer};
-use rfb_server::identity::IDENTITY_FILE_NAME;
+use rfb_server::identity::{IDENTITY_FILE_NAME, LOG_FILE_NAME};
 use rfb_server::{
     AuthConfig, ConnectionApprover, NativePromptApprover, PrivacyConfig, RfbServer, Role,
     ServerConfig, ServerEvent, StaticApprover, UserAccount, WINDOWS_SERVICE_LIMITATION,
-    default_identity_path, prepare_process, query_host_session_info,
+    default_identity_path, default_log_path, prepare_process, query_host_session_info,
     run_windows_service_dispatcher, windows_service_sc_commands,
 };
 use zeroize::Zeroizing;
@@ -110,6 +110,9 @@ enum Command {
         /// Select a specific 0-based monitor index to share (default: primary display).
         #[arg(long)]
         monitor: Option<usize>,
+        /// Let programs that search the local network find this server (mDNS / Bonjour).
+        #[arg(long)]
+        announce: bool,
     },
     /// [Experimental] Run as a Windows service. It cannot show or control the desktop of a
     /// signed-in user yet; use `run` for that.
@@ -118,7 +121,8 @@ enum Command {
         #[arg(long, default_value = "0.0.0.0:5900")]
         bind: String,
         /// File holding the VNC password. Only SYSTEM and Administrators should have access to its
-        /// folder, because the server also keeps its private keys there (`server-identity.pem`).
+        /// folder, because the server also keeps its private keys (`server-identity.pem`) and its
+        /// log (`rustvnc-server.log`) there.
         #[arg(long)]
         password_file: PathBuf,
     },
@@ -327,6 +331,16 @@ fn service_config(bind: String, password_file: &Path) -> Result<ServerConfig, St
     Ok(cfg)
 }
 
+/// File that keeps the log of a command, if it needs one.
+fn log_path(command: Option<&Command>) -> Option<PathBuf> {
+    match command? {
+        Command::Run { .. } => default_log_path(),
+        // A service has no console to show its messages.
+        Command::Service { password_file, .. } => Some(password_file.with_file_name(LOG_FILE_NAME)),
+        Command::Info => None,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
     let matches = Cli::command().get_matches();
@@ -335,7 +349,8 @@ fn main() -> ExitCode {
         Ok(c) => c,
         Err(err) => err.exit(),
     };
-    let _log = init_logging(&cli.log_level, 256);
+    let log_path = log_path(cli.command.as_ref());
+    let _log = init_logging(&cli.log_level, 256, log_path.as_deref());
     prepare_process();
 
     let hardening = apply_process_hardening(&HardeningConfig {
@@ -427,6 +442,7 @@ fn main() -> ExitCode {
             allow_none,
             synthetic,
             monitor,
+            announce,
         } => {
             if privacy_mode && !cfg!(windows) {
                 eprintln!("Failed to start rustvnc-server: --privacy-mode only works on Windows");
@@ -467,6 +483,7 @@ fn main() -> ExitCode {
             let cfg = ServerConfig {
                 bind_addr: bind,
                 desktop_name: name,
+                announce,
                 max_viewers,
                 monitor_index: monitor,
                 auth,

@@ -13,7 +13,7 @@ pub mod tcp;
 
 pub use buffered::{BufferedStream, DEFAULT_IO_BUFFER_SIZE};
 #[cfg(feature = "mdns")]
-pub use mdns::{DiscoveredServer, RFB_MDNS_SERVICE_TYPE, discover_vnc_servers};
+pub use mdns::{DiscoveredServer, RFB_MDNS_SERVICE_TYPE, ServerAnnouncement, discover_vnc_servers};
 pub use proxy::{
     ProxyAuth, ProxyConfig, connect_via_proxy, matches_winhttp_bypass, parse_winhttp_proxy_list,
 };

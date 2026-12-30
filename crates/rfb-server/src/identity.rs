@@ -17,12 +17,20 @@ use crate::error::ServerError;
 
 /// Name of the file holding the certificate and both private keys.
 pub const IDENTITY_FILE_NAME: &str = "server-identity.pem";
+/// Name of the current log file.
+pub const LOG_FILE_NAME: &str = "rustvnc-server.log";
 
 /// Per-user location of the identity file, next to the application's other data.
 #[must_use]
 pub fn default_identity_path() -> Option<PathBuf> {
     ProjectDirs::from("org", "rustvnc", branding::APP_NAME)
         .map(|dirs| dirs.data_local_dir().join(IDENTITY_FILE_NAME))
+}
+
+/// Per-user location of the log file, next to the one of the viewer.
+#[must_use]
+pub fn default_log_path() -> Option<PathBuf> {
+    default_identity_path().map(|path| path.with_file_name("logs").join(LOG_FILE_NAME))
 }
 
 impl ServerIdentity {

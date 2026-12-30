@@ -85,6 +85,7 @@ impl ViewerApp {
         event_loop: &ActiveEventLoop,
     ) -> Result<(), String> {
         self.reload_known_servers();
+        self.load_association();
         if let Some(id) = self.settings_window_id
             && let Some(surf) = self.windows.get(&id)
         {
