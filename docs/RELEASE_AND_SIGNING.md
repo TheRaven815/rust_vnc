@@ -86,7 +86,7 @@ rustvnc verify-update \
 
 `.github/workflows/release.yml` then:
 
-- runs every check from `ci.yml` and builds nothing if one fails
+- builds the packages straight away, but publishes them only when the **Linux** and **Windows** jobs of `ci.yml` have passed for the same commit
 - builds the Windows x64 `.exe`, portable `.zip` and `.msi`, and the Linux x64 tarball
 - builds the Linux programs in a Debian 12 container, so they need glibc 2.36 or newer (Debian 12, Ubuntu 24.04 and later)
 - adds a CycloneDX SBOM, `SHA256SUMS.txt` and `update-manifest.json`

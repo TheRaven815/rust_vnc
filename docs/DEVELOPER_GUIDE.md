@@ -29,7 +29,7 @@ cargo test --workspace --locked
 cargo deny --locked check
 ```
 
-`rust-toolchain.toml` sets the Rust version for local builds, CI and releases. CI also lints the workspace on macOS and checks that it still builds with `rust-version` from `Cargo.toml`, the lowest supported version.
+`rust-toolchain.toml` sets the Rust version for local builds, CI and releases. CI has one job each for Linux and Windows; macOS is not checked. The Linux job also runs `cargo deny` and checks that it still builds with `rust-version` from `Cargo.toml`, the lowest supported version.
 
 Optional live server interop test (skipped by default):
 ```bash

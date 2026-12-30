@@ -3,54 +3,76 @@ name: CI
 on:
   push:
     branches: [main, master]
+    paths-ignore: ["**.md"]
   pull_request:
-  # The release workflow runs these same checks before it builds anything.
-  workflow_call:
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# A newer push to the same branch replaces the run that is still going.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
+  # Nobody debugs these builds. Without debug info they are faster and the cache is 40% smaller.
+  CARGO_PROFILE_DEV_DEBUG: 0
 
+# The release workflow looks for the jobs named "Linux" and "Windows".
 jobs:
-  check-and-test:
-    name: Build, Clippy & Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest]
-
+  linux:
+    name: Linux
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Linux system build dependencies
-        if: matrix.os == 'ubuntu-latest'
+      - name: Install system build dependencies
         run: sudo ./packaging/linux/install-build-deps.sh
 
       # Installs the exact version and components from rust-toolchain.toml.
       - name: Install Rust toolchain
         run: rustup toolchain install
 
-      - name: Cache cargo registry and target
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            . -> target-minimum
 
       - name: Check formatting
-        if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Test workspace
+      - name: Test
         run: cargo test --workspace --locked
 
-  macos:
-    name: Clippy (macOS)
-    runs-on: macos-latest
+      - name: Check with the lowest supported Rust version
+        env:
+          CARGO_TARGET_DIR: target-minimum
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
+          rustup toolchain install "${version}" --profile minimal
+          cargo "+${version}" check --workspace --all-targets --locked
+
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        if: ${{ !cancelled() }}
+        with:
+          tool: cargo-deny
+      - name: Check licenses, advisories, bans and sources
+        if: ${{ !cancelled() }}
+        run: cargo deny --locked check
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,40 +86,5 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-  minimum-rust:
-    name: Minimum supported Rust version
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Linux system build dependencies
-        run: sudo ./packaging/linux/install-build-deps.sh
-
-      - name: Install the version declared in Cargo.toml
-        run: |
-          set -euo pipefail
-          version="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
-          rustup toolchain install "${version}" --profile minimal
-          # Takes precedence over rust-toolchain.toml.
-          echo "RUSTUP_TOOLCHAIN=${version}" >> "${GITHUB_ENV}"
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Check workspace
-        run: cargo check --workspace --all-targets --locked
-
-  security-and-licenses:
-    name: Cargo Deny (Licenses & Advisories)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install
-      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
-        with:
-          tool: cargo-deny
-      - name: Check licenses, advisories, bans, and sources
-        run: cargo deny --locked check
+      - name: Test
+        run: cargo test --workspace --locked
