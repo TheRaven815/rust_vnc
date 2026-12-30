@@ -1,7 +1,7 @@
 # Rust VNC (RealVNC Connect Mimarisiyle) — Öncelik Sıralı Detaylı Uygulama Planı
 
 > **Amaç:** RealVNC Connect'in çalışma mantığını esas alarak; **herhangi bir bilindik VNC sunucusuna** (`TigerVNC`, `TightVNC`, `x11vnc`, `QEMU` ve **mevcut `RealVNC Server`**) doğrudan bağlanabilen, **saf Rust** ile yazılmış modern, güvenli, modüler ve yüksek performanslı bir **VNC Viewer** geliştirmek (bulut/relay ve server tarafları ileriki opsiyonel fazlardır).
-> **Kullanım:** Bu dosya yaşayan bir proje kontrol listesidir. Görevler **P0 (En Kritik)** → **P7 (Yayın/Sertleştirme)** önem ve bağımlılık sırasına göre dizilmiştir.
+> **Durum:** Bu dosya projenin ilk planıdır ve yalnızca geçmişi gösterir. Burada adı geçen bazı parçalar (aracı, bulut ajanı, H.264, imzalı `.pkg`) sonradan kaldırıldı. Güncel yapı için [DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md) dosyasına bakın.
 
 ---
 

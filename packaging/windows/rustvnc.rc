@@ -19,7 +19,7 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName",      "RustVNC Contributors\0"
-            VALUE "FileDescription",  "RustVNC Viewer - Pure-Rust VNC Client\0"
+            VALUE "FileDescription",  "RustVNC Viewer - VNC Client\0"
             VALUE "FileVersion",      "@VERSION_QUAD@\0"
             VALUE "InternalName",     "rustvnc\0"
             VALUE "LegalCopyright",   "MIT OR Apache-2.0\0"

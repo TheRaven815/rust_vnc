@@ -54,25 +54,25 @@ Linux’ta her iki çalıştırılabilir dosya da X11 dâhil tüm oturumlarda `l
 
 ### Masaüstü İstemcisi (`rustvnc`)
 - **Modern Çoklu Oturum Arayüzü:** Favoriler, etiketler, arama, yerel ağda mDNS/Bonjour keşfi (`_rfb._tcp.local.`), SQLite önbellekli masaüstü önizlemeleri, hibrit sekme çubuğu + ayrılabilir OS pencereleri (`MultiSurface`), tam **Türkçe / İngilizce** dil desteği ve koyu/açık tema.
-- **Piksel kodlamaları:** `Tight` + JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`, `CopyRect` ve `Raw`. Uygulama H.264/OpenH264 veri çerçevelerini okuyabilir ancak varsayılan derlemede H.264 video çözücüsü yoktur.
+- **Piksel kodlamaları:** `Tight` + JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`, `CopyRect` ve `Raw`.
 - **Düşük Gecikmeli Kare Akışı:** Adanmış CPU decode iş parçacığı, `Fence` RTT ölçümü, `ContinuousUpdates`, `ExtendedDesktopSize`, `ClientRedirect (-311)` yönlendirme onayı ve hızlı `BGRA`/`RGBA`/`RGB565` piksel dönüşümü.
 - **Zengin Üretkenlik Araçları:**
   - **Pano Senkronizasyonu:** Çift yönlü `ExtendedClipboard` + yankı engellemeli klasik Latin-1/UTF-8 pano aktarımı.
   - **Canlı Ses Çıkışı:** QEMU Audio (`-259`), kilit-güvenli halka tampon, doğrusal yeniden örnekleyici ve Windows/macOS üzerinde canlı `cpal` hoparlör çıkışı.
-  - **Ekran Kaydı:** Uyarlanabilir bitrate kalite kontrollü saf Rust **MJPEG** ve **Raw BGR24** RIFF/AVI video kaydedici.
+  - **Ekran Kaydı:** Uyarlanabilir bitrate kalite kontrollü **MJPEG** ve **Raw BGR24** RIFF/AVI video kaydedici.
   - **İş Birliği ve Araçlar:** Dosya Yöneticisi, canlı Sohbet paneli, ekran üzeri Çizim/İşaretleme, XVP güç kontrolü, Sistem Tepsisi (System Tray) ve tek örnekli `rustvnc://` URI / `.vnc` dosya açma.
 - **Esnek Ağ ve Proxy Desteği:** Doğrudan TCP, HTTP `CONNECT`, SOCKS5, **Windows WinHTTP** otomatik sistem proxy çözümlemesi (WPAD/PAC ve IE ayarları) ve Reverse VNC (`rustvnc listen`).
 
 ### VNC sunucusu (yerleşik veya bağımsız)
 - **Windows:** Ekran yakalamak için DXGI Desktop Duplication, bu yöntem kullanılamazsa GDI devreye girer. Klavye ve fare denetimi için `SendInput` kullanılır. Sunucu birincil monitörü paylaşır.
 - **Linux / Wayland:** Masaüstünün `ScreenCast` portalı ve PipeWire üzerinden tek bir monitör paylaşılır. `RemoteDesktop` izniyle bağlanan kullanıcılar klavyeyi kullanabilir, imleci hareket ettirebilir, tıklayabilir, sürükleyebilir ve kaydırabilir.
-- **Linux / X11:** Ekran yakalamak için `import` (ImageMagick), klavye ve fare denetimi için `xdotool` gerekir. Yakalama aracı yoksa paylaşım hata vererek durur.
+- **Linux / X11:** Ekran yakalama ve girdi doğrudan X sunucusu üzerinden çalışır (`XShm`/`GetImage` ve `XTest`). Başka bir program gerekmez.
 - **macOS:** Ekran yakalama için `screencapture` kullanılır. Mevcut sürüm süreci macOS paketi yayımlamıyor.
 - **Kimlik doğrulama:** `VeNCrypt` (TLS 1.3), tanımlanan kimlik bilgilerine göre `X509Plain`, `X509Vnc` veya `X509None` sunar. `--username` verildiğinde varsayılan olarak yalnızca hesap girişi (`X509Plain` ve kullanıcı adlı `RA256`) açılır; `X509Vnc` için `--allow-x509-vnc`, şifrelenmemiş eski `VncAuth` için `--allow-vnc-auth` açıkça verilmelidir (ikisi de kullanıcı adı olmadan `RA2`/`RA256` girişini açmaz). Yalnızca parolalı kurulumlarda `X509Vnc` ve `RA256` açık kalır; parola 8 bayttan uzunsa DES tabanlı `X509Vnc`/`VncAuth` yalnızca ilk 8 baytı kullandığı için açılışta uyarı verilir.
 - **Bağlantı ve Deneme Koruması:** Sunucu, kimlik doğrulama öncesi el sıkışma zaman aşımı (sürüm değişimi için 10 sn, doğrulama bitene kadar toplam 120 sn; yerel onay penceresi hariç), toplam ve IP / IPv6 `/64` başına bekleyen bağlantı sınırı ile art arda 5 hatalı girişten sonra katlanarak artan geçici engelleme uygular.
 - **Erişim Kontrolü ve Gizlilik Modu:** Rol Tabanlı Erişim Kontrolü (`Admin`, `Standard`, `ViewOnly`, `InputOnly`), etkileşimli `AllowConnection` bağlantı onay penceresi ve **özel JPEG perde görseli** destekli, yalnızca Windows'ta çalışan Gizlilik Modu (`WDA_EXCLUDEFROMCAPTURE`).
 - **Pano:** Bir izleyici bağlıyken sunucu bilgisayarda kopyalanan metin izleyicilere iletilir, onların gönderdiği metin de sunucu bilgisayarın panosuna yazılır. Bunun için izleyicinin rolünün panoya izin vermesi gerekir.
-- **Bağımsız kullanım:** `rustvnc-server run` sunucuyu kullanıcı modunda başlatır. Parola verilmezse ve `--allow-none` seçilmezse sunucu başlamaz. Windows hizmeti parolasını `--password-file` ile verilen dosyadan okur; kurulum komutlarını `rustvnc-server info` gösterir. Windows hizmeti ve oturum aracısı **deneyseldir**: Hizmet, kullanıcının masaüstü oturumunun dışında çalıştığı için o masaüstünü henüz paylaşamaz. Bunun yerine `rustvnc-server run` komutunu veya yerleşik sunucuyu kullanın. MSI kurulumu bunları kurmaz ve başlatmaz.
+- **Bağımsız kullanım:** `rustvnc-server run` sunucuyu kullanıcı modunda başlatır. Parola verilmezse ve `--allow-none` seçilmezse sunucu başlamaz. Windows hizmeti parolasını `--password-file` ile verilen dosyadan okur; kurulum komutlarını `rustvnc-server info` gösterir. Windows hizmeti **deneyseldir**: Hizmet, kullanıcının masaüstü oturumunun dışında çalıştığı için o masaüstünü henüz paylaşamaz. Bunun yerine `rustvnc-server run` komutunu veya yerleşik sunucuyu kullanın. MSI kurulumu hizmeti kurmaz ve başlatmaz.
 
 #### Wayland masaüstünü paylaşma
 
@@ -102,10 +102,10 @@ Sunucu, paylaşımı onaylayıp ilk görüntü karesi alındıktan sonra bağlan
 | :--- | :---: | :--- | :--- |
 | **RealVNC Server** | `3.8` *(5.x/6.x'ten sorunsuz düşürme)* | `RA256`, `RA2`, `VeNCrypt` | `Tight`, `ZRLE`, `TRLE`, `Hextile`, `CopyRect`, `Raw` |
 | **WayVNC** *(wlroots / Raspberry Pi)* | `3.8` | `VeNCrypt` TLS, `RA256`, `VncAuth`, `None` | `Tight` + JPEG, `ZRLE`, `Hextile`, `Raw` |
-| **TigerVNC** *(`Xvnc` / `x0vncserver`)* | `3.8` | `VeNCrypt` (`TLS*`/`X509*`), `RA2`/`RA256`, `VncAuth` | `Tight`, `ZRLE`, `Hextile`, `CopyRect`, `Raw` |
+| **TigerVNC** *(`Xvnc` / `x0vncserver`)* | `3.8` | `VeNCrypt` (`X509*`; `TLS*` değil), `RA2`/`RA256`, `VncAuth` | `Tight`, `ZRLE`, `Hextile`, `CopyRect`, `Raw` |
 | **TightVNC** | `3.8` | `VncAuth`, `None` | `Tight` + JPEG, `Hextile`, `CopyRect`, `RRE`, `Raw` |
 | **x11vnc** | `3.8` | `VeNCrypt`, `VncAuth`, `None` | `Tight`, `ZRLE`, `Zlib`, `Hextile`, `CopyRect`, `Raw` |
-| **QEMU VNC** | `3.8` | `VeNCrypt` TLS/X.509, `VncAuth`, `None` | `Tight`, `ZRLE`, `Hextile`, `Raw` + QEMU Ses/Tuş/LED |
+| **QEMU VNC** | `3.8` | X.509 ile `VeNCrypt`, `VncAuth`, `None` | `Tight`, `ZRLE`, `Hextile`, `Raw` + QEMU Ses/Tuş/LED |
 | **Apple Screen Sharing** | `3.8` | `ARD / DH (30)`, `VncAuth` | `ZRLE`, `Zlib`, `Hextile`, `Raw` |
 
 > Ayrıntılar için [uyumluluk tablosuna](docs/COMPATIBILITY_MATRIX.md) ve [RA2/RA256 protokol notlarına](docs/RA2_RA256_PROTOCOL.md) bakın.
@@ -115,23 +115,23 @@ Sunucu, paylaşımı onaylayıp ilk görüntü karesi alındıktan sonra bağlan
 ## Mimari
 
 <div align="center">
-  <img src="docs/assets/architecture.svg" alt="RustVNC 11 Crate Modüler Mimari" width="960" />
+  <img src="docs/assets/architecture.svg" alt="RustVNC modüler mimari" width="960" />
 </div>
 
 <details>
-<summary><strong>Çalışma alanındaki 11 Rust paketini incele</strong></summary>
+<summary><strong>Çalışma alanındaki 12 Rust paketini incele</strong></summary>
 
 | Crate | Unsafe Politikası | Sorumluluk Alanı |
 | :--- | :---: | :--- |
 | `rfb-core` | `forbid` | RFB 3.3–3.8 protokol tipleri, güvenlik/encoding kimlikleri, `PixelFormat`, hata modeli |
 | `rfb-transport` | `forbid` | Asenkron TCP, HTTP `CONNECT` & SOCKS5 proxy, Reverse VNC dinleyici, mDNS keşfi |
 | `rfb-crypto` | `forbid` | `VeNCrypt` TLS/X.509 (`rustls`), `RA2`/`RA256` (RSA + AES-EAX), Apple `ARD`, `VncAuth`, `SecVerifier` |
-| `rfb-decode` | `forbid` | Piksel çözücüleri (`Tight`/JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`) ve H.264 çerçeve işleme |
+| `rfb-decode` | `forbid` | Piksel çözücüleri (`Tight`/JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`) ve veri çerçevelerinin okunması |
 | `rfb-framebuffer` | `forbid` | Kirli bölge destekli RGBA tamponu, hızlı piksel dönüşümü, güvenli `CopyRect` |
 | `rfb-config` | `forbid` | Öncelikli ayar kayıt defteri, SQLite deposu, `.vnc` ayrıştırıcı, OS Keyring, Argon2id kasası, Ed25519 güncelleyici |
-| `rfb-ipc` | `forbid` | `EventBus`, tek örnekli yerel IPC, `rustvnc://` URI ayrıştırıcı, halka tamponlu yapısal loglama |
+| `rfb-ipc` | `forbid` | Tek örnekli yerel IPC, `rustvnc://` URI ayrıştırıcı, halka tamponlu yapısal loglama |
 | `rfb-client` | `forbid` | Asenkron oturum durum makinesi, akış kontrolü (`Fence`, `ContinuousUpdates`), imleç ve pano yöneticileri |
-| `rfb-app` | `forbid` | Masaüstü arayüz (`winit` + `wgpu` + `egui`), CLI, canlı ses, MJPEG kaydedici, yazdırma, sistem tepsisi, sunucu paneli |
+| `rfb-app` | `forbid` | Masaüstü arayüz (`winit` + `wgpu` + `egui`), CLI, canlı ses, MJPEG kaydedici, sistem tepsisi, sunucu paneli |
 | `rfb-hardening` | `deny` *(izole FFI)* | Windows Süreç Sertleştirmesi, Linux Landlock/seccomp-bpf, Windows WinHTTP proxy çözümleyici |
 | `rfb-platform` | `deny` *(izole FFI)* | Klavye kısayollarını yakalama (Windows, Wayland, X11) ve Windows arayüz programının terminal çıktısı |
 | `rfb-server` | `deny` *(izole FFI)* | Yerleşik VNC sunucusu (`rustvnc-server`), ekran yakalama ve girdi enjeksiyonu, RBAC, Gizlilik Modu, deneysel Win32 Servisi |
@@ -219,7 +219,8 @@ cargo deny check
 | [Geliştirici Kılavuzu](docs/DEVELOPER_GUIDE.md) | Workspace kuralları, fuzzing (`cargo-fuzz`) ve canlı sunucu testleri |
 | [Performans Ölçümleri](docs/PERFORMANCE_BENCHMARKS.md) | Criterion benchmark paketleri ve decoder performans profili |
 | [Paketleme ve İmzalama](docs/RELEASE_AND_SIGNING.md) | MSI / `.deb` / `.rpm` / AppImage / Flatpak / `.dmg` paketleme ve Ed25519 güncellemeleri |
-| [Uygulama Planı](RUST_VNC_PLAN.md) | Mimari kararlar ve faz kontrol listesi |
+| [Arayüz Tasarımı](docs/DESIGN.md) | Masaüstü arayüzünün görünüşü ve davranışı (İngilizce) |
+| [Uygulama Planı](docs/RUST_VNC_PLAN.md) | Mimari kararlar ve faz kontrol listesi |
 
 ---
 

@@ -1,4 +1,4 @@
-# Performance Benchmarks & Profiling (`P7.3`)
+# Performance Benchmarks & Profiling
 
 ## Measured Criterion Baseline
 

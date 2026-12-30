@@ -1,4 +1,4 @@
-# Packaging, Code Signing & Signed Auto-Update Guide (`P7.4` / `P7.5`)
+# Packaging, Code Signing & Signed Auto-Update Guide
 
 ## Platform Packages
 
@@ -57,7 +57,7 @@
   ```
   Produces a Universal Binary via `lipo`, signs with Hardened Runtime (`--options runtime --timestamp`), packages a `.dmg`, submits via `xcrun notarytool`, and staples the notarization ticket.
 
-## Ed25519 Signed Update Manifest (`P7.5`)
+## Ed25519 Signed Update Manifest
 
 Optional and not used by official releases: the built-in updater checks packages against `SHA256SUMS.txt`, and the published `update-manifest.json` is unsigned. Anyone who distributes their own builds can sign a manifest with `rfb_config::SignedUpdateManifest` and check it with `verify-update`:
 

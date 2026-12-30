@@ -54,25 +54,25 @@ Both Linux executables link to `libpipewire-0.3.so.0`, including when running on
 
 ### Desktop Viewer (`rustvnc`)
 - **Modern Multi-Session UI:** Address Book with favorites, tags, search, live mDNS/Bonjour LAN discovery (`_rfb._tcp.local.`), cached SQLite desktop thumbnails, hybrid tab bar + detachable OS windows (`MultiSurface`), and full **English / Turkish** localization with dark & light themes.
-- **Pixel encodings:** `Tight` + JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`, `CopyRect`, and `Raw`. H.264/OpenH264 framing is implemented, but the default build has no H.264 decoder backend.
+- **Pixel encodings:** `Tight` + JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`, `CopyRect`, and `Raw`.
 - **Low-Latency Frame Pacing:** Dedicated CPU decode worker thread, `Fence` RTT estimation, `ContinuousUpdates`, `ExtendedDesktopSize`, `ClientRedirect (-311)` confirmation, and fast-path `BGRA`/`RGBA`/`RGB565` pixel blitting.
 - **Rich Remote Productivity:**
   - **Clipboard Sync:** Bidirectional `ExtendedClipboard` + legacy Latin-1/UTF-8 with echo suppression.
   - **Live Audio Output:** QEMU Audio (`-259`) with lock-safe ring buffer, linear resampler, and live `cpal` OS speaker playback on Windows & macOS.
-  - **Screen Recording:** Pure-Rust RIFF/AVI recorder supporting **MJPEG** (with adaptive bitrate quality steering) and **Raw BGR24**.
+  - **Screen Recording:** RIFF/AVI recorder supporting **MJPEG** (with adaptive bitrate quality steering) and **Raw BGR24**.
   - **Collaboration & Tools:** File Manager, live Chat panel, on-screen Annotations, XVP power controls, OS System Tray, and single-instance `rustvnc://` URI / `.vnc` file handling.
 - **Flexible Networking:** Direct TCP, HTTP `CONNECT`, SOCKS5, **Windows WinHTTP** automatic system proxy (WPAD/PAC & IE settings), and Reverse VNC (`rustvnc listen`).
 
 ### Server (built-in or standalone)
 - **Windows:** DXGI Desktop Duplication with GDI fallback for capture and `SendInput` for keyboard and mouse control. The server shares the primary monitor.
 - **Linux / Wayland:** Share one monitor through the desktop’s `ScreenCast` portal and PipeWire. With `RemoteDesktop` permission, viewers can use the keyboard, move the pointer, click, drag and scroll.
-- **Linux / X11:** Capture uses `import` (ImageMagick) and input uses `xdotool`. Sharing fails with an error if the capture tool is missing.
+- **Linux / X11:** Capture and input talk to the X server directly (`XShm`/`GetImage` and `XTest`). No other programs are needed.
 - **macOS:** The capture adapter uses `screencapture`. The current release workflow does not publish a macOS package.
 - **Authentication:** `VeNCrypt` over TLS 1.3 supports `X509Plain`, `X509Vnc`, or `X509None` depending on the configured credentials. When `--username` is set, only account login (`X509Plain` and `RA256` with username) is enabled by default; `--allow-x509-vnc` opts in to `X509Vnc` and `--allow-vnc-auth` opts in to legacy unencrypted `VncAuth` (neither enables password-only `RA2`/`RA256`). Password-only setups keep `X509Vnc` and `RA256` enabled and warn at startup if the password is longer than 8 bytes, since DES-based `X509Vnc`/`VncAuth` only use the first 8 bytes.
 - **Connection & Brute-Force Protection:** The server enforces handshake timeouts (10 s for the initial version exchange, 120 s overall before authentication finishes, excluding local approval dialogs), caps simultaneous unauthenticated connections globally and per client IP/IPv6 `/64`, and temporarily blocks an address after 5 consecutive failed logins with exponential backoff.
 - **Access Control & Privacy Mode:** Role-Based Access Control (`Admin`, `Standard`, `ViewOnly`, `InputOnly`), interactive `AllowConnection` approval dialog, and a Windows-only Privacy Curtain (`WDA_EXCLUDEFROMCAPTURE`) supporting **custom JPEG curtain images**.
 - **Clipboard:** Text copied on the host while a viewer is connected is shared with viewers, and text they send is placed on the host clipboard, if their role allows clipboard use.
-- **Standalone mode:** `rustvnc-server run` starts a user-mode server. It refuses to start without a password unless you pass `--allow-none`. The Windows service reads its password from the file given with `--password-file`; `rustvnc-server info` prints the setup commands. The Windows service and session broker are **experimental**: a service runs outside the user's desktop session and cannot share that desktop yet, so use `rustvnc-server run` or the built-in server instead. The MSI does not install or start them.
+- **Standalone mode:** `rustvnc-server run` starts a user-mode server. It refuses to start without a password unless you pass `--allow-none`. The Windows service reads its password from the file given with `--password-file`; `rustvnc-server info` prints the setup commands. The Windows service is **experimental**: it runs outside the user's desktop session and cannot share that desktop yet, so use `rustvnc-server run` or the built-in server instead. The MSI does not install or start it.
 
 #### Sharing a Wayland desktop
 
@@ -102,10 +102,10 @@ The server starts listening only after approval and the first video frame. Denyi
 | :--- | :---: | :--- | :--- |
 | **RealVNC Server** | `3.8` *(clean downgrade from 5.x/6.x)* | `RA256`, `RA2`, `VeNCrypt` | `Tight`, `ZRLE`, `TRLE`, `Hextile`, `CopyRect`, `Raw` |
 | **WayVNC** *(wlroots / Raspberry Pi)* | `3.8` | `VeNCrypt` TLS, `RA256`, `VncAuth`, `None` | `Tight` + JPEG, `ZRLE`, `Hextile`, `Raw` |
-| **TigerVNC** *(`Xvnc` / `x0vncserver`)* | `3.8` | `VeNCrypt` (`TLS*`/`X509*`), `RA2`/`RA256`, `VncAuth` | `Tight`, `ZRLE`, `Hextile`, `CopyRect`, `Raw` |
+| **TigerVNC** *(`Xvnc` / `x0vncserver`)* | `3.8` | `VeNCrypt` (`X509*`, not `TLS*`), `RA2`/`RA256`, `VncAuth` | `Tight`, `ZRLE`, `Hextile`, `CopyRect`, `Raw` |
 | **TightVNC** | `3.8` | `VncAuth`, `None` | `Tight` + JPEG, `Hextile`, `CopyRect`, `RRE`, `Raw` |
 | **x11vnc** | `3.8` | `VeNCrypt`, `VncAuth`, `None` | `Tight`, `ZRLE`, `Zlib`, `Hextile`, `CopyRect`, `Raw` |
-| **QEMU VNC** | `3.8` | `VeNCrypt` TLS/X.509, `VncAuth`, `None` | `Tight`, `ZRLE`, `Hextile`, `Raw` + QEMU Audio/Keys/LED |
+| **QEMU VNC** | `3.8` | `VeNCrypt` with X.509, `VncAuth`, `None` | `Tight`, `ZRLE`, `Hextile`, `Raw` + QEMU Audio/Keys/LED |
 | **Apple Screen Sharing** | `3.8` | `ARD / DH (30)`, `VncAuth` | `ZRLE`, `Zlib`, `Hextile`, `Raw` |
 
 > See the full feature matrix in [`docs/COMPATIBILITY_MATRIX.md`](docs/COMPATIBILITY_MATRIX.md) and wire-level protocol notes in [`docs/RA2_RA256_PROTOCOL.md`](docs/RA2_RA256_PROTOCOL.md).
@@ -115,23 +115,23 @@ The server starts listening only after approval and the first video frame. Denyi
 ## Architecture
 
 <div align="center">
-  <img src="docs/assets/architecture.svg" alt="RustVNC 11-Crate Modular Architecture" width="960" />
+  <img src="docs/assets/architecture.svg" alt="RustVNC modular architecture" width="960" />
 </div>
 
 <details>
-<summary><strong>Explore all 11 workspace crates</strong></summary>
+<summary><strong>Explore all 12 workspace crates</strong></summary>
 
 | Crate | Unsafe Policy | Responsibility |
 | :--- | :---: | :--- |
 | `rfb-core` | `forbid` | RFB 3.3–3.8 wire types, security/encoding IDs, `PixelFormat`, errors, branding |
 | `rfb-transport` | `forbid` | Async TCP framing, HTTP `CONNECT` & SOCKS5 proxies, Reverse VNC listener, mDNS discovery |
 | `rfb-crypto` | `forbid` | `VeNCrypt` TLS/X.509 (`rustls`), `RA2`/`RA256` (RSA + AES-EAX), Apple `ARD`, `VncAuth`, `SecVerifier` |
-| `rfb-decode` | `forbid` | Pixel decoders (`Tight`/JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`) and H.264 framing |
+| `rfb-decode` | `forbid` | Pixel decoders (`Tight`/JPEG, `ZRLE`, `TRLE`, `Zlib`, `ZlibHex`, `Hextile`, `CoRRE`, `RRE`) and the framing of their data |
 | `rfb-framebuffer` | `forbid` | Dirty-region RGBA framebuffer, fast pixel format conversion, overlap-safe `CopyRect` |
 | `rfb-config` | `forbid` | Priority config registry, SQLite store, `.vnc` parser, OS Keyring, Argon2id vault, Ed25519 updater, diagnostics ZIP |
-| `rfb-ipc` | `forbid` | `EventBus`, single-instance loopback IPC, `rustvnc://` URI parser, ring-buffer structured logging |
+| `rfb-ipc` | `forbid` | Single-instance loopback IPC, `rustvnc://` URI parser, ring-buffer structured logging |
 | `rfb-client` | `forbid` | Async session runner, flow control (`Fence`, `ContinuousUpdates`), cursor & clipboard managers |
-| `rfb-app` | `forbid` | Desktop GUI (`winit` + `wgpu` + `egui`), CLI, audio, MJPEG recorder, print spooler, tray, inbound UI |
+| `rfb-app` | `forbid` | Desktop GUI (`winit` + `wgpu` + `egui`), CLI, audio, MJPEG recorder, tray, inbound UI |
 | `rfb-hardening` | `deny` *(isolated FFI)* | Windows Process Mitigations, Linux Landlock/seccomp-bpf, Windows WinHTTP proxy resolver |
 | `rfb-platform` | `deny` *(isolated FFI)* | Keyboard shortcut grab (Windows, Wayland, X11) and terminal output of the Windows GUI program |
 | `rfb-server` | `deny` *(isolated FFI)* | Inbound VNC host (`rustvnc-server`), OS screen capture & input injection, RBAC, Privacy Mode, experimental Win32 Service |
@@ -144,7 +144,7 @@ The server starts listening only after approval and the first video frame. Denyi
 
 ### Build prerequisites
 - **Rust `1.95+`** (Edition 2024) — install via [rustup.rs](https://rustup.rs/)
-- A native compiler and linker for your platform. On Ubuntu, install the development packages used by the [release workflow](.github/workflows/release.yml):
+- A native C compiler and linker for your platform. The pixel decoders and cryptography need no CMake, NASM or OpenSSL. SQLite is compiled from its C source, and the Linux server uses the system library `libpipewire`. On Ubuntu, install the development packages used by the [release workflow](.github/workflows/release.yml):
 
 ```bash
 sudo apt-get update
@@ -219,7 +219,8 @@ cargo deny check
 | [Developer Guide](docs/DEVELOPER_GUIDE.md) | Workspace conventions, adversarial fuzz testing (`cargo-fuzz`), and live interop tests |
 | [Performance Benchmarks](docs/PERFORMANCE_BENCHMARKS.md) | Criterion benchmark suites and decoder throughput profiling |
 | [Release & Signing](docs/RELEASE_AND_SIGNING.md) | MSI / `.deb` / `.rpm` / AppImage / Flatpak / `.dmg` packaging and Ed25519 updates |
-| [Implementation Roadmap](RUST_VNC_PLAN.md) | Architecture decisions and milestone checklist |
+| [Interface Design](docs/DESIGN.md) | How the desktop interface looks and behaves |
+| [Implementation Roadmap](docs/RUST_VNC_PLAN.md) | Architecture decisions and milestone checklist (Turkish) |
 
 ---
 

@@ -5,7 +5,7 @@
       processorArchitecture="*"
       name="rustvnc.viewer"
       type="win32"/>
-  <description>RustVNC Viewer — Pure-Rust Cross-Platform VNC Viewer</description>
+  <description>RustVNC Viewer — Cross-Platform VNC Viewer</description>
 
   <!-- Request least-privilege user token (asInvoker) for the desktop Viewer -->
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">

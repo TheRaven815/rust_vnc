@@ -11,16 +11,24 @@
 | `rfb-crypto` | `VncAuth`, `VeNCrypt` (`rustls`), `RA2/RA256` (`AesEaxStream`), Apple `ARD`, `SecVerifier` TOFU | `#![forbid(unsafe_code)]` |
 | `rfb-framebuffer` | `FullFramePixelBuffer`, fast-path `ColorConverter` (`BGRA`/`RGBA`/`RGB565`/`Indexed8`), `Region` damage tracking | `#![forbid(unsafe_code)]` |
 | `rfb-decode` | `Raw`, `CopyRect`, `RRE`, `Hextile`, `Zlib`, `TRLE`, `ZRLE`, `Tight` + JPEG, `QualSelector`, wire framing | `#![forbid(unsafe_code)]` |
-| `rfb-config` | Priority `ConfigRegistry`, TOML + SQLite `AppStore`, `.vnc` parser, OS Keyring + Master Vault, signed `.pkg`, Ed25519 updater, redacted diagnostics ZIP | `#![forbid(unsafe_code)]` |
+| `rfb-config` | Priority `ConfigRegistry`, TOML + SQLite `AppStore`, `.vnc` parser, OS Keyring + Master Vault, Ed25519 updater, redacted diagnostics ZIP | `#![forbid(unsafe_code)]` |
 | `rfb-hardening` | Isolated OS process mitigation wrappers (`SetProcessMitigationPolicy`, Linux `prctl`/Landlock/seccomp-bpf) | `#![deny(unsafe_code)]` (audited syscall FFI only) |
 | `rfb-platform` | System shortcut grab (`WH_KEYBOARD_LL`, Wayland `keyboard-shortcuts-inhibit`, `XGrabKeyboard`) and terminal output of the Windows GUI program | `#![deny(unsafe_code)]` (audited FFI only) |
-| `rfb-ipc` | UI ↔ Core `EventBus`, single-instance loopback wakeup, `rustvnc://` URI parser, `MemoryLogBuffer` | `#![forbid(unsafe_code)]` |
+| `rfb-ipc` | Single-instance loopback wakeup, `rustvnc://` URI parser, `MemoryLogBuffer` | `#![forbid(unsafe_code)]` |
 | `rfb-client` | Headless async VNC session engine + dedicated `"rfb-decoder"` CPU thread pipeline | `#![forbid(unsafe_code)]` |
 | `rfb-app` | Desktop GUI (`winit` + `wgpu` + `egui`), multi-session tabs/detach/`MultiSurface`, CLI entrypoint | `#![forbid(unsafe_code)]` |
+| `rfb-server` | VNC server, built into `rfb-app` and as the program `rustvnc-server`: screen capture, encoders, input injection, roles, privacy mode, experimental Windows service | `#![deny(unsafe_code)]` (audited FFI only) |
+
+### Conventions
+
+- Texts of the interface are written where they are shown, as `t(locale, "Türkçe", "English")`. Other crates contain no translated texts.
+- `LaunchOptions` in `crates/rfb-app/src/launch.rs` describes a connection. Address book entries, `vnc://` addresses, `.vnc` files, reconnects and redirects are converted there and nowhere else.
+- Limits for data from a server are in `rfb-decode`; the framing layer and the decoders share them through `wire.rs` and `rre.rs`.
+- [DESIGN.md](DESIGN.md) describes the interface.
 
 ## Build & Quality Gates
 
-Default builds are **100% pure Rust** (no CMake, NASM, or OpenSSL required):
+Builds need no CMake, NASM or OpenSSL. They do need a C compiler, because SQLite is compiled from its C source, and on Linux the packages that `packaging/linux/install-build-deps.sh` installs, among them `libpipewire` for the server.
 
 ```bash
 cargo fmt --all -- --check
@@ -44,12 +52,12 @@ VNC_TEST_HOST=192.0.2.10:5900 VNC_TEST_PASS=secret \
   cargo test -p rfb-client --test live_interop -- --ignored --nocapture
 ```
 
-## Fuzzing (`P7.1`)
+## Fuzzing
 
 1. **In-workspace deterministic adversarial fuzz tests** run automatically on every `cargo test --workspace`:
    - `crates/rfb-core/tests/fuzz_corpus.rs` (10,000 wire/handshake mutations)
    - `crates/rfb-decode/tests/fuzz_corpus.rs` (3,000 decoder mutations + 2 MiB decompression-bomb rejection test)
-   - `crates/rfb-config/tests/fuzz_corpus.rs` (5,000 `.vnc`/TOML/`.pkg`/PNG mutations)
+   - `crates/rfb-config/tests/fuzz_corpus.rs` (5,000 `.vnc`/TOML/PNG mutations)
 2. **Continuous `libFuzzer` (`cargo-fuzz`)** targets live in `fuzz/` (excluded from default workspace build):
    ```bash
    cargo +nightly fuzz run fuzz_rfb_core -- -max_total_time=60
@@ -58,7 +66,7 @@ VNC_TEST_HOST=192.0.2.10:5900 VNC_TEST_PASS=secret \
    ```
    `.github/workflows/fuzz.yml` runs each target for ten minutes every Monday. If a target fails, the run keeps the input that caused it.
 
-## Benchmarking & Profiling (`P7.3`)
+## Benchmarking & Profiling
 
 Run Criterion micro-benchmarks:
 ```bash

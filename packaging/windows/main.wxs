@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  WiX v5 MSI installer definition for RustVNC Viewer & Inbound Server (P7.4).
+  WiX v5 MSI installer definition for RustVNC Viewer & Inbound Server.
   Build with:
     wix build packaging/windows/main.wxs -arch x64 \
       -d Version=0.1.0 \
@@ -59,7 +59,7 @@
         <Shortcut
             Id="ApplicationStartMenuShortcut"
             Name="RustVNC Viewer"
-            Description="Pure-Rust Cross-Platform VNC Viewer"
+            Description="Cross-Platform VNC Viewer"
             Target="[#RustVncExe]"
             WorkingDirectory="INSTALLFOLDER"
             Icon="RustVncIcon" />

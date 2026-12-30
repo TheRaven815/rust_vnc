@@ -19,7 +19,7 @@ One field at the top of the home screen both searches devices and takes an addre
 - Dialogs use `form_row` and `check`, because their values apply only with the main button. Separate groups with `form_group`.
 - Menus use `menu_row`, `submenu` and `menu_separator`. The left gutter holds the check mark, the right end the shortcut.
 - Messages use `notice`. Dialogs use `show_modal`, `modal_title` and `modal_buttons`: title, text, then buttons aligned right with the main action last. Security warnings make rejecting the main action.
-- Icons are the outline icons of Lucide, listed in `Icon` and painted by `paint_icon`. [How to add one](crates/rfb-app/assets/fonts/README.md). Use an icon without text only when its meaning is common, and always with a localized tooltip. Otherwise use words.
+- Icons are the outline icons of Lucide, listed in `Icon` and painted by `paint_icon`. [How to add one](../crates/rfb-app/assets/fonts/README.md). Use an icon without text only when its meaning is common, and always with a localized tooltip. Otherwise use words.
 - A saved encryption preference is not a connection status. Do not present it as one.
 
 ## Layout

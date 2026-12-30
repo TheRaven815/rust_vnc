@@ -1,10 +1,10 @@
-# RFB RSA-AES (`RA2` / `RA256`) & `VeNCrypt` Protocol Notes (`P2.2.1`)
+# RFB RSA-AES (`RA2` / `RA256`) & `VeNCrypt` Protocol Notes
 
 Bu doküman, `RealVNC Server`, `TigerVNC` ve `WayVNC` ile uyumlu `RA2` (`5`), `RA2ne` (`6`), `RA256` (`129`), `RA2ne256` (`130`) ve `VeNCrypt` (`19`) güvenlik el sıkışmalarının tel (wire) formatını ve canlı doğrulama notlarını belgeler.
 
 ## 1. Canlı Gözlem Özeti
 
-Yerel ağdaki test sunucusuna (`192.0.2.10:5900`) P1 MVP ile yapılan el sıkışmada sunucunun reklam ettiği güvenlik tipleri:
+Yerel ağdaki test sunucusuna (`192.0.2.10:5900`) yapılan el sıkışmada sunucunun reklam ettiği güvenlik tipleri:
 
 ```text
 Offered Security Types: [VeNCrypt (19), Ra256 (129), Ra2 (5)]
