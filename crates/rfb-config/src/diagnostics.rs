@@ -344,7 +344,10 @@ mod tests {
             let mut file = archive
                 .by_index(index)
                 .map_err(|err| ConfigError::Io(err.into()))?;
-            let name = file.name().to_owned();
+            let name = file
+                .name()
+                .map_err(|err| ConfigError::Io(err.into()))?
+                .into_owned();
             let mut text = String::new();
             file.read_to_string(&mut text)?;
             assert!(!text.contains("leaked123"), "secret leaked in {name}");
